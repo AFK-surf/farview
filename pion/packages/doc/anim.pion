@@ -917,14 +917,27 @@ pub fn Doc::comp_update_seen(self : Doc, uid : Int) -> Bool {
   !(self.anim_comp_uids.contains(uid) && self.anim_anc_hidden.contains(uid))
 }
 
-pub fn Doc::has_visible_non_comp_animations(self : Doc) -> Bool {
+pub fn Doc::has_visible_non_comp_animations(
+  self : Doc,
+  band~ : Option[(Double, Double)] = None,
+) -> Bool {
   if self.anim_non_comp_uids.len() == 0 {
     return false
   }
   for uid in self.anim_non_comp_uids.keys() {
-    if !self.anim_anc_hidden.contains(uid) {
-      return true
+    if self.anim_anc_hidden.contains(uid) {
+      continue
     }
+    match (band, self.anim_boxes.get(uid)) {
+      (Some((lo, hi)), Some((b, _))) => {
+        let pos = b.style.pos_kind()
+        if pos != 3 && pos != 4 && (b.y + b.h < lo || b.y > hi) {
+          continue
+        }
+      }
+      _ => ()
+    }
+    return true
   }
   false
 }
@@ -950,135 +963,243 @@ fn comp_toks_self_contained(toks : Array[css::Tok]) -> Bool {
   true
 }
 
+fn doc_tok_is_collapse(toks : Array[css::Tok]) -> Bool {
+  for tk in toks {
+    match tk {
+      css::Tok::Ident(w) if doc_ascii_lower(w) == "collapse" => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn doc_descendant_has_inline_var(n : html::Node, prop : String) -> Bool {
+  let stack : Array[html::Node] = []
+  for c in n.children {
+    stack.push(c)
+  }
+  while stack.length() > 0 {
+    match stack.pop() {
+      Some(cur) => {
+        if cur.kind is html::Kind::Element {
+          match cur.attr("style") {
+            Some(sv) if sv.contains(prop) => return true
+            _ => ()
+          }
+          for c in cur.children {
+            stack.push(c)
+          }
+        }
+      }
+      None => break
+    }
+  }
+  false
+}
+
 ///| Fast path for JS `requestAnimationFrame` animations (`PatchOp::SetAttrs` mutating only
-///| `transform`/`translate`/`rotate`/`scale`/`opacity`/`will-change` in inline `style`).
-///| Promotes elements to `CompLayer` on frame 1 (returns `None` so one normal relayout wraps them),
-///| then updates DOM attrs + box style in place on frames 2..N with zero CSS layout or display-list rebuild.
-pub fn Doc::try_patch_compositor_styles(
+///| `transform`/`translate`/`rotate`/`scale`/`opacity`/`visibility`/`will-change` or compositor-only `--*` custom props).
+///| Splits a batch into compositor-applied ops (updated in place with zero CSS layout or `Reuse` invalidation)
+///| and remaining ops that still require normal `Doc::patch` + relayout.
+pub fn Doc::try_patch_compositor_styles_split(
   self : Doc,
   ops : Array[proto::PatchOp],
   can_update : (Int, layout::Box) -> Bool,
-) -> Option[Array[(Int, layout::Box)]] {
-  if ops.length() == 0 || self.layout_dirty {
-    return None
+) -> (Array[(Int, layout::Box)], Array[proto::PatchOp]) {
+  if ops.length() == 0 {
+    return ([], ops)
   }
   let root = match self.root_node {
     Some(r) => r
-    None => return None
+    None => return ([], ops)
   }
   let engine = match self.engine {
     Some(e) => e
-    None => return None
+    None => return ([], ops)
   }
   if self.box_node.is_none() || engine.asks_attr("style") {
-    return None
+    return ([], ops)
   }
   let staged : Array[(html::Node, Array[html::Attr], String, layout::Box, Array[layout::Box], css::Style)] = []
-  let mut promoted_new = false
+  let rest : Array[proto::PatchOp] = []
+  let seen_rest_uid : intmap::IntMap[Bool] = intmap::IntMap::new()
   for op in ops {
-    let (id, new_attrs) = match op {
-      proto::PatchOp::SetAttrs(wid, attrs) => (wid, attrs)
-      _ => return None
-    }
-    let n = match self.node(id) {
-      Some(v) => v
-      None => return None
-    }
-    if !(n.kind is html::Kind::Element) || n.tag == "style" || n.tag == "link" || n.tag == "html" {
-      return None
-    }
-    let (changes, ch_name, ch_val) = diff_attrs_single(n.attrs, new_attrs)
-    if changes == 0 {
-      continue
-    }
-    if changes != 1 || ch_name != "style" {
-      return None
-    }
-    if top_of(n).uid != root.uid {
-      return None
-    }
-    if self.anims.contains(n.uid) || self.trans.contains(n.uid) {
-      return None
-    }
-    let old_s = n.attr("style").unwrap_or("")
-    let new_s = if ch_val == "\u{0}" { "" } else { ch_val }
-    let old_decls = if old_s == "" { [] } else { css::parse_decls(css::tokenize(old_s)) }
-    let new_decls = if new_s == "" { [] } else { css::parse_decls(css::tokenize(new_s)) }
-    let old_map : Map[String, Array[css::Tok]] = Map::new()
-    for d in old_decls {
-      if d.value.length() == 0 && !d.name.starts_with("--") {
-        continue
-      }
-      if d.important {
-        return None
-      }
-      old_map.set(d.name, d.value)
-    }
-    let new_map : Map[String, Array[css::Tok]] = Map::new()
-    for d in new_decls {
-      if d.value.length() == 0 && !d.name.starts_with("--") {
-        continue
-      }
-      if d.important {
-        return None
-      }
-      new_map.set(d.name, d.value)
-    }
-    for k in old_map.keys() {
-      if !new_map.contains(k) {
-        return None
-      }
-    }
-    let changed_props : Array[(String, Array[css::Tok])] = []
-    for prop in new_map.keys() {
-      let ntoks = new_map.get(prop).unwrap_or([])
-      let same = match old_map.get(prop) {
-        Some(otoks) => css::toks_eq(otoks, ntoks)
-        None => false
-      }
-      if same {
-        continue
-      }
-      if !is_comp_anim_prop(prop) && prop != "will-change" {
-        return None
-      }
-      if is_comp_anim_prop(prop) {
-        if !comp_toks_self_contained(ntoks) {
-          return None
+    let mut handled = false
+    match op {
+      proto::PatchOp::SetAttrs(id, new_attrs) => {
+        match self.node(id) {
+          Some(n) if (n.kind is html::Kind::Element) &&
+          n.tag != "style" &&
+          n.tag != "link" &&
+          n.tag != "html" &&
+          !seen_rest_uid.contains(n.uid) &&
+          !self.reuse.is_dirty(n) => {
+            let (changes, ch_name, ch_val) = diff_attrs_single(n.attrs, new_attrs)
+            if changes == 0 {
+              handled = true
+            } else if changes == 1 &&
+            ch_name == "style" &&
+            top_of(n).uid == root.uid &&
+            !self.anims.contains(n.uid) &&
+            !self.trans.contains(n.uid) {
+              let old_s = n.attr("style").unwrap_or("")
+              let new_s = if ch_val == "\u{0}" { "" } else { ch_val }
+              let old_decls = if old_s == "" { [] } else { css::parse_decls(css::tokenize(old_s)) }
+              let new_decls = if new_s == "" { [] } else { css::parse_decls(css::tokenize(new_s)) }
+              let old_map : Map[String, Array[css::Tok]] = Map::new()
+              let mut decl_ok = true
+              for d in old_decls {
+                if d.value.length() == 0 && !d.name.starts_with("--") {
+                  continue
+                }
+                if d.important {
+                  decl_ok = false
+                  break
+                }
+                old_map.set(d.name, d.value)
+              }
+              let new_map : Map[String, Array[css::Tok]] = Map::new()
+              if decl_ok {
+                for d in new_decls {
+                  if d.value.length() == 0 && !d.name.starts_with("--") {
+                    continue
+                  }
+                  if d.important {
+                    decl_ok = false
+                    break
+                  }
+                  new_map.set(d.name, d.value)
+                }
+              }
+              let changed_props : Array[(String, Array[css::Tok])] = []
+              let mut needs_restyle = false
+              if decl_ok {
+                for k in old_map.keys() {
+                  if !new_map.contains(k) {
+                    if k.starts_with("--") {
+                      if !engine.var_is_comp_only(k) || doc_descendant_has_inline_var(n, k) {
+                        decl_ok = false
+                        break
+                      }
+                      needs_restyle = true
+                    } else if is_comp_anim_prop(k) || k == "will-change" {
+                      needs_restyle = true
+                    } else if k == "visibility" {
+                      match old_map.get(k) {
+                        Some(ot) if doc_tok_is_collapse(ot) => {
+                          decl_ok = false
+                          break
+                        }
+                        _ => ()
+                      }
+                      needs_restyle = true
+                    } else {
+                      decl_ok = false
+                      break
+                    }
+                  }
+                }
+              }
+              if decl_ok {
+                for prop in new_map.keys() {
+                  let ntoks = new_map.get(prop).unwrap_or([])
+                  let same = match old_map.get(prop) {
+                    Some(otoks) => css::toks_eq(otoks, ntoks)
+                    None => false
+                  }
+                  if same {
+                    continue
+                  }
+                  if prop.starts_with("--") {
+                    if !engine.var_is_comp_only(prop) || doc_descendant_has_inline_var(n, prop) {
+                      decl_ok = false
+                      break
+                    }
+                    needs_restyle = true
+                  } else if prop == "visibility" {
+                    if doc_tok_is_collapse(ntoks) {
+                      decl_ok = false
+                      break
+                    }
+                    match old_map.get(prop) {
+                      Some(ot) if doc_tok_is_collapse(ot) => {
+                        decl_ok = false
+                        break
+                      }
+                      _ => ()
+                    }
+                    needs_restyle = true
+                  } else if is_comp_anim_prop(prop) {
+                    if !comp_toks_self_contained(ntoks) {
+                      needs_restyle = true
+                    } else {
+                      changed_props.push((prop, ntoks))
+                    }
+                  } else if prop != "will-change" {
+                    decl_ok = false
+                    break
+                  }
+                }
+              }
+              if decl_ok {
+                self.js_comp_uids.set(n.uid, true)
+                match self.js_comp_boxes.get(n.uid) {
+                  None => ()
+                  Some((b, ancs)) => {
+                    if !b.style.values.maybe_has_id(css::p_transition_duration) {
+                      let prev_hf = anim_style_holds_fixed(b.style)
+                      let next_style_opt = if needs_restyle {
+                        let old_attrs : Array[html::Attr] = []
+                        for a in n.attrs { old_attrs.push(a) }
+                        n.clear_attrs()
+                        for a in new_attrs { n.push_attr(a) }
+                        engine.forget(n, false, Some(("style", new_s)), None, false)
+                        let res = engine.style_of(n, b.style.parent_style())
+                        n.clear_attrs()
+                        for a in old_attrs { n.push_attr(a) }
+                        engine.forget(n, false, Some(("style", old_s)), None, false)
+                        res
+                      } else {
+                        let mut st_cur = b.style
+                        for kv in changed_props {
+                          st_cur = st_cur.with_value(kv.0, kv.1)
+                        }
+                        Some(st_cur)
+                      }
+                      match next_style_opt {
+                        Some(next_style) if anim_style_holds_fixed(next_style) == prev_hf => {
+                          let saved_style = b.style
+                          b.set_style(next_style)
+                          let ok = can_update(n.uid, b)
+                          b.set_style(saved_style)
+                          if ok {
+                            staged.push((n, new_attrs, new_s, b, ancs, next_style))
+                            handled = true
+                          }
+                        }
+                        _ => ()
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          _ => ()
         }
-        changed_props.push((prop, ntoks))
       }
+      _ => ()
     }
-    self.js_comp_uids.set(n.uid, true)
-    match self.js_comp_boxes.get(n.uid) {
-      None => {
-        promoted_new = true
+    if !handled {
+      match op {
+        proto::PatchOp::SetAttrs(id, _) => match self.node(id) {
+          Some(n) => seen_rest_uid.set(n.uid, true)
+          None => ()
+        }
+        _ => ()
       }
-      Some((b, ancs)) => {
-        if b.style.values.maybe_has_id(css::p_transition_duration) {
-          return None
-        }
-        let prev_hf = anim_style_holds_fixed(b.style)
-        let mut next_style = b.style
-        for kv in changed_props {
-          next_style = next_style.with_value(kv.0, kv.1)
-        }
-        if anim_style_holds_fixed(next_style) != prev_hf {
-          return None
-        }
-        let saved_style = b.style
-        b.set_style(next_style)
-        let ok = can_update(n.uid, b)
-        b.set_style(saved_style)
-        if !ok {
-          return None
-        }
-        staged.push((n, new_attrs, new_s, b, ancs, next_style))
-      }
+      rest.push(op)
     }
-  }
-  if promoted_new {
-    return None
   }
   let out : Array[(Int, layout::Box)] = []
   for item in staged {
@@ -1092,7 +1213,6 @@ pub fn Doc::try_patch_compositor_styles(
       i += 1
     }
     n.invalidate_class()
-    self.reuse.changed(n)
     b.set_style(next_style)
     b.bump_geom()
     for anc in ancs {
@@ -1103,11 +1223,24 @@ pub fn Doc::try_patch_compositor_styles(
   if out.length() > 0 {
     self.anim_comp_ticks += 1
   }
-  Some(out)
+  (out, rest)
+}
+
+pub fn Doc::try_patch_compositor_styles(
+  self : Doc,
+  ops : Array[proto::PatchOp],
+  can_update : (Int, layout::Box) -> Bool,
+) -> Option[Array[(Int, layout::Box)]] {
+  if self.layout_dirty {
+    return None
+  }
+  let (out, rest) = self.try_patch_compositor_styles_split(ops, can_update)
+  if rest.length() == 0 { Some(out) } else { None }
 }
 
 fn is_paint_only_anim_prop(prop : String) -> Bool {
   prop == "opacity" ||
+  prop == "color" ||
   prop == "transform" ||
   prop == "translate" ||
   prop == "rotate" ||
@@ -1262,15 +1395,16 @@ fn Doc::eval_anim_box(
       for prop in active.keys() {
         match active.get(prop) {
           Some(tr) => {
-            if !trans_is_running(tr, now) {
-              return None
-            }
             if require_comp && !is_comp_anim_prop(prop) {
               return None
             }
-            is_active = true
-            let raw = anim_clamp01((now - tr.start_ms - tr.delay_ms) / tr.dur_ms)
-            let v = interp_value(prop, tr.from, tr.to, eval_easing(tr.easing, raw))
+            let v = if trans_is_running(tr, now) {
+              is_active = true
+              let raw = anim_clamp01((now - tr.start_ms - tr.delay_ms) / tr.dur_ms)
+              interp_value(prop, tr.from, tr.to, eval_easing(tr.easing, raw))
+            } else {
+              tr.to
+            }
             if !changed && !css::toks_eq(b.style.get(prop), v) {
               changed = true
             }
@@ -1287,8 +1421,6 @@ fn Doc::eval_anim_box(
       for tr in tracks {
         if anim_is_running(tr, now) {
           is_active = true
-        } else if !tr.paused {
-          return None
         }
         match (anim_progress(tr, now), engine.keyframes_named(tr.name)) {
           (Some(p), Some(kfs)) => {
@@ -1302,24 +1434,33 @@ fn Doc::eval_anim_box(
               style = style.with_value(kv.0, kv.1)
             }
           }
+          (None, Some(_)) => {
+            if !changed && b.style.uid != base.uid {
+              changed = true
+            }
+          }
           _ => return None
         }
       }
     }
     None => ()
   }
-  if !is_active || anim_style_holds_fixed(style) != prev_hf {
+  if !is_active {
+    return None
+  }
+  if anim_style_holds_fixed(style) != prev_hf {
     return None
   }
   Some((style, changed))
 }
 
 fn Doc::non_comp_tracks_still_running(self : Doc, uid : Int, now : Double) -> Bool {
+  let mut any_running = false
   match self.trans.get(uid) {
     Some(active) => {
       for prop in active.keys() {
         match active.get(prop) {
-          Some(tr) => if !trans_is_running(tr, now) { return false }
+          Some(tr) => if trans_is_running(tr, now) { any_running = true }
           None => ()
         }
       }
@@ -1329,21 +1470,24 @@ fn Doc::non_comp_tracks_still_running(self : Doc, uid : Int, now : Double) -> Bo
   match self.anims.get(uid) {
     Some(tracks) => {
       for tr in tracks {
-        if !anim_is_running(tr, now) && !tr.paused {
-          return false
+        if anim_is_running(tr, now) || tr.paused {
+          any_running = true
         }
       }
     }
     None => ()
   }
-  true
+  any_running
 }
 
 ///| Hybrid compositor tick: if every non-compositor animation is either hidden under an
 ///| `opacity: 0` ancestor or produced identical sampled tokens on this frame (e.g. `steps(1)`
 ///| sprite animations between step boundaries), updates all compositor-only animated boxes
 ///| in place and skips full relayout + display-list rebuild.
-pub fn Doc::tick_compositor_step(self : Doc) -> Option[Array[(Int, layout::Box)]] {
+pub fn Doc::tick_compositor_step(
+  self : Doc,
+  band~ : Option[(Double, Double)] = None,
+) -> Option[Array[(Int, layout::Box)]] {
   if !self.has_compositor_step_candidate() {
     return None
   }
@@ -1363,6 +1507,18 @@ pub fn Doc::tick_compositor_step(self : Doc) -> Option[Array[(Int, layout::Box)]
       let (b, base) = match self.anim_boxes.get(uid) {
         Some(v) => v
         None => return None
+      }
+      match band {
+        Some((lo, hi)) => {
+          let pos = b.style.pos_kind()
+          if pos != 3 && pos != 4 && (b.y + b.h < lo || b.y > hi) {
+            if !self.non_comp_tracks_still_running(uid, now) {
+              return None
+            }
+            continue
+          }
+        }
+        None => ()
       }
       match self.eval_anim_box(engine, uid, b, base, now, false) {
         Some((_, changed)) => if changed { return None }
@@ -1469,15 +1625,16 @@ fn Doc::tick_paint_only_animations(self : Doc, engine : css::Engine) -> Bool {
         for prop in active.keys() {
           match active.get(prop) {
             Some(tr) => {
-              if !trans_is_running(tr, now) {
-                return false
-              }
               if !is_paint_only_anim_prop(prop) {
                 return false
               }
-              is_active = true
-              let raw = anim_clamp01((now - tr.start_ms - tr.delay_ms) / tr.dur_ms)
-              let v = interp_value(prop, tr.from, tr.to, eval_easing(tr.easing, raw))
+              let v = if trans_is_running(tr, now) {
+                is_active = true
+                let raw = anim_clamp01((now - tr.start_ms - tr.delay_ms) / tr.dur_ms)
+                interp_value(prop, tr.from, tr.to, eval_easing(tr.easing, raw))
+              } else {
+                tr.to
+              }
               style = style.with_value(prop, v)
             }
             None => ()
@@ -1491,8 +1648,6 @@ fn Doc::tick_paint_only_animations(self : Doc, engine : css::Engine) -> Bool {
         for tr in tracks {
           if anim_is_running(tr, now) {
             is_active = true
-          } else {
-            return false
           }
           match (anim_progress(tr, now), engine.keyframes_named(tr.name)) {
             (Some(p), Some(kfs)) => {
@@ -1503,6 +1658,7 @@ fn Doc::tick_paint_only_animations(self : Doc, engine : css::Engine) -> Bool {
                 style = style.with_value(kv.0, kv.1)
               }
             }
+            (None, Some(_)) => ()
             _ => return false
           }
         }
@@ -1522,14 +1678,32 @@ fn Doc::tick_paint_only_animations(self : Doc, engine : css::Engine) -> Bool {
     return false
   }
   for pair in updates {
+    let old_col = pair.0.style.get_id(css::p_color)
+    let new_col = pair.1.get_id(css::p_color)
     pair.0.set_style(pair.1)
     pair.0.bump_geom()
+    if !css::toks_eq(old_col, new_col) {
+      propagate_anim_color(pair.0, new_col)
+    }
   }
   for anc in self.anim_ancestors {
     anc.bump_geom()
   }
   self.anim_fast_ticks += 1
   true
+}
+
+fn propagate_anim_color(parent : layout::Box, col : Array[css::Tok]) -> Unit {
+  for ch in parent.children {
+    if ch.kind is layout::Kind::TextRun(_) {
+      ch.set_style(ch.style.with_value("color", col))
+      ch.bump_geom()
+    } else if !ch.style.values.maybe_has_id(css::p_color) {
+      ch.set_style(ch.style.with_value("color", col))
+      ch.bump_geom()
+      propagate_anim_color(ch, col)
+    }
+  }
 }
 
 fn Doc::sync_transitions_for(self : Doc, uid : Int, s : css::Style, now : Double) -> Unit {
@@ -1751,6 +1925,15 @@ fn Doc::apply_animations_walk(
   match b.node {
     Some(n) => if n.kind is html::Kind::Element {
       let uid = n.uid
+      if !self.js_comp_uids.contains(uid) &&
+      b.style.pos_kind() != 2 &&
+      b.style.values.maybe_has_id(css::p_will_change) &&
+      !b.style.values.maybe_has_id(css::p_transition_duration) {
+        let wc = doc_ascii_lower(css::serialize_value(b.style.get_id(css::p_will_change)))
+        if wc.contains("transform") || wc.contains("opacity") {
+          self.js_comp_uids.set(uid, true)
+        }
+      }
       if self.js_comp_uids.len() > 0 && self.js_comp_uids.contains(uid) {
         let ancs : Array[layout::Box] = []
         for anc in path {

@@ -8760,7 +8760,7 @@
     return out.join("\n").slice(0, 60000);
   };
   // the client shows the page from y down (a person scrolled): what scripts read, and the scroll event they wait for
-  global.__scrolled = y => { if (global.scrollY === y) return; global.scrollY = global.pageYOffset = y; document.dispatchEvent(new Event("scroll")); window.dispatchEvent(new Event("scroll")); if (ioObservers.size) ioPoke(); };
+  global.__scrolled = y => { if (global.scrollY === y) return; global.scrollY = global.pageYOffset = y; if (ioObservers.size) { ioPending = true; ioLook(true); } document.dispatchEvent(new Event("scroll")); window.dispatchEvent(new Event("scroll")); };
   global.alert = global.confirm = global.prompt = () => null;
   // HTML §7.2.2.4: the window's bars, each visible (Weibo's entry module names window.toolbar as a bare identifier)
   class BarProp { get visible() { return true; } }
@@ -9182,15 +9182,17 @@
       if (effect) this.effect = effect;
     }
     get effect() { return this._effect; }
+    _cssNative() { return !!(this._isCssAnim && !this._cssControlled); }
     set effect(e) {
       if (e === this._effect) return;
+      if (this._isCssAnim && this._effect) this._cssControlled = true;
       if (this._effect) { this._clearAll(); this._effect._anim = null; }
       if (e && e._anim) { e._anim.effect = null; }
       this._effect = e || null; if (e) e._anim = this;
       this._updateFinished(false, false); this._show();
     }
     get timeline() { return this._timeline; }
-    set timeline(t) { const ct = this.currentTime; this._timeline = t; if (this._start !== null && t === null) { this._hold = ct; this._start = null; } this._updateFinished(false, false); this._show(); }
+    set timeline(t) { if (this._isCssAnim) this._cssControlled = true; const ct = this.currentTime; this._timeline = t; if (this._start !== null && t === null) { this._hold = ct; this._start = null; } this._updateFinished(false, false); this._show(); }
     get ready() { return this._ready.p; }
     get finished() { return this._finished.p; }
     get replaceState() { return this._replace; }
@@ -9203,6 +9205,7 @@
     }
     set currentTime(v) {
       if (v === null) { if (this.currentTime !== null) throw new TypeError("currentTime cannot be set to null"); return; }
+      if (this._isCssAnim) this._cssControlled = true;
       this._silentTime(+v);
       if (this._pendingPause) { this._hold = +v; this._start = null; this._pendingPause = false; this._resolveReady(); }
       this._updateFinished(true, false); this._show();
@@ -9216,6 +9219,7 @@
     }
     get startTime() { return this._start; }
     set startTime(v) {
+      if (this._isCssAnim) this._cssControlled = true;
       const tl = this._tl(); v = v === null ? null : +v;
       if (tl === null && v !== null) { this._hold = null; }
       this._applyPendingRate();
@@ -9226,7 +9230,7 @@
       this._updateFinished(true, false); this._show();
     }
     get playbackRate() { return this._rate; }
-    set playbackRate(r) { this._pendingRate = null; const ct = this.currentTime; this._rate = +r; if (ct !== null) this._silentTime(ct); this._updateFinished(false, false); this._show(); }
+    set playbackRate(r) { if (this._isCssAnim) this._cssControlled = true; this._pendingRate = null; const ct = this.currentTime; this._rate = +r; if (ct !== null) this._silentTime(ct); this._updateFinished(false, false); this._show(); }
     _applyPendingRate() { if (this._pendingRate !== null) { this._rate = this._pendingRate; this._pendingRate = null; } }
     _end() { return this._effect ? this._effect.getComputedTiming().endTime : 0; }
     get playState() {
@@ -9239,7 +9243,7 @@
     _newReady() { if (this._ready.done) this._ready = newPromise(); }
     _resolveReady() { if (!this._ready.done) { this._ready.done = true; this._ready.res(this); } }
     _schedule() { animsLive.add(this); animTick(); }
-    play() { this._play(true); }
+    play() { if (this._isCssAnim) this._cssControlled = true; this._play(true); }
     _play(rewind) {
       const ct = this.currentTime, end = this._end(), rate = this._pendingRate !== null ? this._pendingRate : this._rate;
       let aborted = false, hasHold = false;
@@ -9254,6 +9258,7 @@
       this._updateFinished(false, false); this._schedule(); this._show();
     }
     pause() {
+      if (this._isCssAnim) this._cssControlled = true;
       if (this._pendingPause) return;
       if (this.playState === "paused" && !this._pendingPlay) return;
       let seek = null;
@@ -9264,6 +9269,7 @@
       this._updateFinished(false, false); this._schedule(); this._show();
     }
     finish() {
+      if (this._isCssAnim) this._cssControlled = true;
       const rate = this._pendingRate !== null ? this._pendingRate : this._rate, end = this._end();
       if (rate === 0 || (rate > 0 && end === Infinity)) throw new DOMException("cannot finish this animation", "InvalidStateError");
       this._applyPendingRate();
@@ -9276,6 +9282,7 @@
       this._updateFinished(true, true); this._show();
     }
     cancel() {
+      if (this._isCssAnim) this._cssControlled = true;
       if (this.playState !== "idle") {
         if (this.pending) { this._pendingPlay = this._pendingPause = false; if (!this._ready.done) { this._ready.done = true; this._ready.rej(abortError()); } this._ready = newPromise(); this._ready.res(this); this._ready.done = true; }
         if (!this._finished.done) { this._finished.done = true; this._finished.rej(abortError()); }
@@ -9287,12 +9294,14 @@
       this._show(); animsLive.delete(this);
     }
     reverse() {
+      if (this._isCssAnim) this._cssControlled = true;
       if (!this._timeline || this._tl() === null) throw new DOMException("no active timeline", "InvalidStateError");
       const old = this._pendingRate;
       this._pendingRate = -(this._pendingRate !== null ? this._pendingRate : this._rate);
       try { this._play(true); } catch (e) { this._pendingRate = old; throw e; }
     }
     updatePlaybackRate(r) {
+      if (this._isCssAnim) this._cssControlled = true;
       this._pendingRate = +r;
       const state = this.playState;
       if (this.pending) { this._schedule(); return; }
@@ -9380,12 +9389,13 @@
       }
       if (best) {
         const vals = best._effect._values(best._effect.getComputedTiming().progress);
+        const bflag = best._cssNative() ? 1 : 0;
         for (const [n, a, b, p, ca, cb] of vals) if (n === name) {
-          call(44, el._id, 0, n, [a ?? "\u0002", b ?? "\u0002", p, "linear", ca === "auto" ? "replace" : ca, cb === "auto" ? "replace" : cb].join("\u0001"));
+          call(44, el._id, bflag, n, [a ?? "\u0002", b ?? "\u0002", p, "linear", ca === "auto" ? "replace" : ca, cb === "auto" ? "replace" : cb].join("\u0001"));
           return;
         }
       }
-      call(44, el._id, 0, name, "");
+      call(44, el._id, this._cssNative() ? 1 : 0, name, "");
     }
     _clear(el) { if (this._effect) for (const k of this._effect._props()) this._clearProp(el, k); }
     _clearAll() { if (this._effect && this._effect._target) this._clear(this._effect._target); }
@@ -9393,11 +9403,12 @@
     _show() {
       const e = this._effect; if (!e || !e._target || e._target._id === undefined || e._pseudo) return;
       this._shownAt = virtual;
+      const flag = this._cssNative() ? 1 : 0;
       const ct = this.playState === "idle" ? null : e.getComputedTiming().progress;
       const vals = ct === null ? [] : e._values(ct);
       const shown = new Set(vals.map(v => v[0]));
       for (const [name, a, b, p, ca, cb] of vals)
-        call(44, e._target._id, 0, name, [a ?? "\u0002", b ?? "\u0002", p, "linear", ca === "auto" ? "replace" : ca, cb === "auto" ? "replace" : cb].join("\u0001"));
+        call(44, e._target._id, flag, name, [a ?? "\u0002", b ?? "\u0002", p, "linear", ca === "auto" ? "replace" : ca, cb === "auto" ? "replace" : cb].join("\u0001"));
       for (const name of e._props()) if (!shown.has(name)) this._clearProp(e._target, name);
     }
   }
@@ -9419,7 +9430,7 @@
       allAnims.push(new WeakRef(this));
       // (it started when the style changed, at the page's time then: no frame to wait for)
       if (isFinite(start)) { this._start = start; this._hold = null; this._updateFinished(false, false); this._schedule(); this._show(); }
-      else this.play();
+      else { this._play(true); }
     }
     get transitionProperty() { return this._prop; }
     _show() { super._show(); this._phaseEvents(); }
@@ -9473,13 +9484,13 @@
       this.effect = effect;
       allAnims.push(new WeakRef(this));
       if (isFinite(start)) { this._start = start; this._hold = null; this._updateFinished(false, false); this._schedule(); this._show(); }
-      else this.play();
-      if (cssList(el, "animation-play-state", i) === "paused") this.pause();
+      else { this._play(true); }
+      if (cssList(el, "animation-play-state", i) === "paused") { this.pause(); this._cssControlled = false; }
     }
     get animationName() { return this._name; }
     _frame() {
       const el = this._effect && this._effect._target;
-      if (!el || !el.isConnected) { if (el) animRunning.delete(el._id + "|" + this._name); this.cancel(); return; }
+      if (!el || !el.isConnected) { if (el) animRunning.delete(el._id + "|" + this._name); const was = this._cssControlled; this.cancel(); this._cssControlled = was; return; }
       super._frame();
     }
     _show() { super._show(); this._phaseEvents(); }
