@@ -127,6 +127,25 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
   SetEnvironmentVariableA("FV_HOST_BIN", host_bin);
   SetEnvironmentVariableA("FV_NEW_TABS", "1");
   SetEnvironmentVariableA("FV_PREFERS_DARK", dark ? "1" : "0");
+  char lang_env[64];
+  if (GetEnvironmentVariableA("FV_LANG", lang_env, sizeof(lang_env)) == 0) {
+    ULONG num_langs = 0;
+    ULONG wbuf_len = 0;
+    wchar_t wloc[256];
+    int got_lang = 0;
+    wbuf_len = (ULONG)(sizeof(wloc) / sizeof(wloc[0]));
+    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num_langs, wloc, &wbuf_len) && num_langs > 0 && wloc[0] != L'\0') {
+      got_lang = 1;
+    } else if (GetUserDefaultLocaleName(wloc, (int)(sizeof(wloc) / sizeof(wloc[0]))) > 0 && wloc[0] != L'\0') {
+      got_lang = 1;
+    }
+    if (got_lang) {
+      int n = WideCharToMultiByte(CP_UTF8, 0, wloc, -1, lang_env, (int)sizeof(lang_env), NULL, NULL);
+      if (n > 2) {
+        SetEnvironmentVariableA("FV_LANG", lang_env);
+      }
+    }
+  }
   char fps_env[32];
   if (GetEnvironmentVariableA("MBUI_FRAMES_MOST", fps_env, sizeof(fps_env)) == 0) {
     SetEnvironmentVariableA("MBUI_FRAMES_MOST", "240");

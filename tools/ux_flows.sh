@@ -36,11 +36,14 @@ one() {
   sed "s#FRAMES_DIR#$d/frames#" "tests/ux_flows/$flow.txt" > "$script"
   mkdir -p "$d/frames"
   for _ in $(seq 1 50); do nc -z 127.0.0.1 $port 2>/dev/null || break; sleep 0.2; done
-  FV_STATE_DIR=$d/state FV_TAB_SIZE=${W}x${H} FV_HOST_LOG=$d/host.log "$B/pion-host" --tab $port "$url" > "$d/host.out" 2>&1 &
+  FV_STATE_DIR=$d/state FV_NEW_TABS=${FV_NEW_TABS:-1} FV_VAULT_TEST_KEY=${FV_VAULT_TEST_KEY:-farview-ux-flows-vault-key} FV_TAB_SIZE=${W}x${H} FV_HOST_LOG=$d/host.log "$B/pion-host" --tab $port "$url" > "$d/host.out" 2>&1 &
   local h=$!
   pids+=("$h")
   for _ in $(seq 1 100); do [ -s "$d/state/host.json" ] && break; sleep 0.1; done
   local env=(FV_APP_PORT=$port FV_APP_UX=$script FV_APP_SHOT=$d/last.png FV_APP_W=$W FV_APP_H=$H)
+  if [ "${UX_TRACE:-0}" = 1 ]; then
+    env+=(FV_TRACE_FILE="$d/trace.json")
+  fi
   case $variant in
     zoom) env+=(FV_APP_ZOOM=1.25) ;;
     sidebar) env+=(FV_APP_SIDEBAR=1) ;;

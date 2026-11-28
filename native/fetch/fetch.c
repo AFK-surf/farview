@@ -154,6 +154,69 @@ static CURLSH* the_bare_share(void) {
 // A phone's Chrome as sites see it: the current Chrome's handshakes with Android's user agent and client hints
 // (curl-impersonate's own Android profile is an old Chrome, which some sites turn away)
 #define PHONE_UA "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36"
+// Optional preferred language from FV_LANG (e.g. "zh-CN", "zh_CN.UTF-8"): normalizes the BCP-47 tag identically to
+// page.pion (strips .charset/@modifier, maps '_' -> '-', keeps [A-Za-z0-9-], ignores "C"/"POSIX") and writes a
+// sanitized "Accept-Language: ..." header line into `out`, returning `out` or NULL when unset.
+static const char* fv_accept_lang_header(char* out, size_t cap) {
+  const char* raw = getenv("FV_LANG");
+  if (!raw || !*raw || cap < 32) return 0;
+  while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') raw++;
+  char clean[40];
+  size_t n = 0;
+  for (const char* p = raw; *p && *p != '.' && *p != '@' && *p != ' ' && *p != '\t' && n + 1 < sizeof(clean); p++) {
+    unsigned char ch = (unsigned char)*p;
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+      char c = (ch == '_') ? '-' : (char)ch;
+      if (c == '-' && (n == 0 || clean[n - 1] == '-')) continue;
+      clean[n++] = c;
+    }
+  }
+  while (n > 0 && clean[n - 1] == '-') n--;
+  clean[n] = '\0';
+  if (n < 2) return 0;
+  if ((n == 5 && (clean[0] == 'P' || clean[0] == 'p') && (clean[1] == 'O' || clean[1] == 'o') &&
+       (clean[2] == 'S' || clean[2] == 's') && (clean[3] == 'I' || clean[3] == 'i') &&
+       (clean[4] == 'X' || clean[4] == 'x'))) {
+    return 0;
+  }
+  const char* dash = strchr(clean, '-');
+  if (dash && (size_t)(dash - clean) >= 2) {
+    int blen = (int)(dash - clean);
+    if (blen == 2 && (clean[0] == 'e' || clean[0] == 'E') && (clean[1] == 'n' || clean[1] == 'N')) {
+      snprintf(out, cap, "Accept-Language: %s,en;q=0.9", clean);
+    } else {
+      snprintf(out, cap, "Accept-Language: %s,%.*s;q=0.9,en;q=0.8", clean, blen, clean);
+    }
+  } else if (n == 2 && (clean[0] == 'e' || clean[0] == 'E') && (clean[1] == 'n' || clean[1] == 'N')) {
+    snprintf(out, cap, "Accept-Language: en-US,en;q=0.9");
+  } else {
+    snprintf(out, cap, "Accept-Language: %s,en;q=0.8", clean);
+  }
+  return out;
+}
+
+static int headers_have_accept_lang(const char* headers) {
+  if (!headers) return 0;
+  for (const char* p = headers; *p;) {
+    const char* e = strchr(p, '\n');
+    size_t len = e ? (size_t)(e - p) : strlen(p);
+    if (len >= 16 &&
+        (p[0] == 'a' || p[0] == 'A') && (p[1] == 'c' || p[1] == 'C') &&
+        (p[2] == 'c' || p[2] == 'C') && (p[3] == 'e' || p[3] == 'E') &&
+        (p[4] == 'p' || p[4] == 'P') && (p[5] == 't' || p[5] == 'T') &&
+        p[6] == '-' &&
+        (p[7] == 'l' || p[7] == 'L') && (p[8] == 'a' || p[8] == 'A') &&
+        (p[9] == 'n' || p[9] == 'N') && (p[10] == 'g' || p[10] == 'G') &&
+        (p[11] == 'u' || p[11] == 'U') && (p[12] == 'a' || p[12] == 'A') &&
+        (p[13] == 'g' || p[13] == 'G') && (p[14] == 'e' || p[14] == 'E') &&
+        p[15] == ':') {
+      return 1;
+    }
+    p = e ? e + 1 : p + len;
+  }
+  return 0;
+}
+
 static struct curl_slist* phone_headers(struct curl_slist* hs) {
   hs = curl_slist_append(hs, "sec-ch-ua-mobile: ?1");
   hs = curl_slist_append(hs, "sec-ch-ua-platform: \"Android\"");
@@ -531,17 +594,36 @@ static void setup(CURL* c, const char* url, Buf* b, int creds) {
   // Chrome as sites see it: its TLS and HTTP/2 handshakes and its headers (curl-impersonate); sites behind bot checks
   // turn away a client whose handshake is not a browser's
   curl_easy_impersonate(c, "chrome152", 1);
+  // Process-level static header lists are built once and never freed so in-flight curl_multi handles never observe UAF.
+  static int lang_inited = 0;
+  static char lang_buf[128] = "";
+  static const char* proc_alang = 0;
+  if (!lang_inited) {
+    proc_alang = fv_accept_lang_header(lang_buf, sizeof(lang_buf));
+    lang_inited = 1;
+  }
   if (phone) {
     static struct curl_slist* hs = 0;
     static struct curl_slist* picture_hs = 0;
-    if (!hs) hs = phone_headers(0);
-    if (!picture_hs) picture_hs = curl_slist_append(phone_headers(0), PICTURE_ACCEPT);
+    if (!hs) {
+      hs = phone_headers(0);
+      if (proc_alang) hs = curl_slist_append(hs, proc_alang);
+    }
+    if (!picture_hs) {
+      picture_hs = curl_slist_append(phone_headers(0), PICTURE_ACCEPT);
+      if (proc_alang) picture_hs = curl_slist_append(picture_hs, proc_alang);
+    }
     curl_easy_setopt(c, CURLOPT_USERAGENT, PHONE_UA);
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, picture_accept ? picture_hs : hs);
-  } else if (picture_accept) {
+  } else if (picture_accept || proc_alang) {
+    static struct curl_slist* desk_lang_hs = 0;
     static struct curl_slist* picture_hs = 0;
-    if (!picture_hs) picture_hs = curl_slist_append(0, PICTURE_ACCEPT);
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, picture_hs);
+    if (proc_alang && !desk_lang_hs) desk_lang_hs = curl_slist_append(0, proc_alang);
+    if (!picture_hs) {
+      picture_hs = curl_slist_append(0, PICTURE_ACCEPT);
+      if (proc_alang) picture_hs = curl_slist_append(picture_hs, proc_alang);
+    }
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, picture_accept ? picture_hs : desk_lang_hs);
   }
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, take);
   curl_easy_setopt(c, CURLOPT_WRITEDATA, b);
@@ -696,6 +778,11 @@ static struct curl_slist* prepare(CURL* c, const char* m, const char* url, const
   curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, take_header);
   curl_easy_setopt(c, CURLOPT_HEADERDATA, h);
   struct curl_slist* hs = phone ? phone_headers(0) : 0;
+  char req_lang_buf[128];
+  const char* alang = fv_accept_lang_header(req_lang_buf, sizeof(req_lang_buf));
+  if (alang && !headers_have_accept_lang(headers)) {
+    hs = curl_slist_append(hs, alang);
+  }
   for (const char* p = headers; *p;) {
     const char* e = strchr(p, '\n');
     if (!e) e = p + strlen(p);
