@@ -46,6 +46,7 @@ FV_NEW_TABS=1 \
 FV_LANG="$LANG_TAG" \
 FV_TAB_SIZE="${W}x${H}" \
 FV_HOST_LOG="$O/host.log" \
+FV_HOST_TRACE_FILE="$O/host-trace.json" \
 FV_SCRIPT_LOG=1 \
   "$B/pion-host" --tab "$P" "https://www.bilibili.com/" > "$O/host.out" 2>&1 &
 HOST_PID=$!
@@ -71,6 +72,20 @@ FV_TRACE_FILE="$O/trace.json" \
   perl -e 'alarm 150; exec @ARGV' "$B/pion-app" > "$O/app.out" 2>&1 || APP_RC=$?
 
 grep '^UX ' "$O/app.out" | sed 's/^UX //' > "$O/ux.jsonl" || true
+
+# Stop pion-host gracefully before inspecting host-trace.json so its exit handler flushes the trace.
+if [ -n "$HOST_PID" ]; then
+  kill -TERM "$HOST_PID" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    kill -0 "$HOST_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$HOST_PID" 2>/dev/null; then
+    kill -9 "$HOST_PID" 2>/dev/null || true
+  fi
+  wait "$HOST_PID" 2>/dev/null || true
+  HOST_PID=""
+fi
 
 python3 - "$O" "$APP_RC" <<'PYEOF'
 import json, os, sys, zlib, struct
@@ -252,6 +267,17 @@ if os.path.exists(trace_path):
         print(f"  {e['dur']/1000.0:7.2f} ms  [{e['cat']}] {e['name']:18}  {e.get('args',{}).get('detail','')}")
 else:
     check(False, "Perfetto trace.json not produced")
+
+host_trace_path = os.path.join(out_dir, "host-trace.json")
+if os.path.exists(host_trace_path):
+    htd = json.load(open(host_trace_path))
+    hevs = [e for e in htd.get("traceEvents", []) if e.get("ph") == "X"]
+    print(f"\n=== Host Perfetto Trace Summary ({host_trace_path}, spans={len(hevs)}) ===")
+    for e in hevs:
+        if e["name"].startswith("host.") and e.get("dur", 0) >= 5000:
+            print(f"  t={e['ts']/1e6:6.2f}s  {e['dur']/1000.0:7.2f} ms  {e['name']:22}  {e.get('args',{}).get('detail','')[:72]}")
+else:
+    check(False, "Host Perfetto host-trace.json not produced")
 
 if fails:
     print(f"\nWALKTHROUGH FAILED ({len(fails)} issues):", file=sys.stderr)

@@ -75,10 +75,31 @@ void fv_app_frame_pool_pop(int64_t pool) {
 #endif
 }
 
-/* Ask the platform allocator to return idle large pages back to the OS. */
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#include <stdatomic.h>
+#include <time.h>
+
+static void fv_app_malloc_trim_work(void *ctx) {
+  atomic_int *running = (atomic_int *)ctx;
+  malloc_zone_pressure_relief(NULL, 0);
+  atomic_store_explicit(running, 0, memory_order_release);
+}
+#endif
+
+/* Ask the platform allocator to return idle large pages back to the OS without stalling the render thread. */
 void fv_app_malloc_trim(void) {
 #ifdef __APPLE__
-  malloc_zone_pressure_relief(NULL, 0);
+  static atomic_int trim_running = 0;
+  static atomic_uint_fast64_t last_trim_ns = 0;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+  uint64_t prev = atomic_load_explicit(&last_trim_ns, memory_order_relaxed);
+  if (prev != 0 && now_ns >= prev && now_ns - prev < 5000000000ULL) return;
+  if (atomic_exchange_explicit(&trim_running, 1, memory_order_acq_rel) != 0) return;
+  atomic_store_explicit(&last_trim_ns, now_ns, memory_order_relaxed);
+  dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), &trim_running, fv_app_malloc_trim_work);
 #elif defined(__GLIBC__)
   (void)malloc_trim(0);
 #endif
