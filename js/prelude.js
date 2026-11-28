@@ -8466,13 +8466,39 @@
     restorePersisted();
     return container;
   };
-  const _navLangs = ["en-US", "en"];
+  const _defaultNavLangs = Object.freeze(["en-US", "en"]);
+  let _navLang = "en-US";
+  let _cachedLangTag = "en-US";
+  let _cachedNavLangs = _defaultNavLangs;
+  global.__fvSetLang = raw => {
+    const tag = typeof raw === "string" ? raw.trim() : "";
+    _navLang = tag || "en-US";
+    if (_navLang === "en-US") {
+      _cachedLangTag = "en-US";
+      _cachedNavLangs = _defaultNavLangs;
+      return;
+    }
+    if (_navLang !== _cachedLangTag) {
+      const out = [_navLang];
+      const dash = _navLang.indexOf("-");
+      if (dash > 0) {
+        const base = _navLang.slice(0, dash);
+        if (!out.includes(base)) out.push(base);
+      }
+      if (!out.includes("en-US")) out.push("en-US");
+      if (!out.includes("en")) out.push("en");
+      _cachedLangTag = _navLang;
+      _cachedNavLangs = Object.freeze(out);
+    }
+  };
+  const _resolveNavLang = () => _navLang;
+  const _resolveNavLangs = () => _cachedNavLangs;
   class Navigator {
     constructor() { throw new TypeError("Illegal constructor"); }
     get userAgent() { return phoneTab() ? "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36" : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"; }
     get maxTouchPoints() { return phoneTab() ? 5 : 0; }
-    get language() { return "en-US"; }
-    get languages() { return _navLangs; }
+    get language() { return _resolveNavLang(); }
+    get languages() { return _resolveNavLangs(); }
     get platform() { return phoneTab() ? "Linux armv8l" : "MacIntel"; }
     get vendor() { return "Google Inc."; }
     get appCodeName() { return "Mozilla"; }
@@ -10995,15 +11021,20 @@
     w.window = w.self = w;
     return w;
   };
-  global.open = function (u = "") {
+  global.open = function (u = "", target = "", features = "") {
     u = String(u); let full = "";
     if (u !== "") { try { full = new URL(u, document.baseURI).href; } catch (e) { throw new DOMException("Invalid URL", "SyntaxError"); } }
     if (!global.__fvNewTabs) return null;
+    const tgt = target == null ? "" : String(target).trim();
+    const feat = features == null ? "" : String(features).trim();
+    const namedPopup = (tgt !== "" && !/^_blank$/i.test(tgt)) || feat !== "" || full === "";
     // (a window of its own, its handle the page's: an empty one, about:blank, opens there or where the page sends it
     // before the host takes it)
     if (fvWin.self !== "") {
       const id = "w_" + fvWin.self + "_" + getBcSelfId().slice(3, 7) + "_" + (++fvWin.seq);
-      const entry = [full === "" ? "about:blank" : full, id, location.origin];
+      const entry = namedPopup
+        ? [full === "" ? "about:blank" : full, id, location.origin, "1"]
+        : [full, id, location.origin];
       fvWin.opened.push(entry);
       const w = openedWindow(id, entry);
       fvWin.wins.set(id, w);
@@ -11251,13 +11282,13 @@
       Enter: ["Enter", 13], Escape: ["Escape", 27], Tab: ["Tab", 9], Backspace: ["Backspace", 8], Delete: ["Delete", 46], ArrowUp: ["ArrowUp", 38], ArrowDown: ["ArrowDown", 40], ArrowLeft: ["ArrowLeft", 37], ArrowRight: ["ArrowRight", 39], Home: ["Home", 36], End: ["End", 35], PageUp: ["PageUp", 33], PageDown: ["PageDown", 34] }[key];
     return p || ["", 0];
   };
-  global.__typed = (id, data) => { setValidation(null); const e = wrap(id); e._userEdited = true; if (e.value !== undefined) { const n = String(e.value).length; e._sel = [n, n, "none"]; } const kind = data === undefined ? "insertReplacementText" : "insertText"; e.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: data === undefined ? null : data, inputType: kind })); }; global.__key = (id, type, key) => { const [code, kc] = keyCodes(key); return wrap(id).dispatchEvent(new KeyboardEvent(type, { key, code, keyCode: type === "keypress" ? key.charCodeAt(0) : kc, which: type === "keypress" ? key.charCodeAt(0) : kc, charCode: type === "keypress" ? key.charCodeAt(0) : 0, shiftKey: /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/.test(key), bubbles: true, cancelable: true, composed: true, view: global })) ? "true" : "false"; };;
+  global.__typed = (id, data) => { setValidation(null); const e = wrap(id); e._userEdited = true; if (e.value !== undefined) { const n = String(e.value).length; e._sel = [n, n, "none"]; } const kind = data === undefined ? "insertReplacementText" : "insertText"; e.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: data === undefined ? null : data, inputType: kind })); }; global.__key = (id, type, key) => { const [code, kc] = keyCodes(key); const pressCode = key === "Enter" ? 13 : key.charCodeAt(0); return wrap(id).dispatchEvent(new KeyboardEvent(type, { key, code, keyCode: type === "keypress" ? pressCode : kc, which: type === "keypress" ? pressCode : kc, charCode: type === "keypress" ? pressCode : 0, shiftKey: /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/.test(key), bubbles: true, cancelable: true, composed: true, view: global })) ? "true" : "false"; };;
   // a person's pick of a select's option (a client's list of them): chosen, as a browser's picker does, then input and change
   global.__chose = (id, i) => { setValidation(null); const e = wrap(id); if (!e || e.localName !== "select" || e.disabled) return; if (e.selectedIndex === i) return; e.selectedIndex = i; e._userEdited = true; e.dispatchEvent(new Event("input", { bubbles: true, composed: true })); e.dispatchEvent(new Event("change", { bubbles: true })); };
   // a person's paste (a client's ⌘V, its words): the paste event at what has the focus, its clipboardData the words;
   // "1" where the page let it be (the words then put in where the caret is), "0" where it took it
   global.__paste = text => { clip.clear(); clip.set("text/plain", String(text)); return global.__clipboardCommand("paste") ? "0" : "1"; };
-  global.__changed = id => { setValidation(null); wrap(id).dispatchEvent(new Event("change", { bubbles: true })); }; global.__enter = id => { const e = wrap(id); const k = t => e.dispatchEvent(new KeyboardEvent(t, { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })); const go = k("keydown"); k("keypress"); k("keyup"); return go ? "true" : "false"; };
+  global.__changed = id => { setValidation(null); wrap(id).dispatchEvent(new Event("change", { bubbles: true })); }; global.__enter = id => { const e = wrap(id); const k = t => e.dispatchEvent(trustedEvent(() => new KeyboardEvent(t, { key: "Enter", code: "Enter", keyCode: 13, which: 13, charCode: t === "keypress" ? 13 : 0, bubbles: true, cancelable: true, composed: true, view: global }))); const go = k("keydown"); k("keypress"); k("keyup"); return go ? "true" : "false"; };
   // Enter in a field: its form sent as a person sends it (its submit event first)
   global.__submit = id => { wrap(id).requestSubmit(); return "sent"; };
   // files a person chose for file input `id` (the agent's upload: each [name, type, base64 of its bytes]): its files
@@ -11681,7 +11712,8 @@
     const keyEvent = (t, type, key, code, mods) => {
       const [c, kc] = keyCodes(key);
       const press = type === "keypress";
-      return t.dispatchEvent(trustedEvent(() => new KeyboardEvent(type, { key, code: code || c, keyCode: press ? key.charCodeAt(0) : kc, which: press ? key.charCodeAt(0) : kc, charCode: press ? key.charCodeAt(0) : 0, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8), bubbles: true, cancelable: true, composed: true, view: global })));
+      const pressCode = key === "Enter" ? 13 : key.charCodeAt(0);
+      return t.dispatchEvent(trustedEvent(() => new KeyboardEvent(type, { key, code: code || c, keyCode: press ? pressCode : kc, which: press ? pressCode : kc, charCode: press ? pressCode : 0, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8), bubbles: true, cancelable: true, composed: true, view: global })));
     };
     // a key pressed (down) or let go (up); "1" where it changed what is drawn (typed, moved, focused)
     global.__personKey = (kind, key, code, mods) => {
@@ -11691,8 +11723,8 @@
       const t = target(); if (!t) return "0";
       if (kind === "up") { keyEvent(t, "keyup", key, code, mods); return "0"; }
       if (!keyEvent(t, "keydown", key, code, mods)) return "1";
-      const printable = Array.from(key).length === 1 && !(mods & 6);
-      if (printable && !keyEvent(t, "keypress", key, code, mods)) return "1";
+      const sendsPress = (Array.from(key).length === 1 || key === "Enter") && !(mods & 6);
+      if (sendsPress && !keyEvent(t, "keypress", key, code, mods)) return "1";
       if (key !== "Tab") {
         if (isField(t)) return fieldKey(t, key, mods) ? "1" : "0";
         const h = editHost(t);
@@ -16945,7 +16977,7 @@
   // here, given to the host's own calls only, which name them with its key: __fvH(key).__click(...)
   {
     const hostOnly = Object.create(null);
-    for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvTabWidth", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty"]) {
+    for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvSetLang", "__fvTabWidth", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty"]) {
       const f = global[k]; if (typeof f === "function") { hostOnly[k] = f; delete global[k]; }
     }
     Object.freeze(hostOnly);

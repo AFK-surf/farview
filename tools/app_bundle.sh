@@ -91,6 +91,20 @@ case "$theme" in
   light) dark=0 ;;
   *) dark=$sys_dark ;;
 esac
+lang=${FV_LANG:-}
+if [ -z "$lang" ]; then
+  raw_lang=$(defaults read -g AppleLanguages 2>/dev/null | sed -n 's/^[[:space:]]*"\{0,1\}\([A-Za-z0-9_-]*\)"\{0,1\},*$/\1/p' | head -n 1)
+  case "$raw_lang" in
+    zh-Hans*) lang=zh-CN ;;
+    zh-Hant-HK*|zh-HK*) lang=zh-HK ;;
+    zh-Hant*) lang=zh-TW ;;
+    zh*) lang=zh-CN ;;
+    [A-Za-z][A-Za-z]*) lang=$(printf '%s' "$raw_lang" | tr '_' '-') ;;
+  esac
+fi
+if [ -n "$lang" ]; then
+  export FV_LANG="$lang"
+fi
 FV_STATE_DIR="$state" FV_PROFILE_DIR="${FV_PROFILE_DIR:-$state}" FV_NEW_TABS=1 FV_PREFERS_DARK=$dark FV_DPR=2 \
   "$here/pion-host" --tab 0 about:newtab > "$state/host.log" 2>&1 &
 hpid=$!
