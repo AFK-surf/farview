@@ -3867,6 +3867,7 @@
   lazyGlobal(["FileReader"], ensureFileReader);
   // the module workers this global made, by their contexts
   const workerCtxs = new Map();
+  const sharedWorkerCtxs = new Map();
   const threadedWorkers = new Map();
   global.__pumpThreadedWorkers = () => {
     if (typeof __fvWorkerPoll !== "function" || threadedWorkers.size === 0) return;
@@ -3890,6 +3891,7 @@
   // a worker's global's interfaces (its scope is one of these, not a window)
   class WorkerGlobalScope extends EventTarget {}
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
+  class SharedWorkerGlobalScope extends WorkerGlobalScope {}
   class Worker extends EventTarget {
     constructor(u, o = {}) {
       super(); this.onmessage = null; this.onerror = null; this.onmessageerror = null;
@@ -4003,10 +4005,36 @@
       this._scope.close();
     }
   }
-  class SharedWorker extends EventTarget { constructor() { super(); this.port = new EventTarget(); this.port.postMessage = () => {}; this.port.start = () => {}; this.port.close = () => {}; } }
-  defGlobals({ Worker, SharedWorker, WorkerGlobalScope, DedicatedWorkerGlobalScope });
+  class SharedWorker extends EventTarget {
+    constructor(u, o) {
+      super();
+      this.onerror = null;
+      if (arguments.length === 0) throw new TypeError("Failed to construct 'SharedWorker': 1 argument required, but only 0 present.");
+      const us = String(u);
+      const opts = typeof o === "string" ? { name: o } : (o && typeof o === "object" ? o : {});
+      const type = opts.type === undefined ? "classic" : String(opts.type);
+      if (type !== "classic" && type !== "module") throw new TypeError("Failed to construct 'SharedWorker': '" + type + "' is not a valid WorkerType");
+      const name = opts.name === undefined ? "" : String(opts.name);
+      let parsed; try { parsed = new URL(us, document ? document.URL : location.href); } catch (e) { throw new DOMException("Failed to construct 'SharedWorker': '" + us + "' is not a valid URL", "SyntaxError"); }
+      const url = parsed.href;
+      if (!url.startsWith("blob:") && location.origin !== "null" && parsed.origin !== location.origin) {
+        throw new DOMException("Failed to construct 'SharedWorker': Script at '" + url + "' cannot be accessed from origin '" + location.origin + "'.", "SecurityError");
+      }
+      const ch = new MessageChannel();
+      this.port = ch.port1;
+      const code = blobs.has(url) ? String(blobs.get(url)) : "\u0000";
+      const ctx = +call(98, 1, type === "classic" ? 1 : 0, url, name + "\u0001" + code);
+      this._ctx = ctx;
+      let list = sharedWorkerCtxs.get(ctx);
+      if (!list) { list = []; sharedWorkerCtxs.set(ctx, list); }
+      list.push(this);
+      const payload = "\u0002" + __fvHand([ch.port2]) + "\u0002" + JSON.stringify("\u0005connect");
+      call(73, ctx, 0, payload);
+    }
+  }
+  defGlobals({ Worker, SharedWorker, WorkerGlobalScope, DedicatedWorkerGlobalScope, SharedWorkerGlobalScope });
   };
-  lazyGlobal(["Worker", "SharedWorker", "WorkerGlobalScope", "DedicatedWorkerGlobalScope"], ensureWorker);
+  lazyGlobal(["Worker", "SharedWorker", "WorkerGlobalScope", "DedicatedWorkerGlobalScope", "SharedWorkerGlobalScope"], ensureWorker);
   // media: none is played here, but a page's player asks what a browser's media element has (its text tracks, its
   // time and state, its ranges) and listens to them (Apple's films listen to video.textTracks)
   const ensureMedia = () => {
@@ -6517,15 +6545,71 @@
   // a message's transferred ports (a transfer list, or options with one), and its data cloned with those ports kept
   // as they are
   let cloneAny = v => global.structuredClone(v);
-  const transferPorts = t => t && typeof t[Symbol.iterator] === "function" ? [...t].filter(x => x && typeof x.postMessage === "function" && x.constructor && x.constructor.name === "MessagePort") : [];
+  const transferPorts = t => {
+    const list = t && !Array.isArray(t) && typeof t === "object" && t.transfer !== undefined ? t.transfer : t;
+    return list && typeof list[Symbol.iterator] === "function" ? [...list].filter(x => x && typeof x.postMessage === "function" && x.constructor && x.constructor.name === "MessagePort") : [];
+  };
   const cloneWith = (data, ports) => { if (!ports.length) return global.structuredClone(data); const seen = new Map(ports.map(p => [p, p])); return cloneAny(data, seen); };
+  // Rebind a transferred MessagePort to this realm's structuredClone / MessageEvent / setTimeout so messages
+  // delivered to listeners in this context carry values from this realm (e.g. `u8 instanceof Uint8Array` is true).
+  const adoptPort = p => {
+    if (!p || typeof p !== "object") return;
+    p._clone = cloneWith;
+    p._ME = MessageEvent;
+    p._timer = setTimeout;
+    p._adopt = adoptPort;
+  };
   // MessageChannel: two ports whose messages arrive as tasks (schedulers, React's among them, run on these)
   if (typeof global.MessageChannel === "undefined") {
     class MessagePort extends EventTarget {
-      constructor() { super(); this.onmessage = null; this._other = null; this._closed = false; }
+      constructor() {
+        super();
+        this._onmessage = null;
+        this.onmessageerror = null;
+        this._other = null;
+        this._closed = false;
+        this._started = false;
+        this._q = [];
+        this._clone = cloneWith;
+        this._ME = MessageEvent;
+        this._timer = setTimeout;
+        this._adopt = adoptPort;
+      }
+      get onmessage() { return this._onmessage; }
+      set onmessage(fn) {
+        this._onmessage = typeof fn === "function" ? fn : null;
+        if (!this._started) this.start();
+      }
+      _flush() {
+        if (!this._started || this._closed || !this._q.length) return;
+        const batch = this._q.splice(0);
+        const timer = this._timer || setTimeout;
+        for (const item of batch) {
+          timer(() => {
+            if (this._closed) return;
+            const ports = item.ports;
+            if (ports.length && this._adopt) for (const p of ports) this._adopt(p);
+            const cl = this._clone || cloneWith;
+            const ME = this._ME || MessageEvent;
+            const d = (cl && cl !== item.fromClone) ? cl(item.data, ports) : item.data;
+            this.dispatchEvent(new ME("message", { data: d, ports }));
+          }, 0);
+        }
+      }
       // (ports in the transfer list go along as themselves: the other side answers on them)
-      postMessage(data, transfer) { const to = this._other; if (!to || this._closed) return; const ports = transferPorts(transfer); const d = cloneWith(data, ports); setTimeout(() => { if (!to._closed) to.dispatchEvent(new MessageEvent("message", { data: d, ports })); }, 0); }
-      start() {} close() { this._closed = true; }
+      postMessage(data, transfer) {
+        const to = this._other; if (!to || this._closed) return;
+        const ports = transferPorts(transfer);
+        const d = cloneWith(data, ports);
+        to._q.push({ data: d, ports, fromClone: cloneWith });
+        if (to._started) to._flush();
+      }
+      start() {
+        if (this._started) return;
+        this._started = true;
+        this._flush();
+      }
+      close() { this._closed = true; this._q.length = 0; }
     }
     defGlobal("MessagePort", MessagePort);
     global.MessageChannel = class MessageChannel { constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._other = this.port2; this.port2._other = this.port1; } };
@@ -6566,13 +6650,26 @@
     }
     const o = {}; for (const k of Object.keys(v)) o[k] = fvDec(v[k]); return o;
   };
-  // BroadcastChannel (HTML §9.4): delivers to same-origin channels in this realm and across tabs of FV_PROFILE_DIR
+  // BroadcastChannel (HTML §9.4): delivers to same-origin channels in this tab (main page, frames, workers) and across tabs of FV_PROFILE_DIR
+  const BC_SYM = Symbol.for("farview.bc.channels");
+  const rootSameOriginGlobal = () => {
+    try {
+      const g = typeof __fvGlobalOf === "function" ? __fvGlobalOf(0) : null;
+      if (g && g !== global && g.location && g.location.origin === location.origin && location.origin !== "null") return g;
+    } catch (e) {}
+    return null;
+  };
   let _bcChannels = null, _bcSelfId = null, _bcReady = false;
   const getBcSelfId = () => _bcSelfId || (_bcSelfId = "bc_" + Math.random().toString(36).slice(2));
   const ensureBroadcastChannel = () => {
     if (_bcReady) return;
     _bcReady = true;
-    _bcChannels = new Map();
+    const rg = rootSameOriginGlobal();
+    if (rg) {
+      _bcChannels = rg[BC_SYM] || (rg[BC_SYM] = new Map());
+    } else {
+      _bcChannels = global[BC_SYM] || (global[BC_SYM] = new Map());
+    }
     const bcSelfId = getBcSelfId();
     class BroadcastChannel extends EventTarget {
       constructor(name) {
@@ -6582,6 +6679,9 @@
         this.onmessage = null;
         this.onmessageerror = null;
         this._closed = false;
+        this._clone = v => typeof structuredClone === "function" ? structuredClone(v) : v;
+        this._ME = MessageEvent;
+        this._timer = setTimeout;
         let set = _bcChannels.get(this.name);
         if (!set) { set = new Set(); _bcChannels.set(this.name, set); }
         set.add(this);
@@ -6595,8 +6695,10 @@
         if (set) {
           for (const ch of [...set]) {
             if (ch !== this && !ch._closed) {
-              const payload = typeof structuredClone === "function" ? structuredClone(cloned) : cloned;
-              setTimeout(() => { if (!ch._closed) ch.dispatchEvent(new MessageEvent("message", { data: payload, origin })); }, 0);
+              const payload = ch._clone ? ch._clone(cloned) : cloned;
+              const ME = ch._ME || MessageEvent;
+              const timer = ch._timer || setTimeout;
+              timer(() => { if (!ch._closed) ch.dispatchEvent(new ME("message", { data: payload, origin })); }, 0);
             }
           }
         }
@@ -6635,17 +6737,18 @@
         case "BigInt": return keep(Object(BigInt.prototype.valueOf.call(v)));
         case "Date": return keep(new Date(Date.prototype.getTime.call(v)));
         case "RegExp": return keep(new RegExp(v.source, v.flags));
-        case "ArrayBuffer": return keep(ArrayBuffer.prototype.slice.call(v, 0));
+        case "ArrayBuffer": { const ab = new ArrayBuffer(v.byteLength); new Uint8Array(ab).set(new Uint8Array(v)); return keep(ab); }
         case "SharedArrayBuffer": return keep(v);
         case "Symbol": case "Function": case "Promise": case "WeakMap": case "WeakSet": case "WeakRef": throw cloneErr();
       }
-      if (typeof WebAssembly !== "undefined" && v instanceof WebAssembly.Module) return keep(v);
-      if (typeof ImageBitmap !== "undefined" && v instanceof ImageBitmap) return keep(new ImageBitmap(v._bmpId, v.width, v.height));
-      if (ArrayBuffer.isView(v)) { const buf = clone(v.buffer, seen); const C = v.constructor; return keep(t === "DataView" ? new DataView(buf, v.byteOffset, v.byteLength) : new C(buf, v.byteOffset, v.length)); }
+      if (typeof WebAssembly !== "undefined" && (v instanceof WebAssembly.Module || t === "WebAssembly.Module")) return keep(v);
+      if (typeof ImageBitmap !== "undefined" && (v instanceof ImageBitmap || (typeof v._bmpId === "number" && v.constructor && v.constructor.name === "ImageBitmap"))) return keep(new ImageBitmap(v._bmpId, v.width, v.height));
+      if (ArrayBuffer.isView(v)) { const buf = clone(v.buffer, seen); const C = fvTypedArrays[t] || v.constructor; return keep(t === "DataView" ? new DataView(buf, v.byteOffset, v.byteLength) : new C(buf, v.byteOffset, v.length)); }
       if (t === "Map") { const m = keep(new Map()); for (const [k, x] of Map.prototype.entries.call(v)) m.set(clone(k, seen), clone(x, seen)); return m; }
       if (t === "Set") { const m = keep(new Set()); for (const x of Set.prototype.values.call(v)) m.add(clone(x, seen)); return m; }
       if (t === "Error") { const C = errTypes[v.name] || Error; const e = keep(Object.create(C.prototype)); const d = Object.getOwnPropertyDescriptor(v, "message"); if (d && "value" in d) Object.defineProperty(e, "message", { value: String(d.value), writable: true, configurable: true }); if (typeof v.stack === "string") Object.defineProperty(e, "stack", { value: v.stack, writable: true, configurable: true }); if ("cause" in v) Object.defineProperty(e, "cause", { value: clone(v.cause, seen), writable: true, configurable: true }); return e; }
-      if (typeof File !== "undefined" && v instanceof File) return keep(new File([v], v.name, { type: v.type, lastModified: v.lastModified })); if (typeof Blob !== "undefined" && v instanceof Blob) return keep(v.slice(0, v.size, v.type));
+      if (typeof File !== "undefined" && (v instanceof File || t === "File")) return keep(new File([v], v.name, { type: v.type, lastModified: v.lastModified }));
+      if (typeof Blob !== "undefined" && (v instanceof Blob || t === "Blob")) return keep(v.slice(0, v.size, v.type));
       if (typeof Node !== "undefined" && v instanceof Node) throw cloneErr();
       if (Array.isArray(v)) { const o = keep(new Array(v.length)); for (const k of Object.keys(v)) o[k] = clone(v[k], seen); return o; }
       const o = keep({}); for (const k of Object.keys(v)) o[k] = clone(v[k], seen); return o;
@@ -6663,19 +6766,21 @@
       _idbReady = true;
       const later = f => setTimeout(f, 0);
     const dataErr = m => new DOMException(m, "DataError");
+    const isDateVal = k => k !== null && typeof k === "object" && Object.prototype.toString.call(k) === "[object Date]";
+    const isAbVal = k => k !== null && typeof k === "object" && Object.prototype.toString.call(k) === "[object ArrayBuffer]";
     // keys: numbers, dates, strings, binaries and arrays of keys, in that order
-    const keyType = k => typeof k === "number" ? (isNaN(k) ? null : 1) : k instanceof Date ? (isNaN(k.getTime()) ? null : 2) : typeof k === "string" ? 3 : (k instanceof ArrayBuffer || ArrayBuffer.isView(k)) ? 4 : Array.isArray(k) ? 5 : null;
+    const keyType = k => typeof k === "number" ? (isNaN(k) ? null : 1) : isDateVal(k) ? (isNaN(Date.prototype.getTime.call(k)) ? null : 2) : typeof k === "string" ? 3 : (isAbVal(k) || ArrayBuffer.isView(k)) ? 4 : Array.isArray(k) ? 5 : null;
     const validKey = (k, seen = new Set()) => { const t = keyType(k); if (t === null) return false; if (t === 5) { if (seen.has(k)) return false; seen.add(k); for (let i = 0; i < k.length; i++) if (!(i in k) || !validKey(k[i], seen)) return false; } return true; };
-    const bytesOf = k => k instanceof ArrayBuffer ? new Uint8Array(k) : new Uint8Array(k.buffer, k.byteOffset, k.byteLength);
+    const bytesOf = k => isAbVal(k) ? new Uint8Array(k) : new Uint8Array(k.buffer, k.byteOffset, k.byteLength);
     const cmp = (a, b) => {
       const ta = keyType(a), tb = keyType(b);
       if (ta !== tb) return ta < tb ? -1 : 1;
-      if (ta === 2) { a = a.getTime(); b = b.getTime(); }
+      if (ta === 2) { a = Date.prototype.getTime.call(a); b = Date.prototype.getTime.call(b); }
       if (ta === 4) { const x = bytesOf(a), y = bytesOf(b); for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1; return x.length === y.length ? 0 : x.length < y.length ? -1 : 1; }
       if (ta === 5) { for (let i = 0; i < Math.min(a.length, b.length); i++) { const c = cmp(a[i], b[i]); if (c) return c; } return a.length === b.length ? 0 : a.length < b.length ? -1 : 1; }
       return a < b ? -1 : a > b ? 1 : 0;
     };
-    const copyKey = k => keyType(k) === 5 ? k.map(copyKey) : k instanceof Date ? new Date(k.getTime()) : keyType(k) === 4 ? bytesOf(k).slice().buffer : k;
+    const copyKey = k => keyType(k) === 5 ? k.map(copyKey) : isDateVal(k) ? new Date(Date.prototype.getTime.call(k)) : keyType(k) === 4 ? bytesOf(k).slice().buffer : k;
     const checkedKey = k => { if (!validKey(k)) throw dataErr("not a valid key"); return copyKey(k); };
     class IDBKeyRange {
       constructor(lower, upper, lo, uo) { this.lower = lower; this.upper = upper; this.lowerOpen = !!lo; this.upperOpen = !!uo; }
@@ -6698,12 +6803,14 @@
     const names = list => { const a = [...list].sort(); a.contains = n => a.includes(n); a.item = i => a[i] ?? null; return a; };
     // sorted records [key, value] kept by key (an index's by key, then primary key)
     const findIdx = (rows, key, pk) => { let lo = 0, hi = rows.length; while (lo < hi) { const m = (lo + hi) >> 1; let c = cmp(rows[m][0], key); if (!c && pk !== undefined) c = cmp(rows[m][2], pk); if (c < 0) lo = m + 1; else hi = m; } return lo; };
-    const dbs = new Map();
-    let idbLoadedOrigin = null;
+    const IDB_SYM = Symbol.for("farview.idb.state");
+    const idbRoot = rootSameOriginGlobal();
+    const idbState = idbRoot ? (idbRoot[IDB_SYM] || (idbRoot[IDB_SYM] = { dbs: new Map(), loadedOrigin: null })) : (global[IDB_SYM] || (global[IDB_SYM] = { dbs: new Map(), loadedOrigin: null }));
+    const dbs = idbState.dbs;
     const idbEnsureLoaded = () => {
       const orig = location.origin;
-      if (!orig || orig === "null" || idbLoadedOrigin === orig) return;
-      idbLoadedOrigin = orig;
+      if (!orig || orig === "null" || idbState.loadedOrigin === orig) return;
+      idbState.loadedOrigin = orig;
       try {
         const txt = raw(121, 0, 0, orig, "");
         if (!txt) return;
@@ -8481,23 +8588,31 @@
   // (an error in it: its Worker's error event, in the global that made it)
   const workerError = e => { if (workerParent >= 0) { let m = "error"; try { m = e instanceof Error ? e.name + ": " + e.message : String(e); } catch (x) {} call(OPF.POST, workerParent, workerOwn, JSON.stringify("\u0003Uncaught " + m)); } };
   let _fvIsWorker = false;
-  global.__becomeWorker = (parent, url, own, code, isClassic) => {
+  let _fvIsSharedWorker = false;
+  global.__becomeWorker = (parent, url, own, code, isClassic, isShared, wname) => {
     _fvIsWorker = true;
+    _fvIsSharedWorker = !!isShared;
     workerParent = parent; workerOwn = own;
     try { Object.defineProperty(global, "document", { value: undefined, writable: true, configurable: true }); } catch (e) {}
     try { Object.defineProperty(global, "window", { value: undefined, writable: true, configurable: true }); } catch (e) {}
-    global.postMessage = function (data, transfer) {
-      const ports = transferPorts(transfer && !Array.isArray(transfer) ? transfer.transfer : transfer);
-      let payload;
-      if (typeof __fvHand === "function") {
-        const d = cloneWith(data, ports);
-        payload = "\u0004" + __fvHand(d);
-      } else {
-        try { payload = JSON.stringify(data === undefined ? null : data); } catch (e) { throw new DOMException("could not be cloned", "DataCloneError"); }
-      }
-      if (ports.length) payload = "\u0002" + __fvHand(ports) + "\u0002" + payload;
-      call(OPF.POST, parent, own, payload);
-    };
+    if (_fvIsSharedWorker) {
+      global.name = wname || "";
+      global.onconnect = null;
+      try { delete global.postMessage; } catch (e) {}
+    } else {
+      global.postMessage = function (data, transfer) {
+        const ports = transferPorts(transfer && !Array.isArray(transfer) ? transfer.transfer : transfer);
+        let payload;
+        if (typeof __fvHand === "function") {
+          const d = cloneWith(data, ports);
+          payload = "\u0004" + __fvHand(d);
+        } else {
+          try { payload = JSON.stringify(data === undefined ? null : data); } catch (e) { throw new DOMException("could not be cloned", "DataCloneError"); }
+        }
+        if (ports.length) payload = "\u0002" + __fvHand(ports) + "\u0002" + payload;
+        call(OPF.POST, parent, own, payload);
+      };
+    }
     global.close = () => call(99, own);
     if (isClassic) {
       global.importScripts = (...us) => {
@@ -8513,9 +8628,10 @@
       global.importScripts = () => { throw new TypeError("Module scripts don't support importScripts()."); };
     }
     ensureWorker();
-    const WorkerGlobalScope = global.WorkerGlobalScope, DedicatedWorkerGlobalScope = global.DedicatedWorkerGlobalScope;
-    // (self is one: a worker's script tells where it runs by self instanceof DedicatedWorkerGlobalScope)
-    for (const C of [WorkerGlobalScope, DedicatedWorkerGlobalScope]) Object.defineProperty(C, Symbol.hasInstance, { configurable: true, value: o => o === global || Function.prototype[Symbol.hasInstance].call(C, o) });
+    const WorkerGlobalScope = global.WorkerGlobalScope, DedicatedWorkerGlobalScope = global.DedicatedWorkerGlobalScope, SharedWorkerGlobalScope = global.SharedWorkerGlobalScope;
+    // (self is one: a worker's script tells where it runs by self instanceof DedicatedWorkerGlobalScope / SharedWorkerGlobalScope)
+    const scopes = _fvIsSharedWorker ? [WorkerGlobalScope, SharedWorkerGlobalScope] : [WorkerGlobalScope, DedicatedWorkerGlobalScope];
+    for (const C of scopes) Object.defineProperty(C, Symbol.hasInstance, { configurable: true, value: o => o === global || Function.prototype[Symbol.hasInstance].call(C, o) });
     try {
       if (isClassic) {
         let src = code;
@@ -8543,14 +8659,24 @@
     // (the ports it carries, handed over beside it)
     let ports = [];
     if (json.charCodeAt(0) === 2) { const k = json.indexOf("\u0002", 1); ports = __fvTake(+json.slice(1, k)) || []; json = json.slice(k + 1); }
+    for (const p of ports) adoptPort(p);
     let data;
     if (json.charCodeAt(0) === 4 && typeof __fvTake === "function") data = __fvTake(+json.slice(1));
     else { try { data = JSON.parse(json); } catch (e) { data = json; } }
+    if (_fvIsSharedWorker && data === "\u0005connect" && ports.length > 0) {
+      global.dispatchEvent(new MessageEvent("connect", { ports, source: ports[0] }));
+      return;
+    }
+    const sws = sharedWorkerCtxs.get(from);
+    if (sws && typeof data === "string" && data.startsWith("\u0003")) {
+      for (const sw of sws) sw.dispatchEvent(new ErrorEvent("error", { message: data.slice(1), cancelable: true }));
+      return;
+    }
     // (from a module worker this global made: its Worker's message; to one, its global's)
     const w = workerCtxs.get(from);
     if (w && typeof data === "string" && data.startsWith("\u0003")) { w.dispatchEvent(new ErrorEvent("error", { message: data.slice(1), cancelable: true })); return; }
-    if (w) { w.dispatchEvent(new MessageEvent("message", { data, ports })); return; }
-    if (workerParent >= 0 && from === workerParent) { global.dispatchEvent(new MessageEvent("message", { data, ports })); return; }
+    if (w) { w.dispatchEvent(new MessageEvent("message", { data: cloneWith(data, ports), ports })); return; }
+    if (workerParent >= 0 && from === workerParent) { global.dispatchEvent(new MessageEvent("message", { data: cloneWith(data, ports), ports })); return; }
     let source = null;
     if (from === parentCtx) source = global.parent;
     else { const id = +call(OPF.FRAMEOF, from); const f = id ? wrap(id) : null; if (f) source = f.contentWindow; }
