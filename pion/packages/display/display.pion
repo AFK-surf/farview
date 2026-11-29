@@ -69,6 +69,7 @@ struct Ctx {
   canvas_bg : css::Color
   paint_backgrounds : Bool
   text_shadow_cache : intmap::IntMap[Array[css::TextShadow]]
+  mut comp_ignore_vis : Bool
 }
 
 struct PaintBgFlag {
@@ -175,9 +176,30 @@ pub fn clear_compositor_uids() -> Unit {
   disp_globals.comp_uids.clear()
 }
 
+fn box_has_explicit_visible_desc(b : layout::Box) -> Bool {
+  let stack : Array[layout::Box] = []
+  for c in b.children {
+    stack.push(c)
+  }
+  while stack.length() > 0 {
+    match stack.pop() {
+      Some(cur) => {
+        if cur.style.values.maybe_has_id(css::p_visibility) && cur.style.word_id(css::p_visibility) == "visible" {
+          return true
+        }
+        for c in cur.children {
+          stack.push(c)
+        }
+      }
+      None => break
+    }
+  }
+  false
+}
+
 ///| Evaluate a box's compositor layer state `(ox, oy, a, b, c, d, tx, ty, opacity)`.
-///| Returns `None` if the box uses a non-similarity transform, singular matrix, hidden backface,
-///| or filter/backdrop/mask effects that require full display-list painting.
+///| Returns `None` if the box uses a non-similarity transform (other than axis-aligned scale on a leaf box),
+///| singular matrix, hidden backface, or filter/backdrop/mask effects that require full display-list painting.
 pub fn box_compositor_state(b : layout::Box) -> Option[(Double, Double, Double, Double, Double, Double, Double, Double, Double)] {
   if blend_vanishes_on_black(b) {
     return None
@@ -195,7 +217,11 @@ pub fn box_compositor_state(b : layout::Box) -> Option[(Double, Double, Double, 
   if has_mask_gradient_overlay(b) || has_non_none_mask_image(b) {
     return None
   }
-  let op = alpha_of(b.style)
+  let vis_hidden = (b.style.flow_flags_val() & 32768) != 0
+  if vis_hidden && box_has_explicit_visible_desc(b) {
+    return None
+  }
+  let op = if vis_hidden { 0.0 } else { alpha_of(b.style) }
   match box_transform(b) {
     None => Some((b.x, b.y, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, op))
     Some((ox, oy, m)) => {
@@ -209,7 +235,18 @@ pub fn box_compositor_state(b : layout::Box) -> Option[(Double, Double, Double, 
       let backface_hidden = det < 0.0 &&
       (b.style.word("backface-visibility") == "hidden" || b.style.word("-webkit-backface-visibility") == "hidden") &&
       has_3d_rotation(b.style)
-      if det.abs() < 1.0e-9 || backface_hidden {
+      if backface_hidden {
+        return None
+      }
+      let is_leaf_box = b.children.length() == 0 && !(b.kind is layout::Kind::TextRun(_)) && b.frags.length() == 0
+      let axis_nonneg = mb.abs() <= 1.0e-6 && mc.abs() <= 1.0e-6 && ma >= 0.0 && md >= 0.0
+      if axis_nonneg && is_leaf_box {
+        return Some((ox, oy, ma, 0.0, 0.0, md, me, mf, op))
+      }
+      if ma.abs() <= 1.0e-6 && mb.abs() <= 1.0e-6 && mc.abs() <= 1.0e-6 && md.abs() <= 1.0e-6 {
+        return Some((ox, oy, 1.0, 0.0, 0.0, 1.0, me, mf, 0.0))
+      }
+      if det.abs() < 1.0e-9 {
         return None
       }
       if (ma - md).abs() > 1.0e-6 || (mb + mc).abs() > 1.0e-6 {
@@ -1349,7 +1386,7 @@ fn collect_inline_line_rects(
 }
 
 fn box_decor(c : Ctx, b : layout::Box, alpha : Double, skip_bg : Bool) -> Unit {
-  if (b.style.flow_flags_val() & 32768) != 0 {
+  if !c.comp_ignore_vis && (b.style.flow_flags_val() & 32768) != 0 {
     return
   }
   if !disp_masks.ready { ensure_disp_masks() }
@@ -3388,7 +3425,7 @@ fn push_text_deco(ops : Array[Item], deco_style : String, deco_rgba : Int, lx : 
 fn box_text(c : Ctx, b : layout::Box, alpha : Double) -> Unit {
   if b.frags.length() == 0 { return }
   let ff = b.style.flow_flags_val()
-  if (ff & 32768) != 0 { return }
+  if !c.comp_ignore_vis && (ff & 32768) != 0 { return }
   let mut col = match (if (ff & 65536) != 0 { b.style.color_id(css::p__webkit_text_fill_color) } else { None }) {
     Some(v) => v
     None => match c.anim_color {
@@ -4789,6 +4826,12 @@ fn context(c : Ctx, b : layout::Box, alpha : Double) -> Unit {
     }
     None => -1
   }
+  let saved_civ = c.comp_ignore_vis
+  if comp_idx >= 0 && (b.style.flow_flags_val() & 32768) != 0 {
+    c.comp_ignore_vis = true
+  } else if comp_idx < 0 && c.comp_ignore_vis && b.style.values.maybe_has_id(css::p_visibility) && b.style.word_id(css::p_visibility) == "hidden" {
+    c.comp_ignore_vis = false
+  }
   let start = c.ops.length()
   let ps_mark = c.pre_shifted.length()
   let kept_mark = c.kept_uids.length()
@@ -4962,6 +5005,7 @@ fn context(c : Ctx, b : layout::Box, alpha : Double) -> Unit {
   } else if xf_mutates {
     c.mutated_ops -= 1
   }
+  c.comp_ignore_vis = saved_civ
   if comp_idx >= 0 {
     if c.ops.length() > start {
       c.ops.push(Item::UncompLayer)
@@ -5061,6 +5105,74 @@ pub fn display_list_full(
   out
 }
 
+pub fn display_list_fixed_boxes(
+  root : layout::Box,
+  fixed_boxes : Array[layout::Box],
+  fonts : layout::Fonts,
+  sizes : Map[String, (Double, Double)],
+  size_of : (String) -> Option[(Double, Double)],
+  svgs : intmap::IntMap[String],
+  frames : intmap::IntMap[layout::Box],
+  sticky : Bool,
+) -> Array[Item] {
+  ensure_disp_masks()
+  ensure_inflow_masks()
+  ensure_effect_masks()
+  let paint_bg = paint_backgrounds_state.enabled
+  let bg = if paint_bg {
+    match canvas_color(root) {
+      Some(v) => v
+      None => css::Color::{ r: 255, g: 255, b: 255, a: 1.0 }
+    }
+  } else {
+    css::Color::{ r: 255, g: 255, b: 255, a: 1.0 }
+  }
+  let fixed_out : Array[Item] = []
+  let c = Ctx::{
+    ops: fixed_out,
+    fixed: fixed_out,
+    fonts: fonts,
+    sizes: sizes,
+    size_of: size_of,
+    svgs: svgs,
+    frames: frames,
+    kept_before: intmap::IntMap::new(),
+    kept_now: intmap::IntMap::new(),
+    kept_uids: [],
+    prev_arena: no_items,
+    prev_later_arena: no_boxes,
+    cur_later_arena: [],
+    save_kept_on: false,
+    unkept: 0,
+    mutated_ops: 0,
+    frame_ox: 0.0,
+    frame_oy: 0.0,
+    pre_shifted: [],
+    clip_stack: [],
+    cb_depth: 0,
+    later_clips: intmap::IntMap::new(),
+    shift_x: 0.0,
+    shift_y: 0.0,
+    later_shift: intmap::IntMap::new(),
+    sticky: sticky,
+    root_decor_end: 0,
+    body_bg_propagated: root_propagates_body_bg(root),
+    anim_color: None,
+    later_anim_color: intmap::IntMap::new(),
+    clip_text_box: None,
+    later_clip_text_box: intmap::IntMap::new(),
+    canvas_bg: bg,
+    paint_backgrounds: paint_bg,
+    text_shadow_cache: intmap::IntMap::new(),
+    comp_ignore_vis: false,
+  }
+  for k in fixed_boxes {
+    c.clip_stack.clear()
+    context(c, k, 1.0)
+  }
+  fixed_out
+}
+
 pub fn display_list_into(
   root : layout::Box,
   fonts : layout::Fonts,
@@ -5133,6 +5245,7 @@ pub fn display_list_into(
     canvas_bg: bg,
     paint_backgrounds: paint_bg,
     text_shadow_cache: intmap::IntMap::new(),
+    comp_ignore_vis: false,
   }
   c.ops.push(Item::Rect(0.0, 0.0, 20000.0, 200000.0, rgba(bg, 1.0)))
   context(c, root, 1.0)
@@ -5354,7 +5467,7 @@ fn list_marker(c : Ctx, b : layout::Box, alpha : Double) -> Unit {
   if b.kind is layout::Kind::TextRun(_) || b.kind is layout::Kind::Inline || b.kind is layout::Kind::Break { return }
   if b.style.display_str() != "list-item" { return }
   let ff = b.style.flow_flags_val()
-  if (ff & 32768) != 0 { return }
+  if !c.comp_ignore_vis && (ff & 32768) != 0 { return }
   if b.h <= 0.0 { return }
   let raw_type = b.style.word_id(css::p_list_style_type)
   let mtype = if raw_type != "" {

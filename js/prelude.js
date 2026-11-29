@@ -68,6 +68,7 @@
   const calli = (op, a, b) => fvi(op, a | 0, b | 0);
   const fvIntBuf = (_rawIntBuf && calli(133, 0, 0) > 0) ? _rawIntBuf : null;
   const domVersion = () => (fvVer && fvVer[0]) || calli(OP.VERSION, 0);
+  let rectCacheVer = -1, rectCacheW = -1, rectCacheH = -1; const rectCache = new Map();
   const raw = (op, a, b, s, t) => __fv(op, a | 0, b | 0, s === undefined ? "" : String(s), t === undefined ? "" : String(t));
   // mutation observers hear of what the mutating operations change, worked out just before they change it
   const observers = [];
@@ -1712,9 +1713,18 @@
     _adj(pos, c) { const p = String(pos).toLowerCase(); if (p === "beforebegin") this.parentNode.insertBefore(c, this); else if (p === "afterbegin") this.insertBefore(c, this.firstChild); else if (p === "beforeend") this.appendChild(c); else if (p === "afterend") this.parentNode.insertBefore(c, this.nextSibling); else throw new DOMException("position", "SyntaxError"); }
     // (against the viewport: the page's box less how far it is scrolled)
     getBoundingClientRect() {
-      const s = call(OP.RECT, this._id);
-      const c1 = s.indexOf(","), c2 = s.indexOf(",", c1 + 1), c3 = s.indexOf(",", c2 + 1);
-      return new global.DOMRect(+s.slice(0, c1) - (global.scrollX || 0), +s.slice(c1 + 1, c2) - (global.scrollY || 0), +s.slice(c2 + 1, c3), +s.slice(c3 + 1));
+      const curVer = domVersion();
+      if (curVer !== rectCacheVer || innerWidth !== rectCacheW || innerHeight !== rectCacheH) {
+        rectCache.clear(); rectCacheVer = curVer; rectCacheW = innerWidth; rectCacheH = innerHeight;
+      }
+      let r = rectCache.get(this._id);
+      if (r === undefined) {
+        const s = call(OP.RECT, this._id);
+        const c1 = s.indexOf(","), c2 = s.indexOf(",", c1 + 1), c3 = s.indexOf(",", c2 + 1);
+        r = [+s.slice(0, c1), +s.slice(c1 + 1, c2), +s.slice(c2 + 1, c3), +s.slice(c3 + 1)];
+        rectCache.set(this._id, r);
+      }
+      return new global.DOMRect(r[0] - (global.scrollX || 0), r[1] - (global.scrollY || 0), r[2], r[3]);
     }
     getClientRects() { const r = this.getBoundingClientRect(); return r.width || r.height ? [r] : []; }
     get offsetWidth() { return Math.round(this.getBoundingClientRect().width); } get offsetHeight() { return Math.round(this.getBoundingClientRect().height); }
@@ -5247,6 +5257,8 @@
   lazyGlobal(["HTMLAreaElement", "HTMLBaseElement", "HTMLDialogElement", "HTMLFieldSetElement", "HTMLLegendElement", "HTMLOptGroupElement", "HTMLOutputElement", "HTMLDataElement", "HTMLDataListElement", "HTMLDirectoryElement", "HTMLDListElement", "HTMLEmbedElement", "HTMLFontElement", "HTMLFrameElement", "HTMLFrameSetElement", "HTMLHRElement", "HTMLMapElement", "HTMLMarqueeElement", "HTMLMenuElement", "HTMLMeterElement", "HTMLModElement", "HTMLObjectElement", "HTMLParamElement", "HTMLPictureElement", "HTMLPreElement", "HTMLProgressElement", "HTMLQuoteElement", "HTMLSourceElement", "HTMLTableColElement", "HTMLTimeElement", "HTMLTitleElement"], ensureRareHtml);
   defGlobals({ HTMLTableCaptionElement, HTMLLIElement, HTMLUListElement, HTMLOListElement, HTMLBRElement, HTMLHeadingElement, HTMLLabelElement, HTMLDetailsElement });
 
+  let docHidden = false;
+  global.__fvSetHidden = h => { const next = !!h; if (docHidden === next) return; docHidden = next; try { document.dispatchEvent(new Event("visibilitychange")); } catch (x) { report(x); } };
   class Document extends Node {
     get documentElement() { return this.children[0] || null; }
     _own(n) { if (this !== document) Object.defineProperty(n, FV_DOC, { value: this, configurable: true, writable: true }); return n; }
@@ -5255,7 +5267,7 @@
     get title() { const t = this.querySelector("title"); return t ? t.textContent.trim() : ""; } set title(v) { const t = this.querySelector("title"); if (t) t.textContent = v; else if (this.head) { const el = this.createElement("title"); el.textContent = v; this.head.appendChild(el); } }
     get readyState() { return global.__readyState || "loading"; }
     get cookie() { return String(call(63, 0, 0, "")); } set cookie(v) { call(64, 0, 0, String(v)); }
-    get referrer() { return this === document ? docReferrer : ""; } get characterSet() { return encodingOf(call(OP.CHARSET, this._id)); } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { if (this._ct) return this._ct; if (!this._xml) return "text/html"; /* a parsed XML document: its type by its root, as servers label them */ const r = this.documentElement, u = r && r.namespaceURI; return u === NS_HTML ? "application/xhtml+xml" : u === NS_SVG ? "image/svg+xml" : "application/xml"; } get compatMode() { return call(94, this._id) === "1" ? "BackCompat" : "CSS1Compat"; } get scrollingElement() { return this === document ? pageScroller() : null; } get hidden() { return false; } get visibilityState() { return "visible"; } get defaultView() { return window; } get implementation() { if (!this._impl) { this._impl = Object.create(DOMImplementation.prototype); this._impl._doc = this; } return this._impl; } get location() { return this === document ? location : null; } set location(v) { location.href = v; } get styleSheets() { return [...this.querySelectorAll("style,link[rel=stylesheet]")].filter(e => e.localName !== "style" || !e.hasAttribute("type") || /^\s*(text\/css)?\s*$/i.test(e.getAttribute("type"))).map(e => e.sheet).filter(Boolean); } get scripts() { return this._coll("script"); } get images() { return this._coll("img"); } get links() { return this._coll("a[href],area[href]"); } get forms() { return this._coll("form"); } get embeds() { return this._coll("embed"); } get plugins() { return this._coll("embed"); } get anchors() { return this._coll("a[name]"); }
+    get referrer() { return this === document ? docReferrer : ""; } get characterSet() { return encodingOf(call(OP.CHARSET, this._id)); } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { if (this._ct) return this._ct; if (!this._xml) return "text/html"; /* a parsed XML document: its type by its root, as servers label them */ const r = this.documentElement, u = r && r.namespaceURI; return u === NS_HTML ? "application/xhtml+xml" : u === NS_SVG ? "image/svg+xml" : "application/xml"; } get compatMode() { return call(94, this._id) === "1" ? "BackCompat" : "CSS1Compat"; } get scrollingElement() { return this === document ? pageScroller() : null; } get hidden() { return docHidden; } get visibilityState() { return docHidden ? "hidden" : "visible"; } get defaultView() { return window; } get implementation() { if (!this._impl) { this._impl = Object.create(DOMImplementation.prototype); this._impl._doc = this; } return this._impl; } get location() { return this === document ? location : null; } set location(v) { location.href = v; } get styleSheets() { return [...this.querySelectorAll("style,link[rel=stylesheet]")].filter(e => e.localName !== "style" || !e.hasAttribute("type") || /^\s*(text\/css)?\s*$/i.test(e.getAttribute("type"))).map(e => e.sheet).filter(Boolean); } get scripts() { return this._coll("script"); } get images() { return this._coll("img"); } get links() { return this._coll("a[href],area[href]"); } get forms() { return this._coll("form"); } get embeds() { return this._coll("embed"); } get plugins() { return this._coll("embed"); } get anchors() { return this._coll("a[name]"); }
     // (live, and reached by an element's id or name too: document.forms.search)
     _coll(sel) { const self = this; return listProxy(() => [...self.querySelectorAll(sel)]); } get fonts() { return fontSet1(); }
     get URL() { return this._blank ? "about:blank" : location.href; } get documentURI() { return this.URL; } get domain() { return location.hostname; }
@@ -8760,7 +8772,7 @@
     return out.join("\n").slice(0, 60000);
   };
   // the client shows the page from y down (a person scrolled): what scripts read, and the scroll event they wait for
-  global.__scrolled = y => { if (global.scrollY === y) return; global.scrollY = global.pageYOffset = y; document.dispatchEvent(new Event("scroll")); window.dispatchEvent(new Event("scroll")); if (ioObservers.size) ioPoke(); };
+  global.__scrolled = y => { if (global.scrollY === y) return; global.scrollY = global.pageYOffset = y; if (ioObservers.size) { ioPending = true; ioLook(true); } document.dispatchEvent(new Event("scroll")); window.dispatchEvent(new Event("scroll")); };
   global.alert = global.confirm = global.prompt = () => null;
   // HTML §7.2.2.4: the window's bars, each visible (Weibo's entry module names window.toolbar as a bare identifier)
   class BarProp { get visible() { return true; } }
@@ -9182,15 +9194,17 @@
       if (effect) this.effect = effect;
     }
     get effect() { return this._effect; }
+    _cssNative() { return !!(this._isCssAnim && !this._cssControlled); }
     set effect(e) {
       if (e === this._effect) return;
+      if (this._isCssAnim && this._effect) this._cssControlled = true;
       if (this._effect) { this._clearAll(); this._effect._anim = null; }
       if (e && e._anim) { e._anim.effect = null; }
       this._effect = e || null; if (e) e._anim = this;
       this._updateFinished(false, false); this._show();
     }
     get timeline() { return this._timeline; }
-    set timeline(t) { const ct = this.currentTime; this._timeline = t; if (this._start !== null && t === null) { this._hold = ct; this._start = null; } this._updateFinished(false, false); this._show(); }
+    set timeline(t) { if (this._isCssAnim) this._cssControlled = true; const ct = this.currentTime; this._timeline = t; if (this._start !== null && t === null) { this._hold = ct; this._start = null; } this._updateFinished(false, false); this._show(); }
     get ready() { return this._ready.p; }
     get finished() { return this._finished.p; }
     get replaceState() { return this._replace; }
@@ -9203,6 +9217,7 @@
     }
     set currentTime(v) {
       if (v === null) { if (this.currentTime !== null) throw new TypeError("currentTime cannot be set to null"); return; }
+      if (this._isCssAnim) this._cssControlled = true;
       this._silentTime(+v);
       if (this._pendingPause) { this._hold = +v; this._start = null; this._pendingPause = false; this._resolveReady(); }
       this._updateFinished(true, false); this._show();
@@ -9216,6 +9231,7 @@
     }
     get startTime() { return this._start; }
     set startTime(v) {
+      if (this._isCssAnim) this._cssControlled = true;
       const tl = this._tl(); v = v === null ? null : +v;
       if (tl === null && v !== null) { this._hold = null; }
       this._applyPendingRate();
@@ -9226,7 +9242,7 @@
       this._updateFinished(true, false); this._show();
     }
     get playbackRate() { return this._rate; }
-    set playbackRate(r) { this._pendingRate = null; const ct = this.currentTime; this._rate = +r; if (ct !== null) this._silentTime(ct); this._updateFinished(false, false); this._show(); }
+    set playbackRate(r) { if (this._isCssAnim) this._cssControlled = true; this._pendingRate = null; const ct = this.currentTime; this._rate = +r; if (ct !== null) this._silentTime(ct); this._updateFinished(false, false); this._show(); }
     _applyPendingRate() { if (this._pendingRate !== null) { this._rate = this._pendingRate; this._pendingRate = null; } }
     _end() { return this._effect ? this._effect.getComputedTiming().endTime : 0; }
     get playState() {
@@ -9239,7 +9255,7 @@
     _newReady() { if (this._ready.done) this._ready = newPromise(); }
     _resolveReady() { if (!this._ready.done) { this._ready.done = true; this._ready.res(this); } }
     _schedule() { animsLive.add(this); animTick(); }
-    play() { this._play(true); }
+    play() { if (this._isCssAnim) this._cssControlled = true; this._play(true); }
     _play(rewind) {
       const ct = this.currentTime, end = this._end(), rate = this._pendingRate !== null ? this._pendingRate : this._rate;
       let aborted = false, hasHold = false;
@@ -9254,6 +9270,7 @@
       this._updateFinished(false, false); this._schedule(); this._show();
     }
     pause() {
+      if (this._isCssAnim) this._cssControlled = true;
       if (this._pendingPause) return;
       if (this.playState === "paused" && !this._pendingPlay) return;
       let seek = null;
@@ -9264,6 +9281,7 @@
       this._updateFinished(false, false); this._schedule(); this._show();
     }
     finish() {
+      if (this._isCssAnim) this._cssControlled = true;
       const rate = this._pendingRate !== null ? this._pendingRate : this._rate, end = this._end();
       if (rate === 0 || (rate > 0 && end === Infinity)) throw new DOMException("cannot finish this animation", "InvalidStateError");
       this._applyPendingRate();
@@ -9276,6 +9294,7 @@
       this._updateFinished(true, true); this._show();
     }
     cancel() {
+      if (this._isCssAnim) this._cssControlled = true;
       if (this.playState !== "idle") {
         if (this.pending) { this._pendingPlay = this._pendingPause = false; if (!this._ready.done) { this._ready.done = true; this._ready.rej(abortError()); } this._ready = newPromise(); this._ready.res(this); this._ready.done = true; }
         if (!this._finished.done) { this._finished.done = true; this._finished.rej(abortError()); }
@@ -9287,12 +9306,14 @@
       this._show(); animsLive.delete(this);
     }
     reverse() {
+      if (this._isCssAnim) this._cssControlled = true;
       if (!this._timeline || this._tl() === null) throw new DOMException("no active timeline", "InvalidStateError");
       const old = this._pendingRate;
       this._pendingRate = -(this._pendingRate !== null ? this._pendingRate : this._rate);
       try { this._play(true); } catch (e) { this._pendingRate = old; throw e; }
     }
     updatePlaybackRate(r) {
+      if (this._isCssAnim) this._cssControlled = true;
       this._pendingRate = +r;
       const state = this.playState;
       if (this.pending) { this._schedule(); return; }
@@ -9380,12 +9401,13 @@
       }
       if (best) {
         const vals = best._effect._values(best._effect.getComputedTiming().progress);
+        const bflag = best._cssNative() ? 1 : 0;
         for (const [n, a, b, p, ca, cb] of vals) if (n === name) {
-          call(44, el._id, 0, n, [a ?? "\u0002", b ?? "\u0002", p, "linear", ca === "auto" ? "replace" : ca, cb === "auto" ? "replace" : cb].join("\u0001"));
+          call(44, el._id, bflag, n, [a ?? "\u0002", b ?? "\u0002", p, "linear", ca === "auto" ? "replace" : ca, cb === "auto" ? "replace" : cb].join("\u0001"));
           return;
         }
       }
-      call(44, el._id, 0, name, "");
+      call(44, el._id, this._cssNative() ? 1 : 0, name, "");
     }
     _clear(el) { if (this._effect) for (const k of this._effect._props()) this._clearProp(el, k); }
     _clearAll() { if (this._effect && this._effect._target) this._clear(this._effect._target); }
@@ -9393,11 +9415,12 @@
     _show() {
       const e = this._effect; if (!e || !e._target || e._target._id === undefined || e._pseudo) return;
       this._shownAt = virtual;
+      const flag = this._cssNative() ? 1 : 0;
       const ct = this.playState === "idle" ? null : e.getComputedTiming().progress;
       const vals = ct === null ? [] : e._values(ct);
       const shown = new Set(vals.map(v => v[0]));
       for (const [name, a, b, p, ca, cb] of vals)
-        call(44, e._target._id, 0, name, [a ?? "\u0002", b ?? "\u0002", p, "linear", ca === "auto" ? "replace" : ca, cb === "auto" ? "replace" : cb].join("\u0001"));
+        call(44, e._target._id, flag, name, [a ?? "\u0002", b ?? "\u0002", p, "linear", ca === "auto" ? "replace" : ca, cb === "auto" ? "replace" : cb].join("\u0001"));
       for (const name of e._props()) if (!shown.has(name)) this._clearProp(e._target, name);
     }
   }
@@ -9419,7 +9442,7 @@
       allAnims.push(new WeakRef(this));
       // (it started when the style changed, at the page's time then: no frame to wait for)
       if (isFinite(start)) { this._start = start; this._hold = null; this._updateFinished(false, false); this._schedule(); this._show(); }
-      else this.play();
+      else { this._play(true); }
     }
     get transitionProperty() { return this._prop; }
     _show() { super._show(); this._phaseEvents(); }
@@ -9473,13 +9496,13 @@
       this.effect = effect;
       allAnims.push(new WeakRef(this));
       if (isFinite(start)) { this._start = start; this._hold = null; this._updateFinished(false, false); this._schedule(); this._show(); }
-      else this.play();
-      if (cssList(el, "animation-play-state", i) === "paused") this.pause();
+      else { this._play(true); }
+      if (cssList(el, "animation-play-state", i) === "paused") { this.pause(); this._cssControlled = false; }
     }
     get animationName() { return this._name; }
     _frame() {
       const el = this._effect && this._effect._target;
-      if (!el || !el.isConnected) { if (el) animRunning.delete(el._id + "|" + this._name); this.cancel(); return; }
+      if (!el || !el.isConnected) { if (el) animRunning.delete(el._id + "|" + this._name); const was = this._cssControlled; this.cancel(); this._cssControlled = was; return; }
       super._frame();
     }
     _show() { super._show(); this._phaseEvents(); }
@@ -9660,6 +9683,7 @@
   MutationObserver.prototype.takeRecords = function takeRecords() { const r = this._records; this._records = []; return r; };
   defGlobal("MutationObserver", MutationObserver);
   const ioObservers = new Set(); let ioTimer = null, ioVersion = -1, ioLast = -1e9, ioPending = false;
+  let ioBoxVer = -1, ioBoxW = -1, ioBoxH = -1; const ioBoxCache = new Map();
   const ioLook = frame => {
     if (!frame) ioTimer = null;
     const now = performance.now();
@@ -9756,25 +9780,34 @@
       const px = (k, size) => (m[k].u === "%" ? (m[k].n * size) / 100 : m[k].n);
       const bounds = { left: rootRect.left - px(3, w), top: rootRect.top - px(0, h), right: rootRect.right + px(1, w), bottom: rootRect.bottom + px(2, h) };
       const sx = global.scrollX || 0, sy = global.scrollY || 0, rootId = this.root && !doc ? this.root._id : 0;
+      if (rootId === 0) {
+        const curVer = domVersion();
+        if (curVer !== ioBoxVer || innerWidth !== ioBoxW || innerHeight !== ioBoxH) {
+          ioBoxCache.clear(); ioBoxVer = curVer; ioBoxW = innerWidth; ioBoxH = innerHeight;
+        }
+      }
       for (const [e, st] of this._on) {
         // (its box and what its clipping ancestors up to the root leave of it, from the host in one call: each
         // ancestor's style and box asked from here made each look grow with the page's depth)
-        const [box, clip] = call(OP.INTERSECT, e._id, rootId).split("|");
-        const q = box.split(",").map(Number);
-        const br = new global.DOMRect(q[0] - sx, q[1] - sy, q[2], q[3]);
-        let r = plain(br), inter = null;
-        if (clip !== "-") {
-          const c = clip.split(",").map(Number);
-          inter = intersect({ left: c[0] - sx, top: c[1] - sy, right: c[2] - sx, bottom: c[3] - sy }, bounds);
+        let entry = rootId === 0 ? ioBoxCache.get(e._id) : undefined;
+        if (entry === undefined) {
+          const [box, clip] = call(OP.INTERSECT, e._id, rootId).split("|");
+          const q = box.split(",").map(Number);
+          const c = clip !== "-" ? clip.split(",").map(Number) : null;
+          entry = [q[0], q[1], q[2], q[3], c];
+          if (rootId === 0) ioBoxCache.set(e._id, entry);
         }
+        const bx = entry[0] - sx, by = entry[1] - sy, bw = entry[2], bh = entry[3], c = entry[4];
+        const inter = c ? intersect({ left: c[0] - sx, top: c[1] - sy, right: c[2] - sx, bottom: c[3] - sy }, bounds) : null;
         const isInter = !!inter;
-        const area = (r.right - r.left) * (r.bottom - r.top), ia = inter ? (inter.right - inter.left) * (inter.bottom - inter.top) : 0;
+        const area = bw * bh, ia = inter ? (inter.right - inter.left) * (inter.bottom - inter.top) : 0;
         const ratio = isInter ? (area > 0 ? Math.min(1, ia / area) : 1) : 0;
         let idx = 0; if (isInter) { idx = this.thresholds.length; for (let i = 0; i < this.thresholds.length; i++) if (this.thresholds[i] > ratio) { idx = i; break; } }
         if (idx === st.idx && isInter === st.inter) continue;
         st.idx = idx; st.inter = isInter;
+        const br = new global.DOMRect(bx, by, bw, bh);
         const R = q => q ? new global.DOMRectReadOnly(q.left, q.top, q.right - q.left, q.bottom - q.top) : new global.DOMRectReadOnly(0, 0, 0, 0);
-        out.push(new IntersectionObserverEntry({ time: now, rootBounds: R(bounds), boundingClientRect: br instanceof global.DOMRectReadOnly ? br : R(r), intersectionRect: R(inter), isIntersecting: isInter, intersectionRatio: ratio, target: e, isVisible: false }));
+        out.push(new IntersectionObserverEntry({ time: now, rootBounds: R(bounds), boundingClientRect: br instanceof global.DOMRectReadOnly ? br : R(plain(br)), intersectionRect: R(inter), isIntersecting: isInter, intersectionRatio: ratio, target: e, isVisible: false }));
       }
       return out;
     }
@@ -16977,7 +17010,7 @@
   // here, given to the host's own calls only, which name them with its key: __fvH(key).__click(...)
   {
     const hostOnly = Object.create(null);
-    for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvSetLang", "__fvTabWidth", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty"]) {
+    for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvSetLang", "__fvTabWidth", "__fvSetHidden", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty"]) {
       const f = global[k]; if (typeof f === "function") { hostOnly[k] = f; delete global[k]; }
     }
     Object.freeze(hostOnly);
