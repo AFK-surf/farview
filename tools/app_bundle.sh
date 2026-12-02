@@ -25,6 +25,7 @@
 #   FV_VERSION          bundle short version (default: 0.1.0; leading 'v' stripped)
 #   FV_BUILD            bundle build number (default: 1)
 #   FV_SIGN_IDENTITY    codesign identity (default: "-" ad-hoc; any other identity enables hardened runtime + JIT entitlements)
+#   FV_SIGN_KEYCHAIN    keychain holding FV_SIGN_IDENTITY (optional; tools/mac_signing.sh import sets it)
 #   FV_MAKE_DMG         set to 1 to package dist/Farview-<version>-macos-<arch>.dmg
 #   FV_DMG_OUT          optional explicit output path for the .dmg
 #   FV_SKIP_LSREGISTER  set to 1 to skip LaunchServices registration (e.g. in CI)
@@ -381,8 +382,11 @@ $A/Contents/MacOS/pion-app"
   fi
 
   # Sign inside-out: Frameworks -> helper binaries -> bundle.
-  # Non-ad-hoc identities (Developer ID name or SHA-1) enable hardened runtime with V8 JIT entitlements.
+  # Non-ad-hoc identities (Developer ID name or SHA-1) enable hardened runtime with V8 JIT entitlements; pion-host also
+  # keeps loading libraries not signed by our team (dlopen of Homebrew's FFmpeg in native/page/media_av.c).
+  # FV_SIGN_KEYCHAIN names the keychain that holds the identity (tools/mac_signing.sh import).
   if [ "$FV_SIGN_IDENTITY" != "-" ]; then
+    set -- ${FV_SIGN_KEYCHAIN:+--keychain "$FV_SIGN_KEYCHAIN"}
     ENT_FILE=$(mktemp)
     trap 'rm -f "$ENT_FILE"' EXIT
     cat > "$ENT_FILE" <<'EOF'
@@ -392,16 +396,17 @@ $A/Contents/MacOS/pion-app"
 <dict>
   <key>com.apple.security.cs.allow-jit</key><true/>
   <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+  <key>com.apple.security.cs.disable-library-validation</key><true/>
 </dict>
 </plist>
 EOF
     for f in "$A/Contents/Frameworks/"*; do
       [ -f "$f" ] || continue
-      codesign --force --options runtime --timestamp --sign "$FV_SIGN_IDENTITY" "$f"
+      codesign --force --options runtime --timestamp "$@" --sign "$FV_SIGN_IDENTITY" "$f"
     done
-    codesign --force --options runtime --timestamp --entitlements "$ENT_FILE" --sign "$FV_SIGN_IDENTITY" "$A/Contents/MacOS/pion-host"
-    codesign --force --options runtime --timestamp --sign "$FV_SIGN_IDENTITY" "$A/Contents/MacOS/pion-app"
-    codesign --force --options runtime --timestamp --sign "$FV_SIGN_IDENTITY" "$A"
+    codesign --force --options runtime --timestamp "$@" --entitlements "$ENT_FILE" --sign "$FV_SIGN_IDENTITY" "$A/Contents/MacOS/pion-host"
+    codesign --force --options runtime --timestamp "$@" --sign "$FV_SIGN_IDENTITY" "$A/Contents/MacOS/pion-app"
+    codesign --force --options runtime --timestamp "$@" --sign "$FV_SIGN_IDENTITY" "$A"
     rm -f "$ENT_FILE"
     trap - EXIT
   else
