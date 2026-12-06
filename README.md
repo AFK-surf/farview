@@ -6,7 +6,7 @@ Instead of streaming video frames or opaque draw commands, the host synchronizes
 
 ## Architecture
 
-- **`pion/packages/`** — pure-Pion workspace packages (72 package manifests total including `pion/cmd/`):
+- **`pion/packages/`** — pure-Pion workspace packages (77 package manifests total including `pion/cmd/`):
   - **Portable core** (shared by host and client, zero host V8/`fetch`/OS-only stubs): `html`, `css`, `layout`, `woff2`, `brotli`, `url`, `display`, `doc` (synced DOM), `proto` (wire protocol), `fvpaint` (`paint/`), `intmap`, `fvdmath` (`dmath/`), `stage` (draws a tab as `invar` UI nodes).
   - **Host runtime**: `page` / `page_js` / `page_mid` / `page_aux` (DOM, scripts, prelude), `js` (V8 bridge via `libnode`), `fetch` and `net` (`curl-impersonate`), `hostfont` (host `FontBackend`), `raster` (`invar/skia` + `invar/pixels` + `invar/svg` + `invar/font`), `wire`, `media`, `webauthn`, `agent_cli`, `host_core`, `farview_core` (PDF export via shared `AFK-surf/pion-packages` `pdf`).
 - **`pion/cmd/`** — 10 native binaries: `host`, `agent`, `app` (Farview's `invar` desktop client), `wpt`, `layout`, `probe`, `docshot`, `html5lib`, `jsprobe`, `unpack`.

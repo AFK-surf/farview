@@ -1,5 +1,6 @@
-# Fetches pinned pure-Pion native dependencies for Windows x64 (MSVC ABI) into deps/:
+# Fetches pinned pure-Pion native and package dependencies for Windows x64 (MSVC ABI) into deps/:
 #   - AFK-surf/invar (OpenType shaping, Skia/pixels/dmath raster, D3D11/DirectWrite/WIC/WebView2 host)
+#   - AFK-surf/pion-packages (shared PDF/flate packages)
 #   - Microsoft.Web.WebView2 1.0.4258.31 NuGet SDK (header + WebView2LoaderStatic.lib)
 #   - lexiforest/curl-impersonate v2.3.2 x86_64-win32 (Chrome TLS fingerprint libcurl + BoringSSL)
 #   - metacall/libnode v24.10.0 (libnode.dll + filtered V8/Node/UV import lib) + Node.js v24.10.0 headers & LICENSE
@@ -35,37 +36,37 @@ function Download-File([string]$Url, [string]$OutFile) {
   Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
 }
 
+function Sync-GitDep([string]$RepoUrl, [string]$Rev, [string]$Dir, [string]$Label) {
+  if (-not $Force -and (Test-Path "$Dir/.git")) {
+    $cur = (& git -C $Dir rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $cur.Trim() -eq $Rev) {
+      Write-Host "deps_pion_win: $Dir already at $Rev"
+      return
+    }
+  }
+  if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir }
+  New-Item -ItemType Directory -Force -Path 'deps' | Out-Null
+  & git clone -q -c core.autocrlf=false --depth 1 $RepoUrl $Dir
+  if ($LASTEXITCODE -ne 0) { throw "git clone $Label failed" }
+  $cur = (& git -C $Dir rev-parse HEAD).Trim()
+  if ($cur -ne $Rev) {
+    & git -C $Dir fetch -q --depth 1 origin $Rev
+    if ($LASTEXITCODE -ne 0) { throw "git fetch $Label rev failed" }
+    & git -C $Dir -c core.autocrlf=false checkout -q $Rev
+    if ($LASTEXITCODE -ne 0) { throw "git checkout $Label rev failed" }
+  }
+  $actual = (& git -C $Dir rev-parse HEAD).Trim()
+  if ($actual -ne $Rev) { throw "$Label rev mismatch: got $actual, expected $Rev" }
+  Write-Host "deps_pion_win: $Dir ready at $($actual.Substring(0, 8))"
+}
+
 $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("fv-deps-win-" + $PID)
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 
 try {
-  # 1. AFK-surf/invar (pinned)
-  $invarRev = $depsEnv['INVAR_REV']
-  $invarDir = 'deps/invar'
-  $invarReady = $false
-  if (-not $Force -and (Test-Path "$invarDir/.git")) {
-    $cur = (& git -C $invarDir rev-parse HEAD 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $cur.Trim() -eq $invarRev) {
-      Write-Host "deps_pion_win: $invarDir already at $invarRev"
-      $invarReady = $true
-    }
-  }
-  if (-not $invarReady) {
-    if (Test-Path $invarDir) { Remove-Item -Recurse -Force $invarDir }
-    New-Item -ItemType Directory -Force -Path 'deps' | Out-Null
-    & git clone -q -c core.autocrlf=false --depth 1 https://github.com/AFK-surf/invar.git $invarDir
-    if ($LASTEXITCODE -ne 0) { throw 'git clone AFK-surf/invar failed' }
-    $cur = (& git -C $invarDir rev-parse HEAD).Trim()
-    if ($cur -ne $invarRev) {
-      & git -C $invarDir fetch -q --depth 1 origin $invarRev
-      if ($LASTEXITCODE -ne 0) { throw 'git fetch invar rev failed' }
-      & git -C $invarDir -c core.autocrlf=false checkout -q $invarRev
-      if ($LASTEXITCODE -ne 0) { throw 'git checkout invar rev failed' }
-    }
-    $actual = (& git -C $invarDir rev-parse HEAD).Trim()
-    if ($actual -ne $invarRev) { throw "invar rev mismatch: got $actual, expected $invarRev" }
-    Write-Host "deps_pion_win: $invarDir ready at $($actual.Substring(0, 8))"
-  }
+  # 1. AFK-surf/invar and AFK-surf/pion-packages (pinned)
+  Sync-GitDep 'https://github.com/AFK-surf/invar.git' $depsEnv['INVAR_REV'] 'deps/invar' 'invar'
+  Sync-GitDep 'https://github.com/AFK-surf/pion-packages.git' $depsEnv['PION_PACKAGES_REV'] 'deps/pion-packages' 'pion-packages'
 
   # 2. Microsoft.Web.WebView2 NuGet SDK (required by invar's Windows host)
   $wv2Ver = $depsEnv['WEBVIEW2_VER']
