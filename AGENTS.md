@@ -11,7 +11,7 @@ vars; this file holds only what you must not get wrong.
     synced DOM), `proto` (the wire), `fvpaint`, `intmap`, `fvdmath`, `stage` (draws a tab as `invar` UI nodes).
   - Host runtime packages: `page` / `page_js` / `page_mid` / `page_aux` (DOM, scripts, prelude), `js` (V8 bridge),
     `fetch` and `net` (`curl-impersonate`), `hostfont` (the host's `FontBackend`), `raster` (`invar/skia` + `invar/pixels`),
-    `wire`, `media`, `webauthn`, `pdf_export`, `agent_cli`, `host_core`, `farview_core`.
+    `wire`, `media`, `webauthn`, `agent_cli`, `host_core`, `farview_core` (PDF export uses shared `AFK-surf/pion-packages` `pdf`).
 - `pion/cmd/` — 10 native binaries: `host`, `agent`, `app` (Farview's own `invar` desktop client), `wpt`, `layout`,
   `probe`, `docshot`, `html5lib`, `jsprobe`, `unpack`.
 - `native/` — shared C/C++ shims linked by host packages (`net`, `fetch`, `js`, `hostfont`, `page`).
