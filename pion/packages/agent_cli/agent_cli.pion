@@ -129,18 +129,18 @@ pub fn base64_encode(data : Bytes) -> String {
   out.to_string()
 }
 
-fn upload_lines(w : World, paths : String) -> Option[String] {
+fn upload_lines_with_io(paths : String, read_bytes_fn : (String) -> Option[Bytes], print_fn : (String) -> Unit) -> Option[String] {
   let parts = paths.split(",")
   let lines : Array[String] = []
   let mut i = 0
   while i < parts.length() {
     let path = parts[i].trim()
-    match fs_read_bytes(w, path) {
-      Result::Err(_) => {
-        io_println(w, "upload: could not read " + path)
+    match read_bytes_fn(path) {
+      Option::None => {
+        print_fn("upload: could not read " + path)
         return Option::None
       }
-      Result::Ok(data) => {
+      Option::Some(data) => {
         let k = rev_index_of(path, "/")
         let name = if k >= 0 { path.slice(k + 1, path.length()) } else { path }
         lines.push(name + "\t" + mime_type_of(name) + "\t" + base64_encode(data))
@@ -151,7 +151,7 @@ fn upload_lines(w : World, paths : String) -> Option[String] {
   Option::Some(lines.join("\n"))
 }
 
-pub fn parse_step_message(w : World, s : String) -> Option[wire::Message] {
+pub fn parse_step_message_with_io(s : String, read_bytes_fn : (String) -> Option[Bytes], print_fn : (String) -> Unit) -> Option[wire::Message] {
   if s == "look" {
     Option::Some(wire::Message::Look)
   } else if s.starts_with("click:") {
@@ -202,12 +202,12 @@ pub fn parse_step_message(w : World, s : String) -> Option[wire::Message] {
     let rest = s.slice(7, s.length())
     let k = rev_index_of(rest, "=")
     if k >= 0 {
-      match upload_lines(w, rest.slice(k + 1, rest.length())) {
+      match upload_lines_with_io(rest.slice(k + 1, rest.length()), read_bytes_fn, print_fn) {
         Option::Some(lines) => Option::Some(wire::Message::Act("upload", rest.slice(0, k), lines))
         Option::None => Option::None
       }
     } else {
-      io_println(w, "upload: say upload:selector=file[,file...]")
+      print_fn("upload: say upload:selector=file[,file...]")
       Option::None
     }
   } else if s == "downloads" {
@@ -219,35 +219,49 @@ pub fn parse_step_message(w : World, s : String) -> Option[wire::Message] {
   } else if s == "reload" {
     Option::Some(wire::Message::Reload)
   } else {
-    io_println(w, "unknown step " + s)
+    print_fn("unknown step " + s)
     Option::None
   }
 }
 
-pub fn run_agent(w : World, host : String, port : Int, steps : Array[String], print_out : Bool) -> Array[String] {
+pub fn parse_step_message(w : World, s : String) -> Option[wire::Message] {
+  parse_step_message_with_io(
+    s,
+    fn(path : String) -> Option[Bytes] {
+      match fs_read_bytes(w, path) {
+        Result::Ok(data) => Option::Some(data)
+        Result::Err(_) => Option::None
+      }
+    },
+    fn(line : String) -> Unit { io_println(w, line) },
+  )
+}
+
+pub fn run_agent_on_sock(
+  sock : Int,
+  steps : Array[String],
+  print_fn : (String) -> Unit,
+  write_bytes_fn : (String, Bytes) -> Bool,
+  read_bytes_fn : (String) -> Option[Bytes],
+  now_ms_fn : () -> Int64,
+) -> (Array[String], Int) {
   let outputs : Array[String] = []
   let emit = fn(line : String) {
     outputs.push(line)
-    if print_out {
-      io_println(w, line)
-    }
-  }
-  let sock = net::connect(host, port)
-  if sock < 0 {
-    emit("no tab to drive at " + host + ":" + port.to_string())
-    return outputs
+    print_fn(line)
   }
   let framer = wire::Framer::new()
   let mut over = false
+  let mut failed = false
   let mut si = 0
   while si < steps.length() && !over {
     let s = steps[si]
     si = si + 1
     if s.starts_with("wait:") {
       let wait_ms = parse_port(s.slice(5, s.length())).to_int64()
-      let end = clock_now_ms(w) + wait_ms
-      while !over && clock_now_ms(w) < end {
-        let rem = (end - clock_now_ms(w)).to_int()
+      let end = now_ms_fn() + wait_ms
+      while !over && now_ms_fn() < end {
+        let rem = (end - now_ms_fn()).to_int()
         let timeout = if rem > 0 { rem } else { 1 }
         match net::recv(sock, timeout) {
           Option::Some(chunk) => if chunk.length() > 0 {
@@ -259,6 +273,7 @@ pub fn run_agent(w : World, host : String, port : Int, steps : Array[String], pr
                   Option::Some(wire::Message::Taken) => {
                     emit("the person took the tab back")
                     over = true
+                    failed = true
                   }
                   _ => ()
                 }
@@ -269,13 +284,14 @@ pub fn run_agent(w : World, host : String, port : Int, steps : Array[String], pr
           Option::None => {
             emit("the host closed the connection")
             over = true
+            failed = true
           }
         }
       }
       continue
     }
-    match parse_step_message(w, s) {
-      Option::None => continue
+    match parse_step_message_with_io(s, read_bytes_fn, print_fn) {
+      Option::None => failed = true
       Option::Some(msg) => {
         let _ = net::send(sock, wire::encode(msg))
         let mut answered = false
@@ -284,10 +300,12 @@ pub fn run_agent(w : World, host : String, port : Int, steps : Array[String], pr
             Option::None => {
               emit("the host closed the connection")
               over = true
+              failed = true
             }
             Option::Some(chunk) => if chunk.length() == 0 {
               emit(s + ": no answer")
               answered = true
+              failed = true
             } else {
               framer.push(chunk)
               let mut more = true
@@ -313,29 +331,43 @@ pub fn run_agent(w : World, host : String, port : Int, steps : Array[String], pr
                         s
                       }
                       emit("== " + shown + "\n" + v)
+                      if s.starts_with("pdf:") || s.starts_with("shot:") {
+                        failed = true
+                      }
                       answered = true
                     }
                     Option::Some(wire::Message::Shot(png)) => {
                       let path = s.slice(5, s.length())
-                      match fs_write_bytes(w, path, png) {
-                        Result::Ok(_) => ()
-                        Result::Err(_) => emit("shot: could not write " + path)
+                      if png.length() == 0 {
+                        emit("shot: empty PNG response for " + path)
+                        failed = true
+                      } else {
+                        if !write_bytes_fn(path, png) {
+                          emit("shot: could not write " + path)
+                          failed = true
+                        }
+                        emit("== " + s + "\n" + png.length().to_string() + " bytes")
                       }
-                      emit("== " + s + "\n" + png.length().to_string() + " bytes")
                       answered = true
                     }
                     Option::Some(wire::Message::Pdf(pdf)) => {
                       let path = s.slice(4, s.length())
-                      match fs_write_bytes(w, path, pdf) {
-                        Result::Ok(_) => ()
-                        Result::Err(_) => emit("pdf: could not write " + path)
+                      if pdf.length() == 0 {
+                        emit("pdf: empty PDF response for " + path)
+                        failed = true
+                      } else {
+                        if !write_bytes_fn(path, pdf) {
+                          emit("pdf: could not write " + path)
+                          failed = true
+                        }
+                        emit("== " + s + "\n" + pdf.length().to_string() + " bytes")
                       }
-                      emit("== " + s + "\n" + pdf.length().to_string() + " bytes")
                       answered = true
                     }
                     Option::Some(wire::Message::Taken) => {
                       emit("the person took the tab back")
                       over = true
+                      failed = true
                     }
                     _ => ()
                   }
@@ -348,15 +380,71 @@ pub fn run_agent(w : World, host : String, port : Int, steps : Array[String], pr
       }
     }
   }
+  (outputs, if failed { 1 } else { 0 })
+}
+
+pub fn run_agent_with_io(
+  host : String,
+  port : Int,
+  steps : Array[String],
+  print_fn : (String) -> Unit,
+  write_bytes_fn : (String, Bytes) -> Bool,
+  read_bytes_fn : (String) -> Option[Bytes],
+  now_ms_fn : () -> Int64,
+) -> (Array[String], Int) {
+  let sock = net::connect(host, port)
+  if sock < 0 {
+    let line = "no tab to drive at " + host + ":" + port.to_string()
+    print_fn(line)
+    return ([line], 1)
+  }
+  let res = run_agent_on_sock(sock, steps, print_fn, write_bytes_fn, read_bytes_fn, now_ms_fn)
   net::close(sock)
+  res
+}
+
+pub fn run_agent_with_status(
+  w : World,
+  host : String,
+  port : Int,
+  steps : Array[String],
+  print_out : Bool,
+) -> (Array[String], Int) {
+  run_agent_with_io(
+    host,
+    port,
+    steps,
+    fn(line : String) -> Unit {
+      if print_out {
+        io_println(w, line)
+      }
+    },
+    fn(path : String, data : Bytes) -> Bool {
+      match fs_write_bytes(w, path, data) {
+        Result::Ok(_) => true
+        Result::Err(_) => false
+      }
+    },
+    fn(path : String) -> Option[Bytes] {
+      match fs_read_bytes(w, path) {
+        Result::Ok(data) => Option::Some(data)
+        Result::Err(_) => Option::None
+      }
+    },
+    fn() -> Int64 { clock_now_ms(w) },
+  )
+}
+
+pub fn run_agent(w : World, host : String, port : Int, steps : Array[String], print_out : Bool) -> Array[String] {
+  let (outputs, _) = run_agent_with_status(w, host, port, steps, print_out)
   outputs
 }
 
-fn main(w : World) -> Unit {
+fn main(w : World) -> Int {
   let a = world_args(w)
   if a.length() < 3 {
     io_println(w, "usage: agent <host> <port> [steps...]")
-    return
+    return 2
   }
   let host = a[1]
   let port = parse_port(a[2])
@@ -366,5 +454,6 @@ fn main(w : World) -> Unit {
     steps.push(a[i])
     i = i + 1
   }
-  let _ = run_agent(w, host, port, steps, true)
+  let (_, status) = run_agent_with_status(w, host, port, steps, true)
+  status
 }

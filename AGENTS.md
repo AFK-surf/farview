@@ -11,7 +11,7 @@ vars; this file holds only what you must not get wrong.
     synced DOM), `proto` (the wire), `fvpaint`, `intmap`, `fvdmath`, `stage` (draws a tab as `invar` UI nodes).
   - Host runtime packages: `page` / `page_js` / `page_mid` / `page_aux` (DOM, scripts, prelude), `js` (V8 bridge),
     `fetch` and `net` (`curl-impersonate`), `hostfont` (the host's `FontBackend`), `raster` (`invar/skia` + `invar/pixels`),
-    `wire`, `media`, `webauthn`, `pdf_export`, `agent_cli`, `host_core`, `farview_core`.
+    `wire`, `media`, `webauthn`, `agent_cli`, `host_core`, `farview_core` (PDF export uses shared `AFK-surf/pion-packages` `pdf`).
 - `pion/cmd/` — 10 native binaries: `host`, `agent`, `app` (Farview's own `invar` desktop client), `wpt`, `layout`,
   `probe`, `docshot`, `html5lib`, `jsprobe`, `unpack`.
 - `native/` — shared C/C++ shims linked by host packages (`net`, `fetch`, `js`, `hostfont`, `page`).
@@ -33,7 +33,7 @@ vars; this file holds only what you must not get wrong.
 - **Never move to "host paints `Op[]` / video frames, client replays them".** The host syncs the authoritative DOM,
   stylesheets, CSSOM, iframes, selection and resources; the client runs `css` + `layout` itself and draws native `invar`
   nodes, keeping interaction state and form editing local.
-- **Pure Pion**: the repository is 100% pure Pion (72 `pion.toml` manifests across `pion/packages/` and `pion/cmd/`).
+- **Pure Pion**: the repository is 100% pure Pion (77 `pion.toml` manifests across `pion/packages/` and `pion/cmd/`).
 - **Cross-platform / Windows alignment**:
   - Every `pion.toml` that declares native `c_sources` must also declare `[link.windows]` (enforced by CI).
   - Socket, threading, `dlopen`, `setenv`, and filesystem shims in `native/` must include `native/win_compat.h` unconditionally (using `fv_sock_*`, `fv_win_wsa_init()`, and `#ifdef _WIN32` where Win32 APIs differ) so macOS, Linux, and Windows x64 MSVC all compile cleanly.
@@ -69,7 +69,7 @@ vars; this file holds only what you must not get wrong.
 ```sh
 sh tools/deps_pion.sh                           # fetches pinned deps/invar + deps/curl-impersonate
 pionc fmt --check --json pion/packages pion/cmd # formatting check
-pionc check --json pion/packages                # fast typecheck across 62 library + 10 cmd = 72 manifests
+pionc check --json pion/packages                # fast typecheck across 66 library + 11 cmd = 77 manifests
 pionc test --deps --json pion/packages          # full workspace unit test suite (1,577 tests)
 pionc build pion/cmd/host -o out/pion-host      # build native binary (host/agent/app/wpt/layout/...)
 bash tools/package_pion.sh                      # self-contained macOS/Linux release tarball in dist/

@@ -87,6 +87,7 @@ if [ "$SELF_TEST" = 1 ]; then
     cat > "$d/tools/deps.env" <<'EOF'
 PION_REV=1111111111111111111111111111111111111111
 INVAR_REV=2222222222222222222222222222222222222222
+PION_PACKAGES_REV=3333333333333333333333333333333333333333
 CURL_IMPERSONATE_VER=v2.3.2
 NODE_WIN_VER=v24.10.0
 WEBVIEW2_VER=1.0.4258.31
@@ -179,12 +180,14 @@ if [ ! -f tools/deps.env ]; then
 else
   PION_REV="$(env_get PION_REV)"
   INVAR_REV="$(env_get INVAR_REV)"
+  PION_PACKAGES_REV="$(env_get PION_PACKAGES_REV)"
   CI_VER="$(env_get CURL_IMPERSONATE_VER)"
   NODE_WIN_VER="$(env_get NODE_WIN_VER)"
   WEBVIEW2_VER="$(env_get WEBVIEW2_VER)"
   NODE_SPEC="$(grep -rhoE "nodejs=[0-9]+\.\*" .github/workflows tools 2>/dev/null | head -n 1)"
   printf '  %-18s %s\n' "pion" "${PION_REV:-<unset>}"
   printf '  %-18s %s\n' "invar" "${INVAR_REV:-<unset>}"
+  printf '  %-18s %s\n' "pion-packages" "${PION_PACKAGES_REV:-<unset>}"
   printf '  %-18s %s  (TLS: bundled BoringSSL)\n' "curl-impersonate" "${CI_VER:-<unset>}"
   printf '  %-18s %s  (macOS/Linux libnode, V8 follows Node)\n' "node/V8" "${NODE_SPEC:-<unset>}"
   printf '  %-18s %s  (Windows libnode, V8 follows Node)\n' "node/V8 (win)" "${NODE_WIN_VER:-<unset>}"
@@ -194,16 +197,17 @@ else
 |---|---|
 | pion | \`${PION_REV:-unset}\` |
 | invar | \`${INVAR_REV:-unset}\` |
+| pion-packages | \`${PION_PACKAGES_REV:-unset}\` |
 | curl-impersonate (BoringSSL) | \`${CI_VER:-unset}\` |
 | Node.js / V8 (macOS, Linux) | \`${NODE_SPEC:-unset}\` |
 | Node.js / V8 (Windows) | \`${NODE_WIN_VER:-unset}\` |
 | WebView2 SDK | \`${WEBVIEW2_VER:-unset}\` |
 
 "
-  for key in PION_REV INVAR_REV CURL_IMPERSONATE_VER; do
+  for key in PION_REV INVAR_REV PION_PACKAGES_REV CURL_IMPERSONATE_VER; do
     [ -n "$(env_get $key)" ] || violation pin-missing "tools/deps.env" "$key is not pinned"
   done
-  for rev_key in PION_REV INVAR_REV; do
+  for rev_key in PION_REV INVAR_REV PION_PACKAGES_REV; do
     v="$(env_get $rev_key)"
     if [ -n "$v" ] && ! printf '%s' "$v" | grep -qE '^[0-9a-f]{40}$'; then
       violation pin-floating "tools/deps.env" "$rev_key must be a full 40-hex commit, got '$v'"
@@ -329,8 +333,8 @@ if pinned:
       note "  Windows libnode ${NODE_WIN_VER} has no newer Node.js 24 security release"
     fi
   fi
-  # pion / invar: how far the pins trail main (informational).
-  for pair in "pion:${PION_REV:-}" "invar:${INVAR_REV:-}"; do
+  # pion / invar / pion-packages: how far the pins trail main (informational).
+  for pair in "pion:${PION_REV:-}" "invar:${INVAR_REV:-}" "pion-packages:${PION_PACKAGES_REV:-}"; do
     name="${pair%%:*}"; pin="${pair#*:}"
     head="$(git ls-remote "https://github.com/AFK-surf/$name.git" refs/heads/main 2>/dev/null | cut -f1)"
     if [ -z "$head" ]; then
