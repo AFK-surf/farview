@@ -1,0 +1,2310 @@
+///| Scene tree builder: maps `display::Item[]` onto `invar/view` nodes with keyed incremental reuse,
+///| native GPU similarity transforms, `invar/paint::Glass::frosted`, and `invar/skia` gradients/shadows.
+///| 1:1 port of `client/src/stage/scene.mbt`.
+
+import "display"
+import "dmath"
+import "paint"
+import "skia"
+import "signals"
+import "text"
+import "view"
+import "ui"
+
+fn ink(c : Int) -> Int64 {
+  c.to_int64() & 0xFFFFFFFFL
+}
+
+struct SceneKid {
+  key : String
+  item : display::Item
+  nest : Bool
+}
+
+impl Eq for SceneKid {
+  fn equal(self : SceneKid, other : SceneKid) -> Bool {
+    self.key == other.key && self.nest == other.nest && display::item_eq(self.item, other.item)
+  }
+}
+
+struct Group {
+  item : Option[display::Item]
+  kids : Array[SceneKid]
+  turned : Map[String, Array[display::Item]]
+}
+
+struct CompState {
+  ox : Double
+  oy : Double
+  a : Double
+  b : Double
+  c : Double
+  d : Double
+  tx : Double
+  ty : Double
+  alpha : Double
+  moves_only : Bool
+}
+
+fn comp_state_eq(x : CompState, y : CompState) -> Bool {
+  x.ox == y.ox &&
+  x.oy == y.oy &&
+  x.a == y.a &&
+  x.b == y.b &&
+  x.c == y.c &&
+  x.d == y.d &&
+  x.tx == y.tx &&
+  x.ty == y.ty &&
+  x.alpha == y.alpha &&
+  x.moves_only == y.moves_only
+}
+
+fn comp_moves_only(a : Double, b : Double, c : Double, d : Double) -> Bool {
+  (a - 1.0).abs() < 1.0e-9 && b.abs() < 1.0e-9 && c.abs() < 1.0e-9 && (d - 1.0).abs() < 1.0e-9
+}
+
+fn comp_layer_matrix(s : CompState, outer : Option[Array[Double]]) -> Array[Double] {
+  let local_m : Array[Double] = [
+    s.a,
+    s.b,
+    s.c,
+    s.d,
+    s.ox + s.tx - (s.a * s.ox + s.c * s.oy),
+    s.oy + s.ty - (s.b * s.ox + s.d * s.oy),
+  ]
+  match outer {
+    None => local_m
+    Some(m) => [
+      m[0] * local_m[0] + m[2] * local_m[1],
+      m[1] * local_m[0] + m[3] * local_m[1],
+      m[0] * local_m[2] + m[2] * local_m[3],
+      m[1] * local_m[2] + m[3] * local_m[3],
+      m[0] * local_m[4] + m[2] * local_m[5] + m[4],
+      m[1] * local_m[4] + m[3] * local_m[5] + m[5],
+    ]
+  }
+}
+
+fn moves_only(it : display::Item) -> Bool {
+  match it {
+    display::Item::Transform(_, _, a, b, c, d, _, _) =>
+    (a - 1.0).abs() < 1.0e-9 && b.abs() < 1.0e-9 && c.abs() < 1.0e-9 && (d - 1.0).abs() < 1.0e-9
+    _ => true
+  }
+}
+
+fn is_similarity_transform(it : display::Item) -> Bool {
+  match it {
+    display::Item::Transform(_, _, a, b, c, d, _, _) =>
+    (a - d).abs() <= 1.0e-6 && (b + c).abs() <= 1.0e-6
+    _ => true
+  }
+}
+
+fn turned_span(items : Array[display::Item], i : Int) -> Option[Array[display::Item]] {
+  let out : Array[display::Item] = [items[i]]
+  let mut depth = 1
+  let mut j = i + 1
+  while j < items.length() && depth > 0 {
+    let it = items[j]
+    match it {
+      display::Item::Transform(_, _, _, _, _, _, _, _) => depth += 1
+      display::Item::Untransform => depth -= 1
+      display::Item::Rect(_, _, _, _, _) | display::Item::Round(_, _, _, _, _, _, _) | display::Item::Hover(_, _, _, _, _, _) => ()
+      display::Item::Image(_, _, _, _, u, _) if u.starts_with("fv-svg:") || u.ends_with(".svg") || u.starts_with("data:image/svg") => ()
+      _ => return None
+    }
+    out.push(it)
+    j += 1
+  }
+  if depth == 0 { Some(out) } else { None }
+}
+
+fn hash_int_arr_key(xs : Array[Int]) -> Int {
+  let mut h = 2166136261
+  for v in xs {
+    h = (h * 16777619) ^ v
+  }
+  h
+}
+
+fn double_arr_same(a : Array[Double], b : Array[Double]) -> Bool {
+  if a.length() != b.length() { return false }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] { return false }
+    i += 1
+  }
+  true
+}
+
+fn int_arr_same(a : Array[Int], b : Array[Int]) -> Bool {
+  if a.length() != b.length() { return false }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] { return false }
+    i += 1
+  }
+  true
+}
+
+fn same_gradient_tile(
+  tw : Double,
+  th : Double,
+  kind : Int,
+  geom : Array[Double],
+  offs : Array[Double],
+  cols : Array[Int],
+  other : display::Item,
+) -> Option[(Double, Double)] {
+  match other {
+    display::Item::Gradient(ox, oy, ow, oh, okind, ogeom, ooffs, ocols) =>
+    if ow == tw && oh == th && okind == kind &&
+    double_arr_same(ogeom, geom) && double_arr_same(ooffs, offs) && int_arr_same(ocols, cols) {
+      Some((ox, oy))
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+fn scene_groups(
+  items : Array[display::Item],
+  root : String,
+  band~ : Option[(Double, Double)] = None,
+  matrix_uids~ : Option[intmap::IntMap[Bool]] = None,
+) -> Map[String, Group] {
+  let out : Map[String, Group] = Map::new()
+  let root_group = Group::{ item: None, kids: [], turned: Map::new() }
+  out.set(root, root_group)
+  let root_seen : Map[String, Int] = Map::new()
+  let seen : Map[String, Map[String, Int]] = Map::new()
+  seen.set(root, root_seen)
+  let stack : Array[(String, Group, Map[String, Int])] = [(root, root_group, root_seen)]
+  let scrollers : Map[Int, (String, Group, Map[String, Int])] = Map::new()
+  let keyed = fn(m : Map[String, Int], base : String) -> String {
+    let n = m.get(base).unwrap_or(0)
+    m.set(base, n + 1)
+    base + "#" + n.to_string()
+  }
+  let (has_band, blo, bhi) = match band {
+    Some((lo, hi)) => (true, lo, hi)
+    None => (false, 0.0, 0.0)
+  }
+  let mut i = 0
+  while i < items.length() {
+    let it = items[i]
+    i += 1
+    let (top, top_g, top_seen) = stack[stack.length() - 1]
+    if has_band && stack.length() == 1 {
+      let off_container = match it {
+        display::Item::Clip(_, y, _, h)
+        | display::Item::RoundClip(_, y, _, h, _)
+        | display::Item::ScrollBox(_, _, y, _, h, _, _) => !(y + h >= blo && y <= bhi)
+        display::Item::BlurLayer(_, y, _, h, r) => !(y + h + r * 3.0 >= blo && y - r * 3.0 <= bhi)
+        _ => false
+      }
+      if off_container {
+        let mut depth = 1
+        while i < items.length() && depth > 0 {
+          match items[i] {
+            display::Item::Clip(_, _, _, _)
+            | display::Item::RoundClip(_, _, _, _, _)
+            | display::Item::BlurLayer(_, _, _, _, _)
+            | display::Item::Transform(_, _, _, _, _, _, _, _)
+            | display::Item::CompLayer(_, _, _, _, _, _, _, _, _, _)
+            | display::Item::Sticky(_, _, _, _, _)
+            | display::Item::ScrollBox(_, _, _, _, _, _, _) => depth += 1
+            display::Item::Unclip
+            | display::Item::Untransform
+            | display::Item::UnblurLayer
+            | display::Item::UncompLayer => depth -= 1
+            _ => ()
+          }
+          i += 1
+        }
+        continue
+      }
+      let off_leaf = match it {
+        display::Item::Text(_, size, _, base, _, _, _, _) => !(base - size * 1.6 + size * 2.2 >= blo && base - size * 1.6 <= bhi)
+        display::Item::Rect(_, y, _, h, _)
+        | display::Item::Round(_, y, _, h, _, _, _)
+        | display::Item::Image(_, y, _, h, _, _)
+        | display::Item::Gradient(_, y, _, h, _, _, _, _)
+        | display::Item::Mask(_, y, _, h, _, _)
+        | display::Item::Backdrop(_, y, _, h, _, _, _, _) => !(y + h >= blo && y <= bhi)
+        display::Item::Shadow(_, _, _, _, _, _, _) => {
+          let (_, sy, _, sh) = display::shadow_rect(it)
+          !(sy + sh >= blo && sy <= bhi)
+        }
+        _ => false
+      }
+      if off_leaf {
+        continue
+      }
+    }
+    if it is display::Item::Transform(_, _, _, _, _, _, _, _) && !moves_only(it) && !is_similarity_transform(it) {
+      match turned_span(items, i - 1) {
+        Some(span) => {
+          let key = keyed(top_seen, "T" + span.length().to_string())
+          top_g.kids.push(SceneKid::{ key, item: it, nest: false })
+          top_g.turned.set(key, span)
+          i += span.length() - 1
+          continue
+        }
+        None => ()
+      }
+    }
+    match it {
+      display::Item::Unclip | display::Item::Untransform | display::Item::UnblurLayer | display::Item::UncompLayer =>
+      if stack.length() > 1 { let _ = stack.pop() }
+      display::Item::ScrollBox(id, _, _, _, _, _, _) => {
+        let reuse = match scrollers.get(id) {
+          Some(entry) =>
+          top_g.kids.length() > 0 &&
+          top + "/" + top_g.kids[top_g.kids.length() - 1].key == entry.0
+          None => false
+        }
+        if reuse {
+          match scrollers.get(id) {
+            Some(entry) => stack.push(entry)
+            None => ()
+          }
+        } else {
+          let key = keyed(top_seen, "s" + id.to_string())
+          let path = top + "/" + key
+          top_g.kids.push(SceneKid::{ key, item: it, nest: true })
+          let ng = Group::{ item: Some(it), kids: [], turned: Map::new() }
+          let ns : Map[String, Int] = Map::new()
+          out.set(path, ng)
+          seen.set(path, ns)
+          let entry = (path, ng, ns)
+          scrollers.set(id, entry)
+          stack.push(entry)
+        }
+      }
+      display::Item::Clip(_, _, _, _)
+      | display::Item::RoundClip(_, _, _, _, _)
+      | display::Item::BlurLayer(_, _, _, _, _)
+      | display::Item::Transform(_, _, _, _, _, _, _, _)
+      | display::Item::CompLayer(_, _, _, _, _, _, _, _, _, _)
+      | display::Item::Sticky(_, _, _, _, _) => {
+        let base = match it {
+          display::Item::Clip(_, _, _, _) => "gc"
+          display::Item::RoundClip(_, _, _, _, r) => if is_complex_radii(r) { "grc1" } else { "grc0" }
+          display::Item::BlurLayer(_, _, _, _, _) => "gbl"
+          display::Item::Transform(_, _, _, _, _, _, _, _) => if moves_only(it) { "gtm" } else { "gts" }
+          display::Item::CompLayer(uid, _, _, a, b, c, d, _, _, _) => {
+            let sticky_mat = match matrix_uids {
+              Some(m) => m.contains(uid)
+              None => false
+            }
+            (if !sticky_mat && comp_moves_only(a, b, c, d) { "gclm" } else { "gcls" }) + uid.to_string()
+          }
+          display::Item::Sticky(id, _, _, _, _) => "gst" + id.to_string()
+          _ => "g"
+        }
+        let key = keyed(top_seen, base)
+        let path = top + "/" + key
+        top_g.kids.push(SceneKid::{ key, item: it, nest: true })
+        let ng = Group::{ item: Some(it), kids: [], turned: Map::new() }
+        let ns : Map[String, Int] = Map::new()
+        out.set(path, ng)
+        seen.set(path, ns)
+        stack.push((path, ng, ns))
+      }
+      display::Item::Hover(_, _, _, _, _, _) => ()
+      display::Item::Rect(rx0, ry0, rw, rh, rc) if rw > 0.0 && rh > 0.0 && rw <= 32.0 && rh <= 32.0 && i < items.length() => {
+        let mut coalesced = false
+        match items[i] {
+          display::Item::Rect(x1, y1, w1, h1, c1) if c1 == rc => {
+            let horiz_cand = (y1 - ry0).abs() < 1.0e-3 && (h1 - rh).abs() < 1.0e-3 && (w1 - rw).abs() < 1.0e-3 && x1 > rx0 + rw + 0.05 && x1 - rx0 <= 64.0
+            let vert_cand = !horiz_cand && (x1 - rx0).abs() < 1.0e-3 && (w1 - rw).abs() < 1.0e-3 && (h1 - rh).abs() < 1.0e-3 && y1 > ry0 + rh + 0.05 && y1 - ry0 <= 64.0
+            if horiz_cand {
+              let stride = x1 - rx0
+              let mut k = 2
+              let mut last_end = x1 + w1
+              while i - 1 + k < items.length() {
+                match items[i - 1 + k] {
+                  display::Item::Rect(xk, yk, wk, hk, ck) if ck == rc && (yk - ry0).abs() < 1.0e-3 && (hk - rh).abs() < 1.0e-3 && (xk - (rx0 + k.to_double() * stride)).abs() < 1.0e-2 && wk > 0.0 && wk <= rw + 1.0e-3 => {
+                    last_end = xk + wk
+                    k += 1
+                    if wk < rw - 1.0e-3 { break }
+                  }
+                  _ => break
+                }
+              }
+              if k >= 4 {
+                let total_w = last_end - rx0
+                let dash_it = display::Item::Gradient(rx0, ry0, total_w, rh, 16, [rw, stride, 1.0], [], [rc])
+                let key = keyed(top_seen, leaf_key(dash_it))
+                top_g.kids.push(SceneKid::{ key, item: dash_it, nest: false })
+                i = i - 1 + k
+                coalesced = true
+              }
+            } else if vert_cand {
+              let stride = y1 - ry0
+              let mut k = 2
+              let mut last_end = y1 + h1
+              while i - 1 + k < items.length() {
+                match items[i - 1 + k] {
+                  display::Item::Rect(xk, yk, wk, hk, ck) if ck == rc && (xk - rx0).abs() < 1.0e-3 && (wk - rw).abs() < 1.0e-3 && (yk - (ry0 + k.to_double() * stride)).abs() < 1.0e-2 && hk > 0.0 && hk <= rh + 1.0e-3 => {
+                    last_end = yk + hk
+                    k += 1
+                    if hk < rh - 1.0e-3 { break }
+                  }
+                  _ => break
+                }
+              }
+              if k >= 4 {
+                let total_h = last_end - ry0
+                let dash_it = display::Item::Gradient(rx0, ry0, rw, total_h, 16, [rh, stride, 0.0], [], [rc])
+                let key = keyed(top_seen, leaf_key(dash_it))
+                top_g.kids.push(SceneKid::{ key, item: dash_it, nest: false })
+                i = i - 1 + k
+                coalesced = true
+              }
+            }
+          }
+          _ => ()
+        }
+        if !coalesced {
+          let key = keyed(top_seen, leaf_key(it))
+          top_g.kids.push(SceneKid::{ key, item: it, nest: false })
+        }
+      }
+      display::Item::Gradient(gx0, gy0, tw, th, gkind, ggeom, goffs, gcols) if tw > 0.0 && th > 0.0 && (gkind & 8) == 0 && (tw <= 128.0 || th <= 128.0) => {
+        let mut run_end = i
+        while run_end < items.length() {
+          match same_gradient_tile(tw, th, gkind, ggeom, goffs, gcols, items[run_end]) {
+            Some(_) => run_end += 1
+            None => break
+          }
+        }
+        let run_len = run_end - (i - 1)
+        let mut coalesced = false
+        if run_len >= 4 {
+          let mut nx = 1
+          while nx < run_len {
+            match same_gradient_tile(tw, th, gkind, ggeom, goffs, gcols, items[i - 1 + nx]) {
+              Some((tx, ty)) if (tx - (gx0 + nx.to_double() * tw)).abs() < 1.0e-3 && (ty - gy0).abs() < 1.0e-3 => nx += 1
+              _ => break
+            }
+          }
+          let mut full_rows = 1
+          while (full_rows + 1) * nx <= run_len {
+            let ry_want = gy0 + full_rows.to_double() * th
+            let mut row_ok = true
+            let mut c = 0
+            while c < nx {
+              match same_gradient_tile(tw, th, gkind, ggeom, goffs, gcols, items[i - 1 + full_rows * nx + c]) {
+                Some((tx, ty)) if (tx - (gx0 + c.to_double() * tw)).abs() < 1.0e-3 && (ty - ry_want).abs() < 1.0e-3 => ()
+                _ => {
+                  row_ok = false
+                  break
+                }
+              }
+              c += 1
+            }
+            if !row_ok { break }
+            full_rows += 1
+          }
+          let covered = full_rows * nx
+          let max_cols = imax(1, (256.0 / tw).floor().to_int())
+          let max_rows = imax(1, (256.0 / th).floor().to_int())
+          if covered >= 4 && (max_cols > 1 || max_rows > 1) {
+            let tiled_geom : Array[Double] = []
+            for gv in ggeom { tiled_geom.push(gv) }
+            tiled_geom.push(tw)
+            tiled_geom.push(th)
+            let mut r0 = 0
+            while r0 < full_rows {
+              let ch = imin(max_rows, full_rows - r0)
+              let mut c0 = 0
+              while c0 < nx {
+                let cw = imin(max_cols, nx - c0)
+                let st_it = display::Item::Gradient(
+                  gx0 + c0.to_double() * tw,
+                  gy0 + r0.to_double() * th,
+                  cw.to_double() * tw,
+                  ch.to_double() * th,
+                  gkind | 8,
+                  tiled_geom,
+                  goffs,
+                  gcols,
+                )
+                let key = keyed(top_seen, leaf_key(st_it))
+                top_g.kids.push(SceneKid::{ key, item: st_it, nest: false })
+                c0 += cw
+              }
+              r0 += ch
+            }
+            i = i - 1 + covered
+            coalesced = true
+          }
+        }
+        if !coalesced {
+          let key = keyed(top_seen, leaf_key(it))
+          top_g.kids.push(SceneKid::{ key, item: it, nest: false })
+        }
+      }
+      _ => {
+        let key = keyed(top_seen, leaf_key(it))
+        top_g.kids.push(SceneKid::{ key, item: it, nest: false })
+      }
+    }
+  }
+  out
+}
+
+let leaf_key_sb : StringBuilder = StringBuilder::new()
+
+fn leaf_key(it : display::Item) -> String {
+  match it {
+    display::Item::Rect(_, _, _, _, c) => "r" + c.to_string()
+    display::Item::Round(_, _, _, _, r, ring, c) => {
+      leaf_key_sb.reset()
+      leaf_key_sb.write_string("R")
+      leaf_key_sb.write_string(c.to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(display::hash_double_arr(r).to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(display::hash_double_arr(ring).to_string())
+      leaf_key_sb.to_string()
+    }
+    display::Item::Text(font, size, _, _, c, txt, letter, _) => {
+      leaf_key_sb.reset()
+      leaf_key_sb.write_char('t')
+      leaf_key_sb.write_string(font.to_string())
+      leaf_key_sb.write_char(' ')
+      leaf_key_sb.write_string(size.to_string())
+      leaf_key_sb.write_char(' ')
+      leaf_key_sb.write_string(c.to_string())
+      leaf_key_sb.write_char(' ')
+      leaf_key_sb.write_string(letter.to_string())
+      leaf_key_sb.write_char(' ')
+      leaf_key_sb.write_string(txt)
+      leaf_key_sb.to_string()
+    }
+    display::Item::Image(_, _, _, _, u, _) =>
+    if u.starts_with("fvcanvas:") || u.starts_with("fvmedia:") {
+      let slash = u.index_of("/")
+      if slash >= 0 { "i" + u.slice(0, slash) } else { "i" + u }
+    } else {
+      "i" + u
+    }
+    display::Item::Mask(_, _, _, _, u, c) => "m" + c.to_string() + " " + u
+    display::Item::Shadow(_, _, _, _, g, c, inset) => {
+      leaf_key_sb.reset()
+      leaf_key_sb.write_char('b')
+      leaf_key_sb.write_string(c.to_string())
+      leaf_key_sb.write_string(if inset { "_1_" } else { "_0_" })
+      leaf_key_sb.write_string(display::hash_double_arr(g).to_string())
+      leaf_key_sb.to_string()
+    }
+    display::Item::Backdrop(_, _, _, _, r, blur, sat, tint) => {
+      leaf_key_sb.reset()
+      leaf_key_sb.write_char('G')
+      leaf_key_sb.write_string(tint.to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(blur.to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(sat.to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(display::hash_double_arr(r).to_string())
+      leaf_key_sb.to_string()
+    }
+    display::Item::Gradient(_, _, w, h, kind, g, offs, cols) => {
+      leaf_key_sb.reset()
+      leaf_key_sb.write_char('d')
+      leaf_key_sb.write_string(kind.to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(w.to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(h.to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(display::hash_double_arr(g).to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(display::hash_double_arr(offs).to_string())
+      leaf_key_sb.write_char('_')
+      leaf_key_sb.write_string(hash_int_arr_key(cols).to_string())
+      leaf_key_sb.to_string()
+    }
+    _ => "o" + display::item_hash(it).to_string()
+  }
+}
+
+fn group_eq(a : Group, b : Group) -> Bool {
+  match (a.item, b.item) {
+    (Some(x), Some(y)) => if !display::item_eq(x, y) { return false }
+    (None, None) => ()
+    _ => return false
+  }
+  if a.kids.length() != b.kids.length() || a.turned.length() != b.turned.length() {
+    return false
+  }
+  let mut i = 0
+  let kn = a.kids.length()
+  while i < kn {
+    let ak = a.kids[i]
+    let bk = b.kids[i]
+    if ak.key != bk.key || ak.nest != bk.nest || !display::item_eq(ak.item, bk.item) {
+      return false
+    }
+    i += 1
+  }
+  if a.turned.length() > 0 {
+    for k in a.turned.keys() {
+      match (a.turned.get(k), b.turned.get(k)) {
+        (Some(at), Some(bt)) => if !items_eq(at, bt) { return false }
+        _ => return false
+      }
+    }
+  }
+  true
+}
+
+fn Stage::scene_take(self : Stage, items : Array[display::Item], root : String) -> Unit {
+  let band = if root == "" { self.cull_band.untracked() } else { None }
+  let now = scene_groups(items, root, band=band, matrix_uids=Some(self.comp_matrix_uids))
+  let nks = now.keys()
+  for path in nks {
+    match now.get(path) {
+      Some(g) => match self.groups.get(path) {
+        Some(sig) => if !group_eq(sig.untracked(), g) { sig.set(g) }
+        None => self.groups.set(path, signals::signal_ref(g))
+      }
+      None => ()
+    }
+  }
+  let gone : Array[String] = []
+  let prefix = root + "/"
+  for path in self.groups.keys() {
+    if (path == root || path.starts_with(prefix)) && !now.contains(path) {
+      gone.push(path)
+    }
+  }
+  for path in gone {
+    self.groups.remove(path)
+  }
+}
+
+fn Stage::group(self : Stage, path : String) -> signals::Signal[Group] {
+  match self.groups.get(path) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal_ref(Group::{ item: None, kids: [], turned: Map::new() })
+      self.groups.set(path, sig)
+      sig
+    }
+  }
+}
+
+///| Whether item `it` (page CSS px) may show between `lo` and `hi` down the page; what has no place of its own to tell
+///| (turned, sticky, vertical words) always may.
+fn kid_near(it : display::Item, lo : Double, hi : Double) -> Bool {
+  let (y, h) = match it {
+    display::Item::Text(_, size, _, base, _, _, _, _) => (base - size * 1.6, size * 2.2)
+    display::Item::Clip(_, y, _, h) | display::Item::RoundClip(_, y, _, h, _) | display::Item::ScrollBox(_, _, y, _, h, _, _) => (
+      y,
+      h,
+    )
+    display::Item::Rect(_, y, _, h, _)
+    | display::Item::Round(_, y, _, h, _, _, _)
+    | display::Item::Image(_, y, _, h, _, _)
+    | display::Item::Gradient(_, y, _, h, _, _, _, _)
+    | display::Item::Mask(_, y, _, h, _, _)
+    | display::Item::Backdrop(_, y, _, h, _, _, _, _)
+    | display::Item::BlurLayer(_, y, _, h, _) => (y, h)
+    display::Item::Shadow(_, _, _, _, _, _, _) => {
+      let (_, sy, _, sh) = display::shadow_rect(it)
+      (sy, sh)
+    }
+    _ => return true
+  }
+  y + h >= lo && y <= hi
+}
+
+fn no_edge() -> Double {
+  1.0e9
+}
+
+fn no_shift() -> Double {
+  0.0
+}
+
+///| How far a group's items are moved down the page from where they are laid out, for the band (scene: group_node):
+///| `band` when one is told, none at all (nothing culled) where the group does not cull, else not moved.
+fn band_shift(band : Option[() -> Double], cull : Bool) -> Option[() -> Double] {
+  match band {
+    Some(f) => Some(f)
+    None => if cull { Some(no_shift) } else { None }
+  }
+}
+
+pub fn Stage::in_viewport_band(self : Stage, tree : view::Tree, y : Double, h : Double) -> Bool {
+  match self.cull_band.get() {
+    Some((lo, hi)) => y + h >= lo && y <= hi
+    None => {
+      let vh = self.layout_h.get()
+      if vh <= 0.0 {
+        return true
+      }
+      let sy = self.page_at(tree)
+      let margin = dmax(400.0, vh * 0.5)
+      y + h >= sy - margin && y <= sy + vh + margin
+    }
+  }
+}
+
+fn group_node(
+  v : view::View,
+  stage : Stage,
+  path : String,
+  origin : () -> (Double, Double),
+  turned~ : Option[() -> Array[Double]] = None,
+  edge~ : () -> Double = no_edge,
+  cull~ : Bool = true,
+  band~ : Option[() -> Double] = None,
+  round_clip~ : Option[() -> display::Item] = None,
+) -> Unit {
+  let g = stage.group(path)
+  // (only what lies near what is shown is made: a long page's thousands of items are not all made as view nodes when
+  // it comes, nor all let go when it goes; more are made as it scrolls, a band of the page at a time: Stage::cull_band.
+  // Where items are not in the page's own terms (turned, a scroller's, sticky, fixed) all of them are made; where they
+  // are moved down the page by a translate, the band is met where they show: `band` says by how much)
+  let shift = band_shift(band, cull)
+  let culls = shift.is_some() && turned.is_none()
+  let _ = v.each(
+    fn() -> Array[SceneKid] {
+      let kids = g.get().kids
+      if !culls {
+        return kids
+      }
+      match stage.cull_band.get() {
+        None => kids
+        Some((lo, hi)) => {
+          let dy = match shift {
+            Some(f) => f()
+            None => 0.0
+          }
+          let near : Array[SceneKid] = []
+          for k in kids {
+            if kid_near(k.item, lo - dy, hi - dy) {
+              near.push(k)
+            }
+          }
+          near
+        }
+      }
+    },
+    fn(k : SceneKid) -> String { k.key },
+    fn(row : view::View, item : signals::Signal[SceneKid]) -> Unit {
+      let kid = item.untracked()
+      if kid.nest {
+        nest_node(row, stage, path + "/" + kid.key, fn() -> display::Item { item.get().item }, origin, turned=turned, edge=edge, cull=cull, band=shift)
+      } else if kid.item is display::Item::Transform(_, _, _, _, _, _, _, _) {
+        turned_node(row, stage, fn() -> Array[display::Item] { g.get().turned.get(kid.key).unwrap_or([]) }, origin, cull=cull)
+      } else {
+        leaf_node(row, stage, kid.item, fn() -> display::Item { item.get().item }, origin, turned=turned, edge=edge, cull=cull, round_clip=round_clip)
+      }
+    },
+    at_once=true,
+  )
+}
+
+fn matrix_is_axis_nonuniform(m : Array[Double]) -> Bool {
+  m[1].abs() <= 1.0e-6 && m[2].abs() <= 1.0e-6 && m[0] >= 0.0 && m[3] >= 0.0 && (m[0] - m[3]).abs() > 1.0e-6
+}
+
+fn put(
+  b : view::View,
+  at : () -> (Double, Double, Double, Double),
+  origin : () -> (Double, Double),
+  turned : Option[() -> Array[Double]],
+  more~ : Double = 0.0,
+) -> Unit {
+  match turned {
+    None => place(b, at, origin)
+    Some(mfn) => {
+      let _ = b
+      .over(view::Live::Is(true))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        let (x, y, w, h) = at()
+        let (ox, oy) = origin()
+        let m = mfn()
+        if matrix_is_axis_nonuniform(m) {
+          (m[0] * x + m[4] - ox, m[3] * y + m[5] - oy)
+        } else {
+          let cx = x + w / 2.0
+          let cy = y + h / 2.0
+          let half = more / 2.0
+          (
+            m[0] * cx + m[2] * cy + m[4] + m[0] * half - (w + more) / 2.0 - ox,
+            m[1] * cx + m[3] * cy + m[5] + m[1] * half - h / 2.0 - oy,
+          )
+        }
+      }))
+      .width(view::Live::By(fn() -> Option[Double] {
+        let m = mfn()
+        if matrix_is_axis_nonuniform(m) {
+          Some((at().2 + more) * m[0])
+        } else {
+          Some(at().2 + more)
+        }
+      }))
+      .height(view::Live::By(fn() -> Option[Double] {
+        let m = mfn()
+        if matrix_is_axis_nonuniform(m) {
+          Some(at().3 * m[3])
+        } else {
+          Some(at().3)
+        }
+      }))
+      .scale(view::Live::By(fn() -> Double {
+        let m = mfn()
+        if matrix_is_axis_nonuniform(m) { 1.0 } else { matrix_size(m) }
+      }), about=view::Pivot::At(0.5, 0.5))
+      .turn(view::Live::By(fn() -> Double {
+        let m = mfn()
+        if matrix_is_axis_nonuniform(m) { 0.0 } else { matrix_turn(m) }
+      }))
+    }
+  }
+}
+
+fn words_room(size : Double) -> Double {
+  size * 0.75 + 4.0
+}
+
+let edge_slack : Double = 0.5
+
+fn matrix_flip_kind(m : Array[Double]) -> Int {
+  if m[1].abs() < 1.0e-6 && m[2].abs() < 1.0e-6 {
+    if m[0] < 0.0 && m[3] > 0.0 {
+      return 1
+    }
+    if m[0] > 0.0 && m[3] < 0.0 {
+      return 2
+    }
+  }
+  0
+}
+
+fn matrix_turn(m : Array[Double]) -> Double {
+  if matrix_flip_kind(m) != 0 {
+    return 0.0
+  }
+  dmath::atan2(m[1], m[0])
+}
+
+fn matrix_size(m : Array[Double]) -> Double {
+  (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+}
+
+fn transform_matrix(it : display::Item, outer : Option[Array[Double]]) -> Array[Double] {
+  let n : Array[Double] = match it {
+    display::Item::Transform(ox, oy, a, b, c, d, tx, ty) =>
+    [a, b, c, d, ox + tx - (a * ox + c * oy), oy + ty - (b * ox + d * oy)]
+    _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+  }
+  match outer {
+    None => n
+    Some(m) => [
+      m[0] * n[0] + m[2] * n[1],
+      m[1] * n[0] + m[3] * n[1],
+      m[0] * n[2] + m[2] * n[3],
+      m[1] * n[2] + m[3] * n[3],
+      m[0] * n[4] + m[2] * n[5] + m[4],
+      m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+  }
+}
+
+fn place(b : view::View, at : () -> (Double, Double, Double, Double), origin : () -> (Double, Double)) -> Unit {
+  let _ = b
+  .over(view::Live::Is(true))
+  .offset(view::Live::By(fn() -> (Double, Double) {
+    let (x, y, _, _) = at()
+    let (ox, oy) = origin()
+    (x - ox, y - oy)
+  }))
+  .width(view::Live::By(fn() -> Option[Double] { Some(at().2) }))
+  .height(view::Live::By(fn() -> Option[Double] { Some(at().3) }))
+}
+
+fn rect_of_item(it : display::Item) -> (Double, Double, Double, Double) {
+  match it {
+    display::Item::Rect(x, y, w, h, _)
+    | display::Item::Round(x, y, w, h, _, _, _)
+    | display::Item::Image(x, y, w, h, _, _)
+    | display::Item::Gradient(x, y, w, h, _, _, _, _)
+    | display::Item::Mask(x, y, w, h, _, _)
+    | display::Item::Backdrop(x, y, w, h, _, _, _, _)
+    | display::Item::BlurLayer(x, y, w, h, _) => (x, y, w, h)
+    display::Item::Shadow(_, _, _, _, _, _, _) => display::shadow_rect(it)
+    _ => (0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+fn split_slash(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || s.code_unit_at(i) == 47 {
+      out.push(s.slice(start, i))
+      start = i + 1
+    }
+    i += 1
+  }
+  out
+}
+
+struct ScrollMoveState {
+  y : Double
+  moving : Bool
+}
+
+impl Eq for ScrollMoveState {
+  fn equal(self : ScrollMoveState, other : ScrollMoveState) -> Bool {
+    self.y == other.y && self.moving == other.moving
+  }
+}
+
+fn nest_node(
+  row : view::View,
+  stage : Stage,
+  path : String,
+  it : () -> display::Item,
+  origin : () -> (Double, Double),
+  turned~ : Option[() -> Array[Double]] = None,
+  edge~ : () -> Double = no_edge,
+  cull~ : Bool = true,
+  band~ : Option[() -> Double] = None,
+) -> Unit {
+  let shift = band_shift(band, cull)
+  let at = fn() -> (Double, Double, Double, Double) {
+    match it() {
+      display::Item::Clip(x, y, w, h)
+      | display::Item::RoundClip(x, y, w, h, _)
+      | display::Item::BlurLayer(x, y, w, h, _)
+      | display::Item::ScrollBox(_, x, y, w, h, _, _) => (x, y, w, h)
+      _ => (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  match turned {
+    Some(outer) => {
+      let _ = row.over(view::Live::Is(true))
+      let init_turned = signals::untracked(it)
+      if init_turned is display::Item::BlurLayer(_, _, _, _, _) {
+        let _ = row.blur(view::Live::By(fn() -> Double {
+          match it() {
+            display::Item::BlurLayer(_, _, _, _, r) => r
+            _ => 0.0
+          }
+        }))
+      }
+      let inner : Option[() -> Array[Double]] = match init_turned {
+        display::Item::Transform(_, _, _, _, _, _, _, _) =>
+        Some(fn() -> Array[Double] { transform_matrix(it(), Some(outer())) })
+        display::Item::CompLayer(uid, ox, oy, a, b, c, d, tx, ty, al) => {
+          let csig = stage.comp_layer_signal(
+            uid,
+            CompState::{ ox, oy, a, b, c, d, tx, ty, alpha: al, moves_only: comp_moves_only(a, b, c, d) },
+          )
+          let _ = row.alpha(view::Live::By(fn() -> Double { csig.get().alpha }))
+          Some(fn() -> Array[Double] { comp_layer_matrix(csig.get(), Some(outer())) })
+        }
+        _ => turned
+      }
+      group_node(row, stage, path, origin, turned=inner, cull=false)
+      return
+    }
+    None => ()
+  }
+  let init_it = signals::untracked(it)
+  match init_it {
+    display::Item::CompLayer(uid, ox, oy, a, b, c, d, tx, ty, al) => {
+      let mut mo = comp_moves_only(a, b, c, d)
+      if !mo {
+        stage.comp_matrix_uids.set(uid, true)
+      } else if stage.comp_matrix_uids.contains(uid) {
+        mo = false
+      }
+      let csig = stage.comp_layer_signal(
+        uid,
+        CompState::{ ox, oy, a, b, c, d, tx, ty, alpha: al, moves_only: mo },
+      )
+      if !mo {
+        let _ = row
+        .over(view::Live::Is(true))
+        .alpha(view::Live::By(fn() -> Double { csig.get().alpha }))
+        group_node(
+          row,
+          stage,
+          path,
+          origin,
+          turned=Some(fn() -> Array[Double] { comp_layer_matrix(csig.get(), None) }),
+          cull=false,
+        )
+      } else {
+        let _ = row
+        .over(view::Live::Is(true))
+        .alpha(view::Live::By(fn() -> Double { csig.get().alpha }))
+        .offset(view::Live::By(fn() -> (Double, Double) {
+          let s = csig.get()
+          (s.tx, s.ty)
+        }))
+        let moved_band : Option[() -> Double] = match shift {
+          Some(outer) => Some(fn() -> Double { outer() + csig.get().ty })
+          None => None
+        }
+        group_node(
+          row,
+          stage,
+          path,
+          origin,
+          edge=fn() -> Double { edge() - csig.get().tx },
+          cull=false,
+          band=moved_band,
+        )
+      }
+    }
+    display::Item::Transform(_, _, _, _, _, _, _, _) => if !moves_only(init_it) {
+      let _ = row.over(view::Live::Is(true))
+      group_node(row, stage, path, origin, turned=Some(fn() -> Array[Double] { transform_matrix(it(), None) }), cull=false)
+    } else {
+      let _ = row
+      .over(view::Live::Is(true))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        match it() {
+          display::Item::Transform(_, _, _, _, _, _, tx, ty) => (tx, ty)
+          _ => (0.0, 0.0)
+        }
+      }))
+      let moved_x = fn() -> Double {
+        match it() {
+          display::Item::Transform(_, _, _, _, _, _, tx, _) => tx
+          _ => 0.0
+        }
+      }
+      // (a translate only moves what it holds: its items are culled where they show, `ty` further down the page)
+      let moved_band : Option[() -> Double] = match shift {
+        Some(outer) =>
+        Some(fn() -> Double {
+          match it() {
+            display::Item::Transform(_, _, _, _, _, _, _, ty) => outer() + ty
+            _ => outer()
+          }
+        })
+        None => None
+      }
+      group_node(row, stage, path, origin, edge=fn() -> Double { edge() - moved_x() }, cull=false, band=moved_band)
+    }
+    display::Item::Sticky(_, _, _, _, _) => {
+      let tree = row.tree
+      let parts = split_slash(path)
+      let mut box_path = ""
+      let mut acc = ""
+      let mut pi = 0
+      while pi < parts.length() {
+        let part = parts[pi]
+        acc = if pi > 0 { acc + "/" + part } else { part }
+        if part.starts_with("s") && pi + 1 < parts.length() {
+          box_path = acc
+        }
+        pi += 1
+      }
+      let bp = box_path
+      let _ = row
+      .over(view::Live::Is(true))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        match it() {
+          display::Item::Sticky(_, t, top, room, d) => {
+            let (s, from) = match stage.group(bp).get().item {
+              Some(display::Item::ScrollBox(id, _, by, _, _, _, _)) =>
+              if bp != "" { (stage.box(id).0.drawn(tree), by) } else { (stage.page_at(tree), 0.0) }
+              _ => (stage.page_at(tree), 0.0)
+            }
+            let want = dmin(dmax(s + from + t - top, 0.0), room)
+            (0.0, want - d)
+          }
+          _ => (0.0, 0.0)
+        }
+      }))
+      group_node(row, stage, path, origin, edge=edge, cull=false)
+    }
+    display::Item::ScrollBox(id, _, _, _, _, _, _) => {
+      let (sc, _) = stage.box(id)
+      let _ = row
+      .over(view::Live::Is(true))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        let (x, y, _, _) = at()
+        let (ox, oy) = origin()
+        (x - ox, y - oy)
+      }))
+      .width(view::Live::By(fn() -> Option[Double] { Some(at().2) }))
+      .height(view::Live::By(fn() -> Option[Double] { Some(at().3) }))
+      .clips(view::Live::Is(true))
+      row.reacts(
+        fn() -> ScrollMoveState {
+          ScrollMoveState::{ y: sc.drawn(row.tree), moving: sc.in_hand() || sc.glides_till().is_some() }
+        },
+        fn(a : ScrollMoveState) -> Unit { stage.box_moved(id, a.y, a.moving) },
+      )
+      let _ = row.box(fn(vp : view::View) -> Unit {
+        let _ = vp.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+        let _ = vp.scrolls(
+          sc,
+          fn(col : view::View) -> Unit {
+            let _ = col
+            .width(view::Live::By(fn() -> Option[Double] {
+              match it() {
+                display::Item::ScrollBox(_, _, _, w, _, cw, _) => Some(dmax(cw, w))
+                _ => Some(0.0)
+              }
+            }))
+            .height(view::Live::By(fn() -> Option[Double] {
+              match it() {
+                display::Item::ScrollBox(_, _, _, _, h, _, ch) => Some(dmax(ch, h))
+                _ => Some(0.0)
+              }
+            }))
+            group_node(col, stage, path, fn() -> (Double, Double) { let t = at(); (t.0, t.1) }, edge=fn() -> Double { dmin(edge(), at().0 + at().2) }, cull=false)
+          },
+          slop=ui::touch_slop(),
+          bar?=stage.box_bar(id),
+        )
+      })
+    }
+    display::Item::BlurLayer(_, _, _, _, _) => {
+      let _ = row
+      .over(view::Live::Is(true))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        let (x, y, _, _) = at()
+        let (ox, oy) = origin()
+        (x - ox, y - oy)
+      }))
+      .width(view::Live::By(fn() -> Option[Double] { Some(at().2) }))
+      .height(view::Live::By(fn() -> Option[Double] { Some(at().3) }))
+      .blur(view::Live::By(fn() -> Double {
+        match it() {
+          display::Item::BlurLayer(_, _, _, _, r) => r
+          _ => 0.0
+        }
+      }))
+      group_node(row, stage, path, fn() -> (Double, Double) { let t = at(); (t.0, t.1) }, edge=edge, cull=cull, band=shift)
+    }
+    _ => {
+      let is_complex_clip = match init_it {
+        display::Item::RoundClip(_, _, _, _, r) => is_complex_radii(r)
+        _ => false
+      }
+      let _ = row
+      .over(view::Live::Is(true))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        let (x, y, _, _) = at()
+        let (ox, oy) = origin()
+        (x - ox, y - oy)
+      }))
+      .width(view::Live::By(fn() -> Option[Double] { Some(at().2) }))
+      .height(view::Live::By(fn() -> Option[Double] { Some(at().3) }))
+      .clips(view::Live::Is(true))
+      .radius(view::Live::By(fn() -> Double {
+        match it() {
+          display::Item::RoundClip(_, _, _, _, r) =>
+          if is_complex_radii(r) { 0.0 } else if r.length() > 0 { r[0] } else { 0.0 }
+          _ => 0.0
+        }
+      }))
+      group_node(
+        row,
+        stage,
+        path,
+        fn() -> (Double, Double) { let t = at(); (t.0, t.1) },
+        edge=fn() -> Double { dmin(edge(), at().0 + at().2) },
+        cull=cull,
+        band=shift,
+        round_clip=if is_complex_clip { Some(it) } else { None },
+      )
+    }
+  }
+}
+
+pub let leaves_made : Array[Int] = [0]
+
+fn leaf_node(
+  b : view::View,
+  stage : Stage,
+  it : display::Item,
+  now : () -> display::Item,
+  origin : () -> (Double, Double),
+  turned~ : Option[() -> Array[Double]] = None,
+  edge~ : () -> Double = no_edge,
+  cull~ : Bool = true,
+  round_clip~ : Option[() -> display::Item] = None,
+) -> Unit {
+  leaves_made[0] = leaves_made[0] + 1
+  let at = fn() -> (Double, Double, Double, Double) { rect_of_item(now()) }
+  let place_it = fn(v : view::View, a : () -> (Double, Double, Double, Double), o : () -> (Double, Double)) -> Unit {
+    put(v, a, o, turned)
+  }
+  match it {
+    display::Item::Rect(_, _, w, h, c) => if w > 0.0 && h > 0.0 && w <= 20000.0 {
+      place_it(b, at, origin)
+      let _ = b.ground(view::Live::Is(ink(c)))
+    } else {
+      let _ = b.over(view::Live::Is(true))
+    }
+    display::Item::Round(_, _, w, h, r, borders, c) => if w > 0.0 && h > 0.0 {
+      place_it(b, at, origin)
+      if (is_complex_radii(r) || is_nonuniform_ring(borders)) && w < 4000.0 && h < 4000.0 {
+        let shown : Array[String] = [""]
+        let _ = b
+        .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+          let cur = now()
+          match cur {
+            display::Item::Round(_, ry, rw, rh, _, _, _) if rw > 0.0 && rh > 0.0 && rw < 4000.0 && rh < 4000.0 && (!cull || stage.in_viewport_band(b.tree, ry, rh)) =>
+            Some((stage.shown_picture(shown, stage.round_picture(cur)), "", picture_most))
+            _ => {
+              let _ = stage.shown_picture(shown, "")
+              None
+            }
+          }
+        }))
+        .owns(fn() -> Unit { let _ = stage.shown_picture(shown, "") })
+      } else {
+        let _ = b.radius(view::Live::Is(if r.length() > 0 { r[0] } else { 0.0 }))
+        if borders.length() > 0 {
+          let _ = b.edge(view::Live::Is((borders[0], ink(c))))
+        } else {
+          let _ = b.ground(view::Live::Is(ink(c)))
+        }
+      }
+    } else {
+      let _ = b.over(view::Live::Is(true))
+    }
+    display::Item::Text(font, size, _, base, c, txt, letter, _) => {
+      let mut text_scale = 1.0
+      let mut use_scaled_text = false
+      match turned {
+        Some(mfn) => {
+          let m0 = signals::untracked(mfn)
+          let sc = matrix_size(m0)
+          if (sc - 1.0).abs() > 1.0e-4 && sc > 0.01 && matrix_flip_kind(m0) == 0 {
+            text_scale = sc
+            use_scaled_text = true
+          }
+        }
+        None => ()
+      }
+      let draw_size = size * text_scale
+      let draw_letter = letter * text_scale
+      let (top, runs, look, needs_rebind) = stage.words_of(font, draw_size, base, c, txt, draw_letter)
+      let rise = base - top
+      let tat = fn() -> (Double, Double, Double, Double) {
+        match now() {
+          display::Item::Text(_, _, x, y, _, _, _, w) => (x, y - rise, w, look.line)
+          _ => (0.0, 0.0, 0.0, 0.0)
+        }
+      }
+      let more = words_room(draw_size)
+      match turned {
+        None => {
+          let _ = b
+          .over(view::Live::Is(true))
+          .width(view::Live::By(fn() -> Option[Double] {
+            let (x, _, w, _) = tat()
+            Some(if w > 0.0 { w + dmax(dmin(more, edge() + edge_slack - x - w), 0.0) } else { w })
+          }))
+          .height(view::Live::Is(Some(look.line)))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let (x, y, _, _) = tat()
+            let (ox, oy) = origin()
+            (x - ox, y - oy)
+          }))
+        }
+        Some(mfn) => if use_scaled_text {
+          let sc_val = text_scale
+          let _ = b
+          .over(view::Live::Is(true))
+          .width(view::Live::By(fn() -> Option[Double] {
+            match now() {
+              display::Item::Text(_, _, _, _, _, _, _, w) => Some(w * sc_val + more)
+              _ => Some(0.0)
+            }
+          }))
+          .height(view::Live::Is(Some(look.line)))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let (x, y_base, w) = match now() {
+              display::Item::Text(_, _, x0, y0, _, _, _, w0) => (x0, y0, w0)
+              _ => (0.0, 0.0, 0.0)
+            }
+            let (ox, oy) = origin()
+            let m = mfn()
+            let ang = matrix_turn(m)
+            let sc_now = matrix_size(m)
+            if ang.abs() < 1.0e-6 && (sc_now - sc_val).abs() < 1.0e-4 {
+              let bx = m[0] * x + m[2] * y_base + m[4]
+              let by = m[1] * x + m[3] * y_base + m[5]
+              (bx - ox, by - rise - oy)
+            } else {
+              let sw = w * sc_val + more
+              let sh = look.line
+              let cx = x + (w + more / sc_val) / 2.0
+              let cy = y_base - rise / sc_val + sh / (2.0 * sc_val)
+              (
+                m[0] * cx + m[2] * cy + m[4] - sw / 2.0 - ox,
+                m[1] * cx + m[3] * cy + m[5] - sh / 2.0 - oy,
+              )
+            }
+          }))
+          .scale(view::Live::By(fn() -> Double { matrix_size(mfn()) / sc_val }), about=view::Pivot::At(0.5, 0.5))
+          .turn(view::Live::By(fn() -> Double { matrix_turn(mfn()) }))
+        } else {
+          put(b, tat, origin, turned, more=more)
+        }
+      }
+      bind_mounted_text_runs(b, stage, runs, needs_rebind, look, fn() -> Array[text::Run] {
+        let (_, r2, _, _) = stage.words_of(font, draw_size, base, c, txt, draw_letter)
+        r2
+      })
+    }
+    display::Item::VText(font, size, c, txt, is_turned, mid, pen) => {
+      let (_, runs, look, needs_rebind) = stage.words_of(font, size, 0.0, c, txt, 0.0)
+      let run = runs[0]
+      if is_turned {
+        let long = stage.fonts.width(font, size, txt)
+        place_it(b, fn() -> (Double, Double, Double, Double) { (mid - long / 2.0, pen + long / 2.0 - look.line / 2.0, long, look.line) }, origin)
+        let _ = b.turn(view::Live::Is(3.141592653589793 / 2.0))
+        bind_mounted_text_runs(b, stage, runs, needs_rebind, look, fn() -> Array[text::Run] {
+          let (_, r2, _, _) = stage.words_of(font, size, 0.0, c, txt, 0.0)
+          r2
+        })
+      } else {
+        let cps = utf8_cps(txt)
+        let sb = StringBuilder::new()
+        let mut ci = 0
+        while ci < cps.length() {
+          if ci > 0 { sb.write_byte(10 as Byte) }
+          write_cp(sb, cps[ci])
+          ci += 1
+        }
+        place_it(b, fn() -> (Double, Double, Double, Double) { (mid - size / 2.0, pen, size, size * cps.length().to_double()) }, origin)
+        let vtxt = sb.to_string()
+        let vrun = text::Run::{ ..run, text: vtxt }
+        let vlook = view::WordsLook::{ ..look, wrap: true }
+        bind_mounted_text_runs(b, stage, [vrun], needs_rebind, vlook, fn() -> Array[text::Run] {
+          let (_, r2, _, _) = stage.words_of(font, size, 0.0, c, txt, 0.0)
+          [text::Run::{ ..r2[0], text: vtxt }]
+        })
+      }
+    }
+    display::Item::Image(_, _, _, _, _, _) => {
+      place_it(b, at, origin)
+      let shown_pic : Array[String] = [""]
+      let _ = b
+      .image_fades(view::Live::Is(false))
+      .alpha(view::Live::By(fn() -> Double {
+        match now() {
+          display::Item::Image(_, _, _, _, _, a) => a
+          _ => 1.0
+        }
+      }))
+      .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        match now() {
+          display::Item::Image(_, iy, iw, ih, u, _) =>
+          if iw > 0.0 && ih > 0.0 && (!cull || stage.in_viewport_band(b.tree, iy, ih)) {
+            let want = imin(picture_most, imax(64, (dmax(iw, ih) * 2.0).ceil().to_int()))
+            let fk = match turned {
+              Some(mfn) => matrix_flip_kind(mfn())
+              None => 0
+            }
+            let eff_u = if fk == 1 { "fvflip:x|" + u } else if fk == 2 { "fvflip:y|" + u } else { u }
+            stage.mount_pic(shown_pic, eff_u)
+            match stage.picture(eff_u, want_px=want) {
+              Some((src, ph, cap)) => {
+                let capped = imin(cap, want)
+                Some((src, ph, capped))
+              }
+              None => {
+                stage.mount_pic(shown_pic, "")
+                None
+              }
+            }
+          } else {
+            stage.mount_pic(shown_pic, "")
+            None
+          }
+          _ => {
+            stage.mount_pic(shown_pic, "")
+            None
+          }
+        }
+      }))
+      .owns(fn() -> Unit { stage.mount_pic(shown_pic, "") })
+    }
+    display::Item::Mask(_, _, _, _, u, c) => {
+      place_it(b, at, origin)
+      let shown : Array[String] = [""]
+      let _ = b
+      .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        let got = match now() {
+          display::Item::Mask(_, my, mw, mh, _, _) =>
+          if mw > 0.0 && mh > 0.0 && mw < 4000.0 && mh < 4000.0 && (!cull || stage.in_viewport_band(b.tree, my, mh)) {
+            stage.mask_picture(u, c, mw, mh)
+          } else {
+            None
+          }
+          _ => None
+        }
+        let gkey = match got {
+          Some(g) => g.0
+          None => ""
+        }
+        let _ = stage.shown_picture(shown, gkey)
+        got
+      }))
+      .owns(fn() -> Unit { let _ = stage.shown_picture(shown, "") })
+    }
+    display::Item::Gradient(_, _, _, _, _, _, _, _) => {
+      place_it(b, at, origin)
+      let shown : Array[String] = [""]
+      let _ = b
+      .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        let cur = now()
+        match cur {
+          display::Item::Gradient(_, gy, gw, gh, _, _, _, _) =>
+          if gw > 0.0 && gh > 0.0 && gw < 4000.0 && gh < 4000.0 && (!cull || stage.in_viewport_band(b.tree, gy, gh)) {
+            let clip_it = match round_clip { Some(rc) => Some(rc()) None => None }
+            Some((stage.shown_picture(shown, stage.gradient_picture(cur, clip=clip_it)), "", picture_most))
+          } else {
+            let _ = stage.shown_picture(shown, "")
+            None
+          }
+          _ => None
+        }
+      }))
+      .owns(fn() -> Unit { let _ = stage.shown_picture(shown, "") })
+    }
+    display::Item::Shadow(_, _, _, _, _, _, _) => {
+      place_it(b, at, origin)
+      let shown : Array[String] = [""]
+      let _ = b
+      .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        let cur = now()
+        let (_, sy, sw, sh) = display::shadow_rect(cur)
+        if sw > 0.0 && sh > 0.0 && (!cull || stage.in_viewport_band(b.tree, sy, sh)) {
+          Some((stage.shown_picture(shown, stage.shadow_picture(cur)), "", picture_most))
+        } else {
+          let _ = stage.shown_picture(shown, "")
+          None
+        }
+      }))
+      .owns(fn() -> Unit { let _ = stage.shown_picture(shown, "") })
+    }
+    display::Item::Backdrop(_, _, w, h, r, blur, sat, tint) => if w > 0.0 && h > 0.0 {
+      place_it(b, at, origin)
+      let _ = b.radius(view::Live::Is(if r.length() > 0 { r[0] } else { 0.0 }))
+      let tint64 = ink(tint)
+      let solid = if (tint & 0xFF) > 0 { tint64 | 0xFFL } else { 0xECECF0FFL }
+      let _ = b.glass(
+        view::Live::Is(
+          Some(
+            paint::Glass::frosted(
+              blur=blur,
+              tint=tint64,
+              solid=solid,
+              saturation=sat,
+              contained=true,
+            ),
+          ),
+        ),
+      )
+    } else {
+      let _ = b.over(view::Live::Is(true))
+    }
+    _ => { let _ = b.over(view::Live::Is(true)) }
+  }
+}
+
+let shadow_most : Double = 512.0
+
+fn Stage::shadow_picture(self : Stage, it : display::Item) -> String {
+  let (x, y, w0, h0, g, c, inset) = match it {
+    display::Item::Shadow(x0, y0, bw, bh, g0, c0, ins) => (x0, y0, bw, bh, g0, c0, ins)
+    _ => return ""
+  }
+  let (rx, ry, w, h) = display::shadow_rect(it)
+  if w <= 0.0 || h <= 0.0 {
+    return ""
+  }
+  let key = "fvshadow:" + display::item_hash(display::item_moved(it, -x, -y)).to_string() + ":" + w.to_string() + ":" + h.to_string()
+  if self.drawn.contains(key) {
+    return key
+  }
+  let blur = if g.length() > 2 { g[2] } else { 0.0 }
+  let smost = if blur >= 16.0 { 256.0 } else if blur >= 8.0 { 384.0 } else { shadow_most }
+  let scale = dmin(smost / dmax(w, h), display::shadow_scale(it))
+  let pw = imax((w * scale).ceil().to_int(), 1)
+  let ph = imax((h * scale).ceil().to_int(), 1)
+  let r0 = if g.length() > 4 { g[4] } else { 0.0 }
+  let r1 = if g.length() > 5 { g[5] } else { 0.0 }
+  let r2 = if g.length() > 6 { g[6] } else { 0.0 }
+  let r3 = if g.length() > 7 { g[7] } else { 0.0 }
+  let cut = (if g.length() > 8 { g[8] } else { 1.0 }) != 0.0
+  let out = raster::shadow_rgba(
+    x,
+    y,
+    w0,
+    h0,
+    rx,
+    ry,
+    w,
+    h,
+    g[0],
+    g[1],
+    g[2],
+    g[3],
+    r0,
+    r1,
+    r2,
+    r3,
+    inset,
+    cut,
+    c,
+    pw,
+    ph,
+  )
+  let data = self.encode_local_image(out, pw, ph)
+  ui::add_image(key, data)
+  self.drawn_store(key, data)
+  key
+}
+
+let gradient_most : Double = 512.0
+
+fn clamp_u8(v : Double) -> Byte {
+  let iv = (v + 0.5).to_int()
+  if iv <= 0 { 0 as Byte } else if iv >= 255 { 255 as Byte } else { iv as Byte }
+}
+
+fn eval_premul_gradient(
+  t_in : Double,
+  repeat : Bool,
+  offsets : Array[Double],
+  prs : Array[Double],
+  pgs : Array[Double],
+  pbs : Array[Double],
+  als : Array[Double],
+) -> (Byte, Byte, Byte, Byte) {
+  let n = offsets.length()
+  if n == 0 {
+    return (0 as Byte, 0 as Byte, 0 as Byte, 0 as Byte)
+  }
+  let mut t = if repeat {
+    t_in - dmath::floor(t_in)
+  } else if t_in < 0.0 {
+    0.0
+  } else if t_in > 1.0 {
+    1.0
+  } else {
+    t_in
+  }
+  if t < 0.0 { t = 0.0 }
+  let (pr, pg, pb, a) = if n == 1 || t <= offsets[0] {
+    (prs[0], pgs[0], pbs[0], als[0])
+  } else if t >= offsets[n - 1] {
+    (prs[n - 1], pgs[n - 1], pbs[n - 1], als[n - 1])
+  } else {
+    let mut hi = 1
+    while hi < n - 1 && t > offsets[hi] {
+      hi += 1
+    }
+    let lo = hi - 1
+    let span = offsets[hi] - offsets[lo]
+    let u = if span <= 1.0e-9 { 1.0 } else { (t - offsets[lo]) / span }
+    (
+      prs[lo] + (prs[hi] - prs[lo]) * u,
+      pgs[lo] + (pgs[hi] - pgs[lo]) * u,
+      pbs[lo] + (pbs[hi] - pbs[lo]) * u,
+      als[lo] + (als[hi] - als[lo]) * u,
+    )
+  }
+  if a <= 1.0e-6 {
+    (0 as Byte, 0 as Byte, 0 as Byte, 0 as Byte)
+  } else {
+    (
+      clamp_u8((pr / a) * 255.0),
+      clamp_u8((pg / a) * 255.0),
+      clamp_u8((pb / a) * 255.0),
+      clamp_u8(a * 255.0),
+    )
+  }
+}
+
+fn Stage::gradient_picture(self : Stage, it : display::Item, clip~ : Option[display::Item] = None) -> String {
+  let (x, y, w, h, kind, g, offsets, colors) = match it {
+    display::Item::Gradient(x0, y0, w0, h0, k0, g0, o0, c0) => (x0, y0, w0, h0, k0, g0, o0, c0)
+    _ => return ""
+  }
+  let clip_tag = match clip {
+    Some(display::Item::RoundClip(cx, cy, cw, ch, cr)) if is_complex_radii(cr) =>
+    ":rc:" + display::item_hash(display::Item::RoundClip(cx - x, cy - y, cw, ch, cr)).to_string()
+    _ => ""
+  }
+  let key = "fvgrad:" + display::item_hash(display::item_moved(it, -x, -y)).to_string() + ":" + w.to_string() + ":" + h.to_string() + clip_tag
+  if self.drawn.contains(key) {
+    return key
+  }
+  if kind == 16 && g.length() >= 3 && colors.length() >= 1 {
+    let seg = g[0]
+    let stride = g[1]
+    let horiz = g[2] > 0.5
+    let span = if horiz { w } else { h }
+    let sc_d = dmin(4096.0 / dmax(span, 1.0), 2.0)
+    let n_px = imax((span * sc_d).ceil().to_int(), 1)
+    let pw_d = if horiz { n_px } else { 1 }
+    let ph_d = if horiz { 1 } else { n_px }
+    let col = colors[0]
+    let cr = ((col >> 24) & 0xFF).to_byte()
+    let cg = ((col >> 16) & 0xFF).to_byte()
+    let cb = ((col >> 8) & 0xFF).to_byte()
+    let ca = col & 0xFF
+    let buf_d = Bytes::new(n_px * 4)
+    let inv_sc = 1.0 / sc_d
+    let mut pi = 0
+    while pi < n_px {
+      let p0 = pi.to_double() * inv_sc
+      let p1 = p0 + inv_sc
+      let k0 = (p0 / stride).floor()
+      let mut cov = 0.0
+      let s0a = k0 * stride
+      let s0b = s0a + seg
+      let o0 = dmin(p1, s0b) - dmax(p0, s0a)
+      if o0 > 0.0 { cov += o0 }
+      let s1a = (k0 + 1.0) * stride
+      if s1a < p1 {
+        let o1 = dmin(p1, s1a + seg) - dmax(p0, s1a)
+        if o1 > 0.0 { cov += o1 }
+      }
+      let frac = dmin(1.0, dmax(0.0, cov * sc_d))
+      let a_out = (ca.to_double() * frac + 0.5).floor().to_int()
+      if a_out > 0 {
+        let di = pi * 4
+        buf_d[di] = cr
+        buf_d[di + 1] = cg
+        buf_d[di + 2] = cb
+        buf_d[di + 3] = (if a_out > 255 { 255 } else { a_out }).to_byte()
+      }
+      pi += 1
+    }
+    let data_d = self.encode_local_image(buf_d, pw_d, ph_d)
+    ui::add_image(key, data_d)
+    self.drawn_store(key, data_d)
+    return key
+  }
+  let scale = dmin(gradient_most / dmax(w, h), 2.0)
+  let mut pw = imax((w * scale).ceil().to_int(), 1)
+  let mut ph = imax((h * scale).ceil().to_int(), 1)
+  let has_complex_clip = clip_tag != ""
+  let tiled = (kind & 8) != 0 && g.length() >= 2
+  let base_kind = kind & 7
+  let g_len = if tiled { g.length() - 2 } else { g.length() }
+  let at = fn(idx : Int) -> Double { if idx < g_len { g[idx] } else { 0.0 } }
+  // 1D strip fast path for axis-aligned linear gradients with no complex clip: GPU stretches 1xH / Wx1 identically.
+  if !tiled && base_kind % 4 == 0 && !has_complex_clip {
+    let x0 = at(0) * scale
+    let y0 = at(1) * scale
+    let dx = at(2) * scale - x0
+    let dy = at(3) * scale - y0
+    if dx.abs() < 1.0e-6 {
+      pw = 1
+    } else if dy.abs() < 1.0e-6 {
+      ph = 1
+    }
+  }
+  let buf = if tiled {
+    let tw = g[g.length() - 2]
+    let th = g[g.length() - 1]
+    let tile_pw = imax((tw * scale + 0.5).floor().to_int(), 1)
+    let tile_ph = imax((th * scale + 0.5).floor().to_int(), 1)
+    let tbuf = raster::gradient_rgba(tile_pw, tile_ph, base_kind, scale, at(0), at(1), at(2), at(3), offsets, colors)
+    if tbuf.length() < tile_pw * tile_ph * 4 {
+      return ""
+    }
+    let out = Bytes::new(pw * ph * 4)
+    let mut py = 0
+    while py < ph {
+      let src_row = (py % tile_ph) * tile_pw * 4
+      let dst_row = py * pw * 4
+      let mut px_i = 0
+      while px_i < pw {
+        let si_t = src_row + (px_i % tile_pw) * 4
+        let di_t = dst_row + px_i * 4
+        out[di_t] = tbuf[si_t]
+        out[di_t + 1] = tbuf[si_t + 1]
+        out[di_t + 2] = tbuf[si_t + 2]
+        out[di_t + 3] = tbuf[si_t + 3]
+        px_i += 1
+      }
+      py += 1
+    }
+    out
+  } else {
+    raster::gradient_rgba(pw, ph, base_kind, scale, at(0), at(1), at(2), at(3), offsets, colors)
+  }
+  if buf.length() == 0 {
+    return ""
+  }
+  match clip {
+    Some(display::Item::RoundClip(cx, cy, cw, ch, cr)) if is_complex_radii(cr) => {
+      raster::skia_lock()
+      match skia::Pixmap::new(pw, ph) {
+        Some(mpx) => {
+          let mp = skia::Paint::default()
+          mp.shader = skia::Shader::SolidColor(skia::Color::from_rgba8(255, 255, 255, 255))
+          let pb = skia::PathBuilder::new()
+          turned_round(pb, (cx - x) * scale, (cy - y) * scale, cw * scale, ch * scale, scale_radii(cr, scale))
+          match pb.finish() {
+            Some(path) => {
+              mpx.fill_path(path, mp, skia::FillRule::Winding, skia::Transform::identity(), None)
+              let md = mpx.demultiplied()
+              let total = pw * ph
+              let mut pi_m = 0
+              while pi_m < total {
+                let idx = pi_m * 4 + 3
+                let ma = md[idx].to_int()
+                if ma == 0 {
+                  buf[idx] = 0 as Byte
+                } else if ma < 255 {
+                  buf[idx] = ((buf[idx].to_int() * ma + 127) / 255) as Byte
+                }
+                pi_m += 1
+              }
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+      raster::skia_unlock()
+    }
+    _ => ()
+  }
+  let data = self.encode_local_image(buf, pw, ph)
+  ui::add_image(key, data)
+  self.drawn_store(key, data)
+  key
+}
+
+fn scale_radii(r : Array[Double], scale : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  for v in r { out.push(v * scale) }
+  out
+}
+
+fn is_complex_radii(r : Array[Double]) -> Bool {
+  if r.length() >= 8 { return true }
+  if r.length() >= 4 {
+    return (r[0] - r[1]).abs() > 0.05 || (r[0] - r[2]).abs() > 0.05 || (r[0] - r[3]).abs() > 0.05
+  }
+  false
+}
+
+fn is_nonuniform_ring(ring : Array[Double]) -> Bool {
+  if ring.length() == 4 {
+    return (ring[0] - ring[1]).abs() > 0.01 ||
+    (ring[0] - ring[2]).abs() > 0.01 ||
+    (ring[0] - ring[3]).abs() > 0.01
+  }
+  false
+}
+
+fn inner_ring_radii(sr : Array[Double], t : Double, rt : Double, bt : Double, l : Double) -> Array[Double] {
+  if sr.length() >= 8 {
+    [
+      dmax(sr[0] - l, 0.0), dmax(sr[1] - rt, 0.0), dmax(sr[2] - rt, 0.0), dmax(sr[3] - l, 0.0),
+      dmax(sr[4] - t, 0.0), dmax(sr[5] - t, 0.0), dmax(sr[6] - bt, 0.0), dmax(sr[7] - bt, 0.0),
+    ]
+  } else if sr.length() >= 4 {
+    [
+      dmax(sr[0] - l, 0.0), dmax(sr[1] - rt, 0.0), dmax(sr[2] - rt, 0.0), dmax(sr[3] - l, 0.0),
+      dmax(sr[0] - t, 0.0), dmax(sr[1] - t, 0.0), dmax(sr[2] - bt, 0.0), dmax(sr[3] - bt, 0.0),
+    ]
+  } else {
+    [0.0, 0.0, 0.0, 0.0]
+  }
+}
+
+fn Stage::round_picture(self : Stage, it : display::Item) -> String {
+  let (x, y, w, h, r, ring, c) = match it {
+    display::Item::Round(x0, y0, w0, h0, r0, ring0, c0) => (x0, y0, w0, h0, r0, ring0, c0)
+    _ => return ""
+  }
+  let key = "fvround:" + display::item_hash(display::item_moved(it, -x, -y)).to_string() + ":" + w.to_string() + ":" + h.to_string()
+  if self.drawn.contains(key) {
+    return key
+  }
+  let scale = dmin(gradient_most / dmax(w, h), 2.0)
+  let pw = imax((w * scale).ceil().to_int(), 1)
+  let ph = imax((h * scale).ceil().to_int(), 1)
+  raster::skia_lock()
+  let px_opt = skia::Pixmap::new(pw, ph)
+  let px = match px_opt {
+    Some(p) => p
+    None => {
+      raster::skia_unlock()
+      return ""
+    }
+  }
+  let p = skia::Paint::default()
+  p.shader = skia::Shader::SolidColor(turned_color(c))
+  let pb = skia::PathBuilder::new()
+  let sr = scale_radii(r, scale)
+  turned_round(pb, 0.0, 0.0, w * scale, h * scale, sr)
+  if ring.length() == 4 {
+    let t = ring[0] * scale
+    let rt = ring[1] * scale
+    let bt = ring[2] * scale
+    let l = ring[3] * scale
+    let iw = w * scale - l - rt
+    let ih = h * scale - t - bt
+    if iw > 0.0 && ih > 0.0 {
+      let ir = inner_ring_radii(sr, t, rt, bt, l)
+      turned_round(pb, l, t, iw, ih, ir)
+    }
+  }
+  match pb.finish() {
+    Some(path) => px.fill_path(path, p, if ring.length() == 4 { skia::FillRule::EvenOdd } else { skia::FillRule::Winding }, skia::Transform::identity(), None)
+    None => ()
+  }
+  raster::skia_unlock()
+  let data = self.encode_pixmap_image(px)
+  ui::add_image(key, data)
+  self.drawn_store(key, data)
+  key
+}
+
+fn turned_bounds(span : Array[display::Item]) -> (Double, Double, Double, Double) {
+  let ms = turned_matrices(span)
+  let mut x0 = 1.0e300
+  let mut y0 = 1.0e300
+  let mut x1 = -1.0e300
+  let mut y1 = -1.0e300
+  let mut i = 0
+  while i < span.length() {
+    let it = span[i]
+    let (x, y, w, h) = rect_of_item(it)
+    if w > 0.0 && h > 0.0 {
+      let m = ms[i]
+      let pts : Array[(Double, Double)] = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+      for pt in pts {
+        let px = m[0] * pt.0 + m[2] * pt.1 + m[4]
+        let py = m[1] * pt.0 + m[3] * pt.1 + m[5]
+        x0 = dmin(x0, px)
+        y0 = dmin(y0, py)
+        x1 = dmax(x1, px)
+        y1 = dmax(y1, py)
+      }
+    }
+    i += 1
+  }
+  if x0 > x1 || y0 > y1 || x1 - x0 > 4000.0 || y1 - y0 > 4000.0 {
+    return (0.0, 0.0, 0.0, 0.0)
+  }
+  let bx0 = x0.floor() - 1.0
+  let by0 = y0.floor() - 1.0
+  let bx1 = x1.ceil() + 1.0
+  let by1 = y1.ceil() + 1.0
+  (bx0, by0, bx1 - bx0, by1 - by0)
+}
+
+fn turned_node(
+  b : view::View,
+  stage : Stage,
+  span : () -> Array[display::Item],
+  origin : () -> (Double, Double),
+  cull~ : Bool = true,
+) -> Unit {
+  leaves_made[0] = leaves_made[0] + 1
+  place(b, fn() -> (Double, Double, Double, Double) { turned_bounds(span()) }, origin)
+  let shown : Array[String] = [""]
+  let _ = b
+  .image_fades(view::Live::Is(false))
+  .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+    let sp = span()
+    let (_, by, bw, bh) = turned_bounds(sp)
+    if bw > 0.0 && bh > 0.0 && (!cull || stage.in_viewport_band(b.tree, by, bh)) {
+      let (key, _) = stage.turned_picture(sp)
+      if key != "" {
+        Some((stage.shown_picture(shown, key), "", picture_most))
+      } else {
+        let _ = stage.shown_picture(shown, "")
+        None
+      }
+    } else {
+      let _ = stage.shown_picture(shown, "")
+      None
+    }
+  }))
+  .owns(fn() -> Unit { let _ = stage.shown_picture(shown, "") })
+}
+
+fn turned_matrices(span : Array[display::Item]) -> Array[Array[Double]] {
+  let id : Array[Double] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+  let stack : Array[Array[Double]] = [id]
+  let out : Array[Array[Double]] = []
+  for it in span {
+    match it {
+      display::Item::Transform(ox, oy, a, b, c, d, tx, ty) => {
+        let m = stack[stack.length() - 1]
+        let n : Array[Double] = [a, b, c, d, ox + tx - (a * ox + c * oy), oy + ty - (b * ox + d * oy)]
+        stack.push([
+          m[0] * n[0] + m[2] * n[1],
+          m[1] * n[0] + m[3] * n[1],
+          m[0] * n[2] + m[2] * n[3],
+          m[1] * n[2] + m[3] * n[3],
+          m[0] * n[4] + m[2] * n[5] + m[4],
+          m[1] * n[4] + m[3] * n[5] + m[5],
+        ])
+      }
+      display::Item::Untransform => if stack.length() > 1 { let _ = stack.pop() }
+      _ => ()
+    }
+    out.push(stack[stack.length() - 1])
+  }
+  out
+}
+
+fn Stage::turned_picture(self : Stage, span : Array[display::Item]) -> (String, (Double, Double, Double, Double)) {
+  let ms = turned_matrices(span)
+  let mut x0 = 1.0e300
+  let mut y0 = 1.0e300
+  let mut x1 = -1.0e300
+  let mut y1 = -1.0e300
+  let mut i = 0
+  while i < span.length() {
+    let it = span[i]
+    let (x, y, w, h) = rect_of_item(it)
+    if w > 0.0 && h > 0.0 {
+      let m = ms[i]
+      let pts : Array[(Double, Double)] = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+      for pt in pts {
+        let px = m[0] * pt.0 + m[2] * pt.1 + m[4]
+        let py = m[1] * pt.0 + m[3] * pt.1 + m[5]
+        x0 = dmin(x0, px)
+        y0 = dmin(y0, py)
+        x1 = dmax(x1, px)
+        y1 = dmax(y1, py)
+      }
+    }
+    i += 1
+  }
+  if x0 > x1 || y0 > y1 || x1 - x0 > 4000.0 || y1 - y0 > 4000.0 {
+    return ("", (0.0, 0.0, 0.0, 0.0))
+  }
+  x0 = x0.floor() - 1.0
+  y0 = y0.floor() - 1.0
+  x1 = x1.ceil() + 1.0
+  y1 = y1.ceil() + 1.0
+  let at = (x0, y0, x1 - x0, y1 - y0)
+  for it in span {
+    match it {
+      display::Item::Image(_, _, _, _, u, _) => {
+        let _ = self.data_picture(u)
+        if !self.picture_bytes.contains(u) {
+          let _ = self.pictures_came.get()
+          return ("", at)
+        }
+      }
+      _ => ()
+    }
+  }
+  let mut kh = 2166136261
+  for it in span {
+    kh = (kh * 16777619) ^ display::item_hash(display::item_moved(it, -x0, -y0))
+  }
+  let key = "fvturn:" + kh.to_string() + ":" + at.2.to_string() + ":" + at.3.to_string()
+  if self.drawn.contains(key) {
+    return (key, at)
+  }
+  let mut has_flt_svg = false
+  for it in span {
+    match it {
+      display::Item::Image(_, _, _, _, u, _) => {
+        match self.picture_bytes.get(u) {
+          Some(data) if is_svg(data) && svg_has_filter(data) => has_flt_svg = true
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  let turn_cap = if has_flt_svg { 384.0 } else { 1024.0 }
+  let scale = dmin(2.0, turn_cap / dmax(dmax(at.2, at.3), 1.0))
+  let pw = imax((at.2 * scale).ceil().to_int(), 1)
+  let ph = imax((at.3 * scale).ceil().to_int(), 1)
+  raster::skia_lock()
+  let px = match skia::Pixmap::new(pw, ph) {
+    Some(p) => p
+    None => {
+      raster::skia_unlock()
+      return (key, at)
+    }
+  }
+  let f = fn(v : Double) -> Float { v.to_float() }
+  let p = skia::Paint::default()
+  i = 0
+  while i < span.length() {
+    let it = span[i]
+    let m = ms[i]
+    let ts = skia::Transform::from_row(
+      f(m[0] * scale),
+      f(m[1] * scale),
+      f(m[2] * scale),
+      f(m[3] * scale),
+      f((m[4] - x0) * scale),
+      f((m[5] - y0) * scale),
+    )
+    match it {
+      display::Item::Rect(x, y, w, h, c) => if w > 0.0 && h > 0.0 {
+        p.shader = skia::Shader::SolidColor(turned_color(c))
+        match skia::Rect::from_xywh(f(x), f(y), f(w), f(h)) {
+          Some(rc) => px.fill_path(skia::PathBuilder::from_rect(rc), p, skia::FillRule::Winding, ts, None)
+          None => ()
+        }
+      }
+      display::Item::Round(x, y, w, h, r, ring, c) => if w > 0.0 && h > 0.0 {
+        p.shader = skia::Shader::SolidColor(turned_color(c))
+        let pb = skia::PathBuilder::new()
+        turned_round(pb, x, y, w, h, r)
+        if ring.length() == 4 {
+          let t = ring[0]
+          let rt = ring[1]
+          let bt = ring[2]
+          let l = ring[3]
+          let iw = w - l - rt
+          let ih = h - t - bt
+          if iw > 0.0 && ih > 0.0 {
+            turned_round(pb, x + l, y + t, iw, ih, inner_ring_radii(r, t, rt, bt, l))
+          }
+        }
+        match pb.finish() {
+          Some(path) => px.fill_path(path, p, if ring.length() == 4 { skia::FillRule::EvenOdd } else { skia::FillRule::Winding }, ts, None)
+          None => ()
+        }
+      }
+      display::Item::Image(x, y, w, h, u, _a) => if w > 0.0 && h > 0.0 {
+        let _ = self.data_picture(u)
+        match self.picture_bytes.get(u) {
+          Some(data) if is_svg(data) => {
+            let src = raster::normalize_svg_css_color4_str(resolve_svg_light_dark(resolve_svg_fragment(data.to_string(), u)))
+            match svg::svg_size(src, svg::Options::default()) {
+              Some((sw, sh)) if sw > 0.0f && sh > 0.0f => {
+                let (dx, dy, sx, sy) = svg_fit_scale(w, h, sw, sh, svg_preserve_aspect_none(src))
+                let img_ts = ts.pre_concat(skia::Transform::from_translate(f(x) + dx, f(y) + dy)).pre_concat(skia::Transform::from_scale(sx, sy))
+                let _ = svg::render_svg(src, svg::Options::default(), img_ts, px)
+              }
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+    i += 1
+  }
+  raster::skia_unlock()
+  let data = self.encode_pixmap_image(px)
+  ui::add_image(key, data)
+  self.drawn_store(key, data)
+  (key, at)
+}
+
+fn svg_ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else {
+      sb.write_char(c.unsafe_to_char())
+    }
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn svg_preserve_aspect_none(src : String) -> Bool {
+  let n = src.length()
+  let is_ws = fn(c : Int) -> Bool { c == 32 || c == 9 || c == 10 || c == 13 }
+  let mut p = 0
+  // Skip optional BOM (UTF-8 0xEF 0xBB 0xBF or UTF-16/codepoint 0xFEFF)
+  if n >= 3 && src.code_unit_at(0) == 0xEF && src.code_unit_at(1) == 0xBB && src.code_unit_at(2) == 0xBF {
+    p = 3
+  } else if n >= 1 && src.code_unit_at(0) == 0xFEFF {
+    p = 1
+  }
+  // Skip leading whitespace, XML comments `<!-- ... -->`, processing instructions `<? ... ?>`,
+  // and `<!DOCTYPE ...>` / `<!...>` declarations (including internal subsets `[...]`) before root
+  while p < n {
+    while p < n && is_ws(src.code_unit_at(p)) {
+      p += 1
+    }
+    if p + 3 < n && src.code_unit_at(p) == 60 && src.code_unit_at(p + 1) == 33 &&
+    src.code_unit_at(p + 2) == 45 && src.code_unit_at(p + 3) == 45 {
+      // XML comment `<!-- ... -->`
+      p += 4
+      let mut closed = false
+      while p + 2 < n {
+        if src.code_unit_at(p) == 45 && src.code_unit_at(p + 1) == 45 && src.code_unit_at(p + 2) == 62 {
+          p += 3
+          closed = true
+          break
+        }
+        p += 1
+      }
+      if !closed {
+        return false
+      }
+      continue
+    }
+    if p + 1 < n && src.code_unit_at(p) == 60 && src.code_unit_at(p + 1) == 63 {
+      // Processing instruction `<? ... ?>`
+      p += 2
+      let mut closed = false
+      while p + 1 < n {
+        if src.code_unit_at(p) == 63 && src.code_unit_at(p + 1) == 62 {
+          p += 2
+          closed = true
+          break
+        }
+        p += 1
+      }
+      if !closed {
+        return false
+      }
+      continue
+    }
+    if p + 1 < n && src.code_unit_at(p) == 60 && src.code_unit_at(p + 1) == 33 {
+      // `<!DOCTYPE ...>` (including internal subset `[<!ELEMENT ...>]`) or markup declaration
+      p += 2
+      let mut q = 0
+      let mut bracket_depth = 0
+      let mut closed = false
+      while p < n {
+        let c = src.code_unit_at(p)
+        if q != 0 {
+          if c == q { q = 0 }
+          p += 1
+          continue
+        }
+        if bracket_depth > 0 && p + 3 < n && c == 60 && src.code_unit_at(p + 1) == 33 &&
+        src.code_unit_at(p + 2) == 45 && src.code_unit_at(p + 3) == 45 {
+          p += 4
+          while p + 2 < n {
+            if src.code_unit_at(p) == 45 && src.code_unit_at(p + 1) == 45 && src.code_unit_at(p + 2) == 62 {
+              p += 3
+              break
+            }
+            p += 1
+          }
+          continue
+        }
+        if c == 34 || c == 39 {
+          q = c
+        } else if c == 91 {
+          bracket_depth += 1
+        } else if c == 93 {
+          if bracket_depth > 0 { bracket_depth -= 1 }
+        } else if c == 62 && bracket_depth == 0 {
+          p += 1
+          closed = true
+          break
+        }
+        p += 1
+      }
+      if !closed {
+        return false
+      }
+      continue
+    }
+    break
+  }
+  // Root element must start with `<svg` (case-insensitive)
+  if p + 3 >= n || src.code_unit_at(p) != 60 {
+    return false
+  }
+  let c1 = src.code_unit_at(p + 1)
+  let c2 = src.code_unit_at(p + 2)
+  let c3 = src.code_unit_at(p + 3)
+  if !((c1 == 115 || c1 == 83) && (c2 == 118 || c2 == 86) && (c3 == 103 || c3 == 71)) {
+    return false
+  }
+  if p + 4 < n {
+    let c4 = src.code_unit_at(p + 4)
+    if !(is_ws(c4) || c4 == 62 || c4 == 47) {
+      return false
+    }
+  }
+  p += 4
+  while p < n {
+    while p < n && is_ws(src.code_unit_at(p)) {
+      p += 1
+    }
+    if p >= n {
+      break
+    }
+    let ch = src.code_unit_at(p)
+    if ch == 62 {
+      break
+    }
+    if ch == 47 {
+      p += 1
+      if p < n && src.code_unit_at(p) == 62 {
+        break
+      }
+      continue
+    }
+    // Scan attribute name
+    let name_start = p
+    while p < n {
+      let c = src.code_unit_at(p)
+      if is_ws(c) || c == 61 || c == 62 || c == 47 {
+        break
+      }
+      p += 1
+    }
+    let attr_name = svg_ascii_lower(src.slice(name_start, p))
+    while p < n && is_ws(src.code_unit_at(p)) {
+      p += 1
+    }
+    let mut attr_val = ""
+    if p < n && src.code_unit_at(p) == 61 {
+      p += 1
+      while p < n && is_ws(src.code_unit_at(p)) {
+        p += 1
+      }
+      if p < n {
+        let q = src.code_unit_at(p)
+        if q == 34 || q == 39 {
+          p += 1
+          let val_start = p
+          while p < n && src.code_unit_at(p) != q {
+            p += 1
+          }
+          attr_val = src.slice(val_start, p)
+          if p < n && src.code_unit_at(p) == q {
+            p += 1
+          }
+        } else {
+          let val_start = p
+          while p < n {
+            let c = src.code_unit_at(p)
+            if is_ws(c) || c == 62 || c == 47 {
+              break
+            }
+            p += 1
+          }
+          attr_val = src.slice(val_start, p)
+        }
+      }
+    }
+    if attr_name == "preserveaspectratio" {
+      return svg_ascii_lower(attr_val).trim() == "none"
+    }
+  }
+  false
+}
+
+fn svg_fit_scale(w : Double, h : Double, sw : Float, sh : Float, stretch : Bool) -> (Float, Float, Float, Float) {
+  let wf = w.to_float()
+  let hf = h.to_float()
+  let sx = wf / sw
+  let sy = hf / sh
+  if stretch {
+    return (0.0f, 0.0f, sx, sy)
+  }
+  let sc = if sx < sy { sx } else { sy }
+  let dx = (wf - sw * sc) * 0.5f
+  let dy = (hf - sh * sc) * 0.5f
+  (dx, dy, sc, sc)
+}
+
+fn turned_color(v : Int) -> skia::Color {
+  skia::Color::from_rgba8((v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
+}
+
+fn turned_round(pb : skia::PathBuilder, x : Double, y : Double, w : Double, h : Double, r : Array[Double]) -> Unit {
+  let f = fn(v : Double) -> Float { v.to_float() }
+  let k = 1.0 - 0.5522847498
+  let rr = fn(idx : Int) -> Double { if idx < r.length() { r[idx] } else { 0.0 } }
+  let tlx = rr(0)
+  let trx = rr(1)
+  let brx = rr(2)
+  let blx = rr(3)
+  let tly = if r.length() >= 8 { rr(4) } else { tlx }
+  let try_ = if r.length() >= 8 { rr(5) } else { trx }
+  let bry = if r.length() >= 8 { rr(6) } else { brx }
+  let bly = if r.length() >= 8 { rr(7) } else { blx }
+  pb.move_to(f(x + tlx), f(y))
+  pb.line_to(f(x + w - trx), f(y))
+  pb.cubic_to(f(x + w - trx * k), f(y), f(x + w), f(y + try_ * k), f(x + w), f(y + try_))
+  pb.line_to(f(x + w), f(y + h - bry))
+  pb.cubic_to(f(x + w), f(y + h - bry * k), f(x + w - brx * k), f(y + h), f(x + w - brx), f(y + h))
+  pb.line_to(f(x + blx), f(y + h))
+  pb.cubic_to(f(x + blx * k), f(y + h), f(x), f(y + h - bly * k), f(x), f(y + h - bly))
+  pb.line_to(f(x), f(y + tly))
+  pb.cubic_to(f(x), f(y + tly * k), f(x + tlx * k), f(y), f(x + tlx), f(y))
+  pb.close()
+}
+
+fn bind_mounted_text_runs(
+  b : view::View,
+  stage : Stage,
+  runs : Array[text::Run],
+  needs_rebind : Bool,
+  look : view::WordsLook,
+  compute : () -> Array[text::Run],
+) -> Unit {
+  let held = stage.extract_run_slots(runs)
+  if !needs_rebind {
+    if held.length() > 0 {
+      stage.retain_mounted_slots(held)
+      let _ = b.owns(fn() -> Unit { stage.release_mounted_slots(held) })
+    }
+    let _ = b.words_runs(view::Live::Is(runs), ink=view::ink_theme, look=look)
+  } else {
+    if held.length() > 0 {
+      stage.retain_mounted_slots(held)
+    }
+    let _ = b.owns(fn() -> Unit { stage.release_mounted_slots(held) })
+    let first_call : Array[Bool] = [true]
+    let _ = b.words_runs(
+      view::Live::By(fn() -> Array[text::Run] {
+        let _ = stage.font_rebind_gen.get()
+        if first_call[0] {
+          first_call[0] = false
+          return runs
+        }
+        let r2 = compute()
+        let next_slots = stage.extract_run_slots(r2)
+        stage.retain_mounted_slots(next_slots)
+        stage.release_mounted_slots(held)
+        held.clear()
+        for s in next_slots {
+          held.push(s)
+        }
+        r2
+      }),
+      ink=view::ink_theme,
+      look=look,
+    )
+  }
+}

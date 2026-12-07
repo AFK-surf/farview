@@ -1,0 +1,3024 @@
+///| Farview Chrome Manifest V3 extension runtime in `pion/packages/page`.
+///| - Real V8 Isolated Worlds (`js::world_create` / `js::world_eval`): each extension runs in its
+///|   own independent `v8::Context` with pristine JS prototypes, isolated global scope, controlled
+///|   DOM bridge (`document`, `Element`, `MutationObserver`), and token-bound `chrome.*` APIs.
+///| - Unpacked MV3 directory loader (`install_unpacked_extension`) reading `manifest.json`,
+///|   DNR `rules.json`, `content_scripts` JS/CSS, `background.service_worker` and extension pages.
+///| - Background Service Worker running in an independent OS-thread `v8::Isolate` (`v8_worker.cc`),
+///|   reaching the host through a `postMessage` RPC that `pump_extensions` (and every wait on the worker) answers.
+///| - Extension pages (`chrome-extension://<id>/<path>`, the toolbar popup and options page) served from the
+///|   extension's files (`extension_resource`), with `chrome.*` in their own main world.
+///| - One `chrome.*` factory for all three contexts (`extensions_api.pion`); host op 135 (`ext_op`) implements
+///|   `storage.local` / `sync` / `session` + `onChanged`, `runtime` (messaging, `getURL`, `onInstalled`,
+///|   `openOptionsPage`), `action` (per-extension and per-tab badge, title, popup, `onClicked`), `alarms`,
+///|   `scripting` (`executeScript`, `insertCSS`, `removeCSS`), `contextMenus`, `declarativeNetRequest` and `tabs`.
+
+import "extensions"
+
+struct InstalledExtension {
+  id : String
+  token : String
+  dir : String
+  manifest : extensions::ManifestV3
+  files : Map[String, String]
+  assets : Map[String, Bytes]
+  i18n_messages : Map[String, String]
+  mut bg_worker_id : Int
+  mut bg_worker_ready : Bool
+  mut worker_gen : Int
+  dynamic_scripts : Array[ExtDynamicScript]
+  enabled_rulesets : Map[String, Bool]
+  mut offscreen_url : String
+  ///| `install`, `update` or `` (a start of an already-known version: `runtime.onStartup`)
+  mut install_reason : String
+  mut previous_version : String
+}
+
+///| `chrome.action` state of one extension: its global values and per-tab overrides (keyed by tab id).
+struct ExtActionState {
+  mut title : String
+  mut title_set : Bool
+  mut badge_text : String
+  mut badge_bg : Int64
+  mut popup : String
+  mut popup_set : Bool
+  mut enabled : Bool
+  tab_text : Map[String, String]
+  tab_bg : Map[String, Int64]
+  tab_title : Map[String, String]
+  tab_popup : Map[String, String]
+  tab_enabled : Map[String, Bool]
+}
+
+fn ExtActionState::new() -> ExtActionState {
+  ExtActionState::{
+    title: "",
+    title_set: false,
+    badge_text: "",
+    badge_bg: 0L,
+    popup: "",
+    popup_set: false,
+    enabled: true,
+    tab_text: Map::new(),
+    tab_bg: Map::new(),
+    tab_title: Map::new(),
+    tab_popup: Map::new(),
+    tab_enabled: Map::new(),
+  }
+}
+
+struct ExtAlarm {
+  ext_id : String
+  name : String
+  mut scheduled : Double
+  period_min : Double
+}
+
+struct ExtMenuItem {
+  ext_id : String
+  id : String
+  mut title : String
+  mut contexts : Array[String]
+  mut parent_id : String
+  mut kind : String
+  mut enabled : Bool
+  mut checked : Bool
+  mut visible : Bool
+  mut url_patterns : Array[String]
+}
+
+///| What the shell shows of one installed extension (`list_installed_extensions`).
+pub struct ExtensionRuntimeInfo {
+  pub id : String
+  pub name : String
+  pub version : String
+  pub description : String
+  pub permissions : Array[String]
+  pub host_permissions : Array[String]
+  ///| the toolbar title for the current tab (`action.setTitle`, else `default_title`, else the name)
+  pub title : String
+  ///| the badge for the current tab and its background (RGBA, 0 for the theme's own)
+  pub badge_text : String
+  pub badge_bg : Int64
+  ///| the popup page for the current tab ("" when a press fires `action.onClicked` instead)
+  pub popup_url : String
+  pub options_url : String
+  pub has_action : Bool
+  pub action_enabled : Bool
+  pub has_worker : Bool
+  pub install_reason : String
+}
+
+///| A `chrome.contextMenus` item registered by an extension (`extension_context_menu_items`).
+pub struct ExtContextMenuInfo {
+  pub ext_id : String
+  pub id : String
+  pub title : String
+  pub contexts : Array[String]
+  pub parent_id : String
+  pub kind : String
+  pub enabled : Bool
+  pub checked : Bool
+}
+
+let installed_exts : Map[String, InstalledExtension] = Map::new()
+let ext_order : Array[String] = []
+let ext_dnr : extensions::DnrEngine = extensions::DnrEngine::new()
+let ext_mem_storage : Map[String, Map[String, String]] = Map::new()
+let ext_profile_dir_override : Ref[String] = Ref::{ v: "" }
+let ext_token_seq : Ref[Int] = Ref::{ v: 1001 }
+let ext_bg_req_seq : Ref[Int] = Ref::{ v: 1 }
+let ext_actions : Map[String, ExtActionState] = Map::new()
+let ext_alarms : Array[ExtAlarm] = []
+let ext_menus : Array[ExtMenuItem] = []
+let ext_known_versions : Map[String, String] = Map::new()
+let ext_open_requests : Array[String] = []
+let ext_worker_diagnostics : Array[(String, String)] = []
+
+fn ext_record_diag(ext_id : String, msg : String) -> Unit {
+  if msg == "" {
+    return
+  }
+  let capped = if msg.length() > 512 { msg.slice(0, 512) } else { msg }
+  if ext_worker_diagnostics.length() >= 64 {
+    let _ = arr_remove_at(ext_worker_diagnostics, 0)
+  }
+  ext_worker_diagnostics.push((ext_id, capped))
+}
+
+///| Returns captured background worker diagnostic / startup error messages (`(ext_id, message)`).
+pub fn extension_diagnostics() -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for d in ext_worker_diagnostics {
+    out.push(d)
+  }
+  out
+}
+
+///| Returns true when the extension's background Service Worker has completed initial evaluation.
+pub fn extension_bg_worker_ready(ext_id : String) -> Bool {
+  match installed_exts.get(ext_id) {
+    Some(ext) => ext.bg_worker_id > 0 && ext.bg_worker_ready
+    None => false
+  }
+}
+
+///| Returns the number of currently active static DNR rules loaded for `ext_id`.
+pub fn extension_static_dnr_count(ext_id : String) -> Int {
+  match ext_dnr.static_rules.get(ext_id) {
+    Some(rs) => rs.length()
+    None => 0
+  }
+}
+let ext_worlds_live : Map[String, Bool] = Map::new()
+let ext_active_tab : Map[String, String] = Map::new()
+///| the extension whose page (`chrome-extension://<id>/...`) the main world shows, with `chrome.*` in it
+let ext_page_live : Ref[String] = Ref::{ v: "" }
+///| the tab id the current page answers to in `chrome.tabs` / per-tab `action` state
+let ext_current_tab : Ref[Int] = Ref::{ v: 1 }
+
+pub fn configure_extensions_storage(profile_dir : String) -> Unit {
+  ext_profile_dir_override.v = profile_dir
+}
+
+fn ext_storage_dir() -> String {
+  if ext_profile_dir_override.v != "" {
+    return ext_profile_dir_override.v
+  }
+  match env_var("FV_PROFILE_DIR") {
+    Some(d) => d
+    None => ""
+  }
+}
+
+fn ext_use_sqlite() -> Bool {
+  ext_storage_dir() != "" && page_aux::storage_sqlite_available()
+}
+
+fn ext_world_key(ext_id : String) -> String {
+  "ext:" + ext_id
+}
+
+///| Real Unix epoch ms (`gettimeofday` / `GetSystemTimeAsFileTime`) plus any simulated tick offset.
+fn ext_now_ms() -> Double {
+  ext_now_epoch_ms().to_double()
+}
+
+fn ext_err(msg : String) -> String {
+  "{\"__fvError\":" + cdp::json_escape(msg) + "}"
+}
+
+fn ext_has_perm(ext : InstalledExtension, p : String) -> Bool {
+  extensions::extension_has_api_permission(ext.manifest, p)
+}
+
+fn ext_origin_prefix(ext_id : String) -> String {
+  "chrome-extension://" + ext_id + "/"
+}
+
+///| The origin `activeTab` granted the extension (a press on its toolbar button or one of its context menu items
+///| on the page shown), "" when none.
+fn ext_active_tab_origin(ext_id : String) -> String {
+  ext_active_tab.get(ext_id).unwrap_or("")
+}
+
+fn ext_grant_active_tab(ext_id : String) -> Unit {
+  ext_active_tab.set(ext_id, fc_url_origin(st.url))
+}
+
+///| The current tab as `chrome.tabs.Tab`: its URL and title only with "tabs" or host access to it (MV3 least
+///| privilege), as Chrome does.
+fn ext_tab_json_for(ext : Option[InstalledExtension]) -> String {
+  let reveal = match ext {
+    Some(e) =>
+    ext_has_perm(e, "tabs") ||
+    extensions::extension_can_access_tab_url(e.manifest, st.url, ext_active_tab_origin(e.id)) ||
+    st.url.starts_with(ext_origin_prefix(e.id))
+    None => true
+  }
+  "{\"id\":" + ext_current_tab.v.to_string() + ",\"index\":0,\"windowId\":1,\"active\":true,\"highlighted\":true,\"currentWindow\":true" +
+  (if reveal { ",\"url\":" + cdp::json_escape(st.url) + ",\"title\":" + cdp::json_escape(title()) } else { "" }) +
+  "}"
+}
+
+fn ext_fnv_hex(s : String) -> String {
+  let mut h : Int64 = 1469598103934665603L
+  let mut i = 0
+  while i < s.length() {
+    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
+    i = i + 1
+  }
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut j = 0
+  while j < 16 {
+    let nib = ((h >> ((15 - j) * 4)) & 15L).to_int()
+    sb.write_string(hex.slice(nib, nib + 1))
+    j = j + 1
+  }
+  sb.to_string()
+}
+
+// ============================================================================
+// Background service worker (its own OS-thread isolate) and its RPC
+// ============================================================================
+
+///| Polls fetch completions solely for background Service Worker `fetch()` calls,
+///| stashing all other page/subresource completions in `deferred_async_done` (zero JS reentrancy).
+fn pump_sw_fetches_only() -> Unit {
+  if ext_sw_fetches.len() == 0 {
+    return
+  }
+  for item in fetch::done(0) {
+    let (fid, ans) = item
+    if !ext_handle_sw_fetch_done(fid, ans) {
+      deferred_async_done.push((fid, ans))
+    }
+  }
+}
+
+///| Single teardown owner for an extension's background worker: joins/releases the OS thread slot,
+///| prunes pending SW fetches, closes all worker-owned Ports/native children/deferred groups,
+///| and rejects any waiting `runtime.sendMessage` callers.
+fn terminate_bg_worker(ext : InstalledExtension, reject_reason : String) -> Unit {
+  let wid = ext.bg_worker_id
+  let wgen = ext.worker_gen
+  ext.bg_worker_id = 0
+  ext.bg_worker_ready = false
+  if wid > 0 {
+    js::worker_terminate(wid)
+  }
+  prune_sw_fetches_for_ext(ext.id)
+  ext_cleanup_worker_owned_resources(ext.id, wgen)
+  if reject_reason != "" {
+    ext_reject_pending_sw_reqs_for_ext(ext.id, reject_reason)
+  }
+}
+
+///| Answers one message from an extension's worker: an RPC (`{__fvRpc, a, b, t}`) is run and replied to,
+///| late `__fvReady` lifecycle notices update worker state, and `{__fvReplyId}` responses are routed
+///| through the single `ext_pending_sw_reqs` table (both fast-wait & async callers, safe across nested sends).
+///| Returns the message's parsed form for callers waiting on startup readiness, else None.
+fn ext_worker_message(ext_id : String, wid : Int, payload : String) -> Option[extensions::ExtJson] {
+  match extensions::ext_json_parse(payload) {
+    Some(obj) => {
+      let rid = extensions::ej_int(obj, "__fvRpc", -1)
+      if rid >= 0 {
+        let a = extensions::ej_int(obj, "a", 0)
+        let b = extensions::ej_int(obj, "b", 0)
+        let t = extensions::ej_str(obj, "t")
+        match ext_api_with_rpc(ext_id, a, b, t, true, rid) {
+          Some(out) => {
+            let _ = js::worker_post(wid, "{\"__fvRpcReply\":" + rid.to_string() + ",\"out\":" + cdp::json_escape(out) + "}")
+          }
+          None => ()
+        }
+        return None
+      }
+      let reply_id = extensions::ej_int(obj, "__fvReplyId", -1)
+      if reply_id >= 0 {
+        match intmap::get(ext_pending_sw_reqs, reply_id) {
+          Some(pr) if pr.ext_id == ext_id => {
+            let _ = ext_pending_sw_reqs.delete(reply_id)
+            let ok_flag = extensions::ej_bool(obj, "ok", false)
+            let emsg = if ok_flag { "" } else { extensions::ej_str(obj, "error") }
+            let handled = ok_flag || emsg != ""
+            let out = if ok_flag {
+              ext_ctrl_val(ext_reply_raw(payload))
+            } else if emsg != "" {
+              ext_ctrl_err(emsg)
+            } else {
+              ""
+            }
+            if pr.in_fast_wait {
+              pr.settled = true
+              pr.settled_handled = handled
+              pr.settled_out = out
+            } else {
+              let final_out = if handled {
+                out
+              } else {
+                match installed_exts.get(ext_id) {
+                  Some(ext) => ext_send_message_non_worker(ext, pr.from_kind, pr.caller_ctx, pr.msg_json, pr.sender_json)
+                  None => ""
+                }
+              }
+              ext_settle_async_caller(pr.ext_id, pr.caller_kind, pr.worker_gen, -1, pr.caller_ctx, pr.caller_wk, pr.caller_async_id, final_out)
+            }
+            return None
+          }
+          _ => ()
+        }
+      }
+      match extensions::ej_get(obj, "__fvDiag") {
+        Some(extensions::ExtJson::EJStr(msg)) => {
+          ext_record_diag(ext_id, "sw: " + msg)
+          return None
+        }
+        _ => ()
+      }
+      match extensions::ej_get(obj, "__fvReady") {
+        Some(extensions::ExtJson::EJBool(ok_flag)) => {
+          match installed_exts.get(ext_id) {
+            Some(ext) if ext.bg_worker_id == wid => {
+              if ok_flag {
+                ext.bg_worker_ready = true
+              } else {
+                let err = extensions::ej_str(obj, "error")
+                if err != "" {
+                  ext_record_diag(ext_id, "ready:false: " + err)
+                }
+                terminate_bg_worker(ext, "Service worker failed to start.")
+              }
+            }
+            _ => ()
+          }
+          return Some(obj)
+        }
+        _ => ()
+      }
+      Some(obj)
+    }
+    None => None
+  }
+}
+
+fn spawn_bg_service_worker(ext : InstalledExtension) -> Int {
+  let sw_path = ext.manifest.background_service_worker
+  if sw_path == "" {
+    return 0
+  }
+  let clean_sw = extensions::ext_clean_rel(sw_path)
+  let sw_code = match ext.files.get(sw_path) {
+    Some(c) => c
+    None => match ext.files.get(clean_sw) {
+      Some(c) => c
+      None => return 0
+    }
+  }
+  let full_src = build_bg_sw_bootstrap(ext.id, ext.worker_gen, ext.manifest, ext.files, ext.i18n_messages, clean_sw, sw_code)
+  let sw_url = ext_origin_prefix(ext.id) + clean_sw
+  let wid = js::worker_spawn(full_src, sw_url)
+  if wid <= 0 {
+    return 0
+  }
+  ext.bg_worker_id = wid
+  ext.bg_worker_ready = false
+  // Wait briefly for the background isolate to evaluate (including ES module top-level await with fetch())
+  // and signal __fvReady: true|false, pumping ONLY SW fetches (zero page JS reentrancy).
+  // Fail-open on slow startup: only explicit `__fvReady: false` or true worker exit (kind == 3) terminates.
+  let mut spins = 0
+  while spins < 1500 {
+    let (kind, payload) = js::worker_poll(wid)
+    if kind == 1 {
+      match ext_worker_message(ext.id, wid, payload) {
+        Some(obj) => {
+          match extensions::ej_get(obj, "__fvReady") {
+            Some(extensions::ExtJson::EJBool(ok_flag)) => {
+              if ok_flag {
+                return wid
+              }
+              return 0
+            }
+            _ => ()
+          }
+        }
+        None => ()
+      }
+      continue
+    }
+    if kind == 2 {
+      // Diagnostic exception while worker is still running; record and do not abandon or terminate.
+      ext_record_diag(ext.id, payload)
+      continue
+    }
+    if kind == 3 {
+      terminate_bg_worker(ext, "")
+      return 0
+    }
+    pump_sw_fetches_only()
+    js::worker_sleep_ms(1)
+    spins = spins + 1
+  }
+  // Fail-open: worker is still alive (e.g. compiling large WASM bundle); keep it running and queued.
+  ext.bg_worker_id
+}
+
+///| Posts an event to an extension's worker (`{__fvEvent, args}`), answered in its own isolate.
+fn ext_post_worker_event(ext : InstalledExtension, name : String, args_json : String) -> Unit {
+  if ext.bg_worker_id > 0 {
+    let _ = js::worker_post(ext.bg_worker_id, "{\"__fvEvent\":" + cdp::json_escape(name) + ",\"args\":" + args_json + "}")
+  }
+}
+
+///| Fires `name` with `args_json` (a JSON array) in every live context of the extension: its worker, its pages in
+///| the main world, and (for `storage.onChanged` and messaging only, as Chrome) its content scripts' isolated worlds.
+fn ext_emit(ext_id : String, name : String, args_json : String, to_content~ : Bool = false) -> Unit {
+  match installed_exts.get(ext_id) {
+    Some(ext) => {
+      ext_post_worker_event(ext, name, args_json)
+      let mut hit_page = false
+      for p in active_ext_pages {
+        if p.1 == ext_id && is_live_ctx(p.0) {
+          hit_page = true
+          in_context(p.0, fn() {
+            let _ = js::run(hk() + ".__extPageEvent(" + js_string(ext_id) + ", " + js_string(name) + ", " + js_string(args_json) + ")")
+          })
+        }
+      }
+      if !hit_page && ext_page_live.v == ext_id && st.url.starts_with(ext_origin_prefix(ext_id)) {
+        let _ = js::run(hk() + ".__extPageEvent(" + js_string(ext_id) + ", " + js_string(name) + ", " + js_string(args_json) + ")")
+      }
+      if to_content {
+        for w in active_ext_worlds {
+          if w.2 == ext_id && is_live_ctx(w.0) {
+            let _ = ext_run_in_world(
+              w.0,
+              w.1,
+              ext_id,
+              hk() + ".__extPageEvent(" + js_string(ext_id) + ", " + js_string(name) + ", " + js_string(args_json) + ")",
+            )
+          }
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+///| Drains every extension worker's outbound queue, answering its API calls (bounded per call).
+///| Diagnostic messages (`kind == 2`) keep the live worker intact; true thread exits (`kind == 3`)
+///| run through the single teardown owner `terminate_bg_worker`.
+pub fn pump_extension_workers() -> Unit {
+  for eid in ext_order {
+    match installed_exts.get(eid) {
+      Some(ext) if ext.bg_worker_id > 0 => {
+        let mut n = 0
+        while n < 256 && ext.bg_worker_id > 0 {
+          let (kind, payload) = js::worker_poll(ext.bg_worker_id)
+          if kind == 3 {
+            terminate_bg_worker(ext, "The message port closed before a response was received.")
+            break
+          }
+          if kind == 2 {
+            // Non-fatal diagnostic (e.g. uncaught timer exception); worker remains alive.
+            ext_record_diag(eid, payload)
+            n = n + 1
+            continue
+          }
+          if kind != 1 {
+            break
+          }
+          let _ = ext_worker_message(eid, ext.bg_worker_id, payload)
+          n = n + 1
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+///| Runs the extensions' due alarms (`chrome.alarms.onAlarm`) at `now` (ms since the epoch): a periodic alarm is
+///| scheduled again, a one-shot one removed. Returns how many fired.
+pub fn fire_extension_alarms(now : Double) -> Int {
+  let due : Array[ExtAlarm] = []
+  let kept : Array[ExtAlarm] = []
+  for al in ext_alarms {
+    if al.scheduled <= now {
+      due.push(al)
+      if al.period_min > 0.0 {
+        kept.push(al)
+      }
+    } else {
+      kept.push(al)
+    }
+  }
+  if due.length() == 0 {
+    return 0
+  }
+  ext_alarms.clear()
+  for al in kept {
+    ext_alarms.push(al)
+  }
+  for al in due {
+    let info = ext_alarm_json(al)
+    if al.period_min > 0.0 {
+      // (the next run after now, not a burst of the missed ones)
+      let step = al.period_min * 60000.0
+      while al.scheduled <= now {
+        al.scheduled = al.scheduled + step
+      }
+    }
+    ext_emit(al.ext_id, "alarms.onAlarm", "[" + info + "]")
+  }
+  due.length()
+}
+
+///| The host's regular turn for extensions: synthetic `chrome-extension://` fetches, cross-world
+///| MutationObserver batches, worker API calls, Native Messaging pipes, and due alarms.
+pub fn pump_extensions(step_ms~ : Int = 0) -> Unit {
+  let _ = step_ms
+  if ext_order.length() == 0 {
+    return
+  }
+  // 1. Deliver pending synthetic chrome-extension:// async fetches (op 76)
+  if ext_pending_async_fetches.length() > 0 {
+    let items : Array[(Int, Int, String, String)] = []
+    for it in ext_pending_async_fetches {
+      items.push(it)
+    }
+    ext_pending_async_fetches.clear()
+    for it in items {
+      let (fid, ctx_id, wk, payload) = it
+      if !is_live_ctx(ctx_id) {
+        continue
+      }
+      let call_js = hk() + ".__netDone(" + fid.to_string() + ", " + js_string(payload) + ")"
+      if wk != "" {
+        let eid = if wk.starts_with("ext:") { wk.slice(4, wk.length()) } else { "" }
+        let _ = ext_run_in_world(ctx_id, wk, eid, call_js)
+      } else {
+        in_context(ctx_id, fn() { run(call_js) })
+      }
+    }
+  }
+  // 2. Deliver pending main-world DOM mutations to active extension isolated worlds (batched per ctx_id)
+  if ext_pending_mutations.length() > 0 && active_ext_worlds.length() > 0 {
+    let recs : Array[ExtMutationRec] = []
+    for r in ext_pending_mutations {
+      recs.push(r)
+    }
+    ext_pending_mutations.clear()
+    for w in active_ext_worlds {
+      let (ctx_id, wk, eid) = w
+      if !is_live_ctx(ctx_id) {
+        continue
+      }
+      let sb = StringBuilder::new()
+      sb.write_string("[")
+      let mut cnt = 0
+      for r in recs {
+        if r.ctx_id != ctx_id {
+          continue
+        }
+        if cnt > 0 {
+          sb.write_string(",")
+        }
+        cnt += 1
+        sb.write_string("{\"t\":")
+        sb.write_string(cdp::json_escape(r.kind))
+        sb.write_string(",\"id\":")
+        sb.write_string(r.target_id.to_string())
+        if r.added_csv != "" {
+          sb.write_string(",\"a\":")
+          sb.write_string(cdp::json_escape(r.added_csv))
+        }
+        if r.removed_csv != "" {
+          sb.write_string(",\"r\":")
+          sb.write_string(cdp::json_escape(r.removed_csv))
+        }
+        if r.attr_name != "" {
+          sb.write_string(",\"n\":")
+          sb.write_string(cdp::json_escape(r.attr_name))
+        }
+        sb.write_string("}")
+      }
+      if cnt > 0 {
+        sb.write_string("]")
+        let call_js = hk() + ".__extNotifyMutationsBatch(" + js_string(sb.to_string()) + ")"
+        let _ = ext_run_in_world(ctx_id, wk, eid, call_js)
+      }
+    }
+  }
+  pump_extension_workers()
+  pump_native_ports()
+  pump_deferred_timeouts()
+  let _ = fire_extension_alarms(ext_now_ms())
+}
+
+// ============================================================================
+// Install, uninstall, and what the shell reads
+// ============================================================================
+
+///| The version the profile last ran of an extension (from the host's saved state), so the next install of it
+///| fires `runtime.onInstalled` with `reason: "update"` (a new version) or `runtime.onStartup` (the same one).
+pub fn note_extension_known_version(id : String, version : String) -> Unit {
+  ext_known_versions.set(id, version)
+}
+
+fn load_ext_i18n(manifest : extensions::ManifestV3, files : Map[String, String], assets : Map[String, Bytes]) -> Map[String, String] {
+  let loc = if manifest.default_locale != "" { manifest.default_locale } else { "en" }
+  let candidates = [
+    "_locales/" + loc + "/messages.json",
+    "_locales/en/messages.json",
+    "_locales/en_US/messages.json",
+  ]
+  for path in candidates {
+    match files.get(path) {
+      Some(raw) => return extensions::parse_i18n_messages(raw)
+      None => match assets.get(path) {
+        Some(b) => return extensions::parse_i18n_messages(b.to_string())
+        None => ()
+      }
+    }
+  }
+  Map::new()
+}
+
+fn destroy_worlds_for_ext(ext_id : String) -> Unit {
+  let wk = ext_world_key(ext_id)
+  let _ = js::world_destroy(0, wk)
+  for cid in browsing.keys() {
+    let _ = js::world_destroy(cid, wk)
+  }
+  let kept_w : Array[(Int, String, String)] = []
+  for w in active_ext_worlds {
+    if w.2 != ext_id {
+      kept_w.push(w)
+    }
+  }
+  active_ext_worlds.clear()
+  for w in kept_w {
+    active_ext_worlds.push(w)
+  }
+  let kept_p : Array[(Int, String)] = []
+  for p in active_ext_pages {
+    if p.1 != ext_id {
+      kept_p.push(p)
+    }
+  }
+  active_ext_pages.clear()
+  for p in kept_p {
+    active_ext_pages.push(p)
+  }
+  prune_sw_fetches_for_ext(ext_id)
+}
+
+fn rebuild_ext_static_dnr(ext : InstalledExtension) -> Unit {
+  let all_rules : Array[extensions::DnrRule] = []
+  for res in ext.manifest.dnr_rule_resources {
+    if !ext.enabled_rulesets.get(res.id).unwrap_or(false) {
+      continue
+    }
+    let clean_path = extensions::ext_clean_rel(res.path)
+    let raw_opt : Option[String] = match ext.files.get(clean_path) {
+      Some(s) => Some(s)
+      None => match ext.files.get(res.path) {
+        Some(s) => Some(s)
+        None => match ext.assets.get(clean_path) {
+          Some(b) => Some(b.to_string())
+          None => None
+        }
+      }
+    }
+    match raw_opt {
+      Some(rjson) => match extensions::parse_dnr_rules_json(rjson) {
+        Ok(rs) => {
+          for r in rs {
+            all_rules.push(r)
+          }
+        }
+        Err(_) => ()
+      }
+      None => ()
+    }
+  }
+  ext_dnr.set_static_rules(ext.id, all_rules)
+}
+
+///| Installs a Chrome MV3 extension with full binary assets and optional disk root directory.
+pub fn install_extension_with_assets(
+  id : String,
+  manifest_json : String,
+  files : Map[String, String],
+  assets : Map[String, Bytes],
+  dir : String,
+) -> Result[Unit, String] {
+  let manifest = match extensions::parse_manifest_v3(manifest_json) {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  // Terminate any prior background worker, ports, and worlds for this extension ID
+  let mut prev_gen = 0
+  let prev_version = match installed_exts.get(id) {
+    Some(prev) => {
+      prev_gen = prev.worker_gen
+      terminate_bg_worker(prev, "Extension context invalidated.")
+      close_ports_for_ext(id)
+      destroy_worlds_for_ext(id)
+      prev.manifest.version
+    }
+    None => ext_known_versions.get(id).unwrap_or("")
+  }
+  let reason = if prev_version == "" {
+    "install"
+  } else if prev_version != manifest.version {
+    "update"
+  } else {
+    ""
+  }
+  ext_known_versions.set(id, manifest.version)
+  let tok = ext_generate_token()
+
+  let all_assets : Map[String, Bytes] = Map::new()
+  for k in assets.keys() {
+    match assets.get(k) {
+      Some(b) => all_assets.set(k, b)
+      None => ()
+    }
+  }
+  for k in files.keys() {
+    if !all_assets.contains(k) {
+      match files.get(k) {
+        Some(s) => all_assets.set(k, s.to_bytes())
+        None => ()
+      }
+    }
+  }
+  if !all_assets.contains("manifest.json") {
+    all_assets.set("manifest.json", manifest_json.to_bytes())
+  }
+  let i18n_msgs = load_ext_i18n(manifest, files, all_assets)
+
+  let enabled_rs : Map[String, Bool] = Map::new()
+  for res in manifest.dnr_rule_resources {
+    if res.enabled {
+      enabled_rs.set(res.id, true)
+    }
+  }
+
+  let entry = InstalledExtension::{
+    id: id,
+    token: tok,
+    dir: dir,
+    manifest: manifest,
+    files: files,
+    assets: all_assets,
+    i18n_messages: i18n_msgs,
+    bg_worker_id: 0,
+    bg_worker_ready: false,
+    worker_gen: prev_gen + 1,
+    dynamic_scripts: [],
+    enabled_rulesets: enabled_rs,
+    offscreen_url: "",
+    install_reason: reason,
+    previous_version: prev_version,
+  }
+  let mut existed = false
+  for eid in ext_order {
+    if eid == id {
+      existed = true
+      break
+    }
+  }
+  if !existed {
+    ext_order.push(id)
+  }
+  installed_exts.set(id, entry)
+  if !ext_actions.contains(id) {
+    ext_actions.set(id, ExtActionState::new())
+  }
+
+  // Load enabled static declarativeNetRequest rule resources
+  rebuild_ext_static_dnr(entry)
+
+  // The worker starts once the extension is known (its top-level code may call the APIs), then hears why
+  entry.bg_worker_id = spawn_bg_service_worker(entry)
+  if reason == "" {
+    ext_post_worker_event(entry, "runtime.onStartup", "[]")
+  } else {
+    let details = if reason == "update" {
+      "{\"reason\":\"update\",\"previousVersion\":" + cdp::json_escape(prev_version) + "}"
+    } else {
+      "{\"reason\":\"install\"}"
+    }
+    ext_post_worker_event(entry, "runtime.onInstalled", "[" + details + "]")
+  }
+  Ok(())
+}
+
+///| Installs a Chrome MV3 extension from its `manifest.json` and text file map.
+pub fn install_extension(id : String, manifest_json : String, files : Map[String, String]) -> Result[Unit, String] {
+  install_extension_with_assets(id, manifest_json, files, Map::new(), "")
+}
+
+///| Loads an unpacked MV3 extension directory from disk with full recursive binary/text VFS
+///| (`.wasm`, `.png`, `_locales/**`, ES modules, `popup.html`, etc.).
+pub fn load_unpacked_extension_disk(dir : String) -> Result[extensions::UnpackedExtension, String] {
+  match page_aux::ext_walk_dir_checked(dir) {
+    Ok(rel_paths) if rel_paths.length() > 0 =>
+    extensions::load_unpacked_extension_all_with(dir, rel_paths, fn(path : String) -> Result[Bytes, String] {
+      match posix_read_bytes(path) {
+        Some(b) => Ok(b)
+        None => Err("file not found: " + path)
+      }
+    })
+    Err(e) => Err(e)
+    _ =>
+    extensions::load_unpacked_extension_with(dir, fn(path : String) -> Result[String, String] {
+      match posix_read_string(path) {
+        Some(s) => Ok(s)
+        None => Err("file not found: " + path)
+      }
+    })
+  }
+}
+
+///| Loads and installs an unpacked MV3 extension directory from disk.
+///| Returns the derived extension ID on success.
+pub fn install_unpacked_extension(dir : String) -> Result[String, String] {
+  let unpacked = match load_unpacked_extension_disk(dir) {
+    Ok(u) => u
+    Err(e) => return Err(e)
+  }
+  match install_extension_with_assets(unpacked.id, unpacked.manifest.raw_json, unpacked.files, unpacked.assets, dir) {
+    Ok(_) => Ok(unpacked.id)
+    Err(e) => Err(e)
+  }
+}
+
+///| Returns the active background OS-thread worker ID for an installed extension (0 if none).
+pub fn extension_bg_worker_id(ext_id : String) -> Int {
+  match installed_exts.get(ext_id) {
+    Some(ext) => ext.bg_worker_id
+    None => 0
+  }
+}
+
+///| Why the extension's last install fired what it did: `install`, `update`, or `` (`runtime.onStartup`).
+pub fn extension_install_reason(ext_id : String) -> String {
+  match installed_exts.get(ext_id) {
+    Some(ext) => ext.install_reason
+    None => ""
+  }
+}
+
+fn ext_drop_runtime_state(ext_id : String) -> Unit {
+  let kept_alarms : Array[ExtAlarm] = []
+  for al in ext_alarms {
+    if al.ext_id != ext_id {
+      kept_alarms.push(al)
+    }
+  }
+  ext_alarms.clear()
+  for al in kept_alarms {
+    ext_alarms.push(al)
+  }
+  let kept_menus : Array[ExtMenuItem] = []
+  for m in ext_menus {
+    if m.ext_id != ext_id {
+      kept_menus.push(m)
+    }
+  }
+  ext_menus.clear()
+  for m in kept_menus {
+    ext_menus.push(m)
+  }
+  ext_actions.remove(ext_id)
+  ext_active_tab.remove(ext_id)
+  ext_worlds_live.remove(ext_id)
+  if ext_page_live.v == ext_id {
+    ext_page_live.v = ""
+  }
+}
+
+///| Stops an extension (a disable or a removal): its worker ends, its isolated worlds & ports go, its rules,
+///| alarms, context menu items and toolbar state are dropped. With `wipe_data` its storage is cleared too.
+pub fn uninstall_extension(ext_id : String, wipe_data~ : Bool = false) -> Bool {
+  match installed_exts.get(ext_id) {
+    Some(ext) => {
+      terminate_bg_worker(ext, "")
+      close_ports_for_ext(ext_id)
+      ext_reject_pending_for_ext(ext_id)
+      destroy_worlds_for_ext(ext_id)
+      installed_exts.remove(ext_id)
+      let kept : Array[String] = []
+      for eid in ext_order {
+        if eid != ext_id {
+          kept.push(eid)
+        }
+      }
+      ext_order.clear()
+      for eid in kept {
+        ext_order.push(eid)
+      }
+      ext_dnr.remove_extension(ext_id)
+      ext_drop_runtime_state(ext_id)
+      if wipe_data {
+        for area in ["local", "sync", "session"] {
+          ext_kv_clear(ext_id, area)
+        }
+        ext_known_versions.remove(ext_id)
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///| Cleans up extension worlds, privileged pages, pending deliveries, and ports for a destroyed iframe context.
+pub fn ext_cleanup_context(ctx_id : Int) -> Unit {
+  let kept_w : Array[(Int, String, String)] = []
+  for w in active_ext_worlds {
+    if w.0 != ctx_id {
+      kept_w.push(w)
+    }
+  }
+  active_ext_worlds.clear()
+  for w in kept_w {
+    active_ext_worlds.push(w)
+  }
+  let kept_p : Array[(Int, String)] = []
+  for p in active_ext_pages {
+    if p.0 != ctx_id {
+      kept_p.push(p)
+    }
+  }
+  active_ext_pages.clear()
+  for p in kept_p {
+    active_ext_pages.push(p)
+  }
+  let kept_f : Array[(Int, Int, String, String)] = []
+  for f in ext_pending_async_fetches {
+    if f.1 != ctx_id {
+      kept_f.push(f)
+    }
+  }
+  ext_pending_async_fetches.clear()
+  for f in kept_f {
+    ext_pending_async_fetches.push(f)
+  }
+  let kept_m : Array[ExtMutationRec] = []
+  for m in ext_pending_mutations {
+    if m.ctx_id != ctx_id {
+      kept_m.push(m)
+    }
+  }
+  ext_pending_mutations.clear()
+  for m in kept_m {
+    ext_pending_mutations.push(m)
+  }
+  let drop_pids : Array[String] = []
+  for pid in ext_ports.keys() {
+    match ext_ports.get(pid) {
+      Some(p) => {
+        let src_hit = (p.source_kind == "content" || p.source_kind == "page") && p.source_ctx == ctx_id
+        let dst_hit = (p.target_kind == "content" || p.target_kind == "page") && p.target_ctx == ctx_id
+        if src_hit || dst_hit {
+          p.open = false
+          if p.native_handle > 0 {
+            page_aux::nm_close(p.native_handle)
+          }
+          if p.target_kind == "worker" || p.source_kind == "worker" {
+            match installed_exts.get(p.ext_id) {
+              Some(ext) if ext.bg_worker_id > 0 => {
+                let _ = js::worker_post(ext.bg_worker_id, "{\"__fvPortDisconnect\":" + cdp::json_escape(p.port_id) + "}")
+              }
+              _ => ()
+            }
+          } else if src_hit && !dst_hit {
+            deliver_port_disconnect_to_endpoint(p, false)
+          } else if dst_hit && !src_hit {
+            deliver_port_disconnect_to_endpoint(p, true)
+          }
+          drop_pids.push(pid)
+        }
+      }
+      None => ()
+    }
+  }
+  for pid in drop_pids {
+    let _ = ext_ports.remove(pid)
+  }
+  ext_reject_pending_for_ctx(ctx_id)
+}
+
+///| Resets per-page extension world tracking when navigating to a new document, closing document-scoped
+///| ports (including native handles) while preserving SW <-> native host ports across navigation.
+pub fn reset_page_extension_worlds() -> Unit {
+  ext_reject_all_document_pending()
+  active_ext_worlds.clear()
+  active_ext_pages.clear()
+  ext_worlds_live.clear()
+  ext_active_tab.clear()
+  ext_page_live.v = ""
+  ext_pending_mutations.clear()
+  ext_pending_async_fetches.clear()
+  ext_iso_dirty_attrs.clear()
+  started_world.clear()
+  let drop_ids : Array[String] = []
+  for pid in ext_ports.keys() {
+    match ext_ports.get(pid) {
+      Some(p) if p.source_kind != "worker" || p.target_kind != "native" => {
+        if p.source_kind == "content" || p.target_kind == "content" || p.source_kind == "page" || p.target_kind == "page" {
+          p.open = false
+          if p.native_handle > 0 {
+            page_aux::nm_close(p.native_handle)
+          }
+          if p.target_kind == "worker" || p.source_kind == "worker" {
+            match installed_exts.get(p.ext_id) {
+              Some(ext) if ext.bg_worker_id > 0 => {
+                let _ = js::worker_post(ext.bg_worker_id, "{\"__fvPortDisconnect\":" + cdp::json_escape(p.port_id) + "}")
+              }
+              _ => ()
+            }
+          }
+          drop_ids.push(pid)
+        }
+      }
+      _ => ()
+    }
+  }
+  for pid in drop_ids {
+    let _ = ext_ports.remove(pid)
+  }
+}
+
+///| Removes all installed extensions, terminates background workers, closes native ports, and clears caches.
+pub fn clear_extensions() -> Unit {
+  for eid in ext_order {
+    match installed_exts.get(eid) {
+      Some(ext) => {
+        terminate_bg_worker(ext, "")
+        close_ports_for_ext(eid)
+        destroy_worlds_for_ext(eid)
+      }
+      None => ()
+    }
+  }
+  installed_exts.clear()
+  ext_order.clear()
+  ext_dnr.clear()
+  ext_mem_storage.clear()
+  ext_actions.clear()
+  ext_alarms.clear()
+  ext_menus.clear()
+  ext_known_versions.clear()
+  ext_open_requests.clear()
+  ext_worker_diagnostics.clear()
+  ext_worlds_live.clear()
+  ext_active_tab.clear()
+  ext_page_live.v = ""
+  active_ext_worlds.clear()
+  active_ext_pages.clear()
+  ext_ports.clear()
+  ext_pending_mutations.clear()
+  ext_pending_async_fetches.clear()
+  ext_sw_fetches.clear()
+  ext_pending_native_msgs.clear()
+  ext_deferred_groups.clear()
+  ext_deferred_targets.clear()
+  ext_pending_sw_reqs.clear()
+  ext_iso_dirty_attrs.clear()
+  started_world.clear()
+  ext_sim_clock_offset_ms.v = 0L
+  page_aux::nm_close_all()
+}
+
+///| The installed extensions' ids, in install order.
+pub fn installed_extension_ids() -> Array[String] {
+  ext_order.copy()
+}
+
+fn ext_tab_key(tab : Int) -> String {
+  tab.to_string()
+}
+
+fn ext_popup_url(ext : InstalledExtension, tab : Int) -> String {
+  let popup = match ext_actions.get(ext.id) {
+    Some(a) =>
+    match a.tab_popup.get(ext_tab_key(tab)) {
+      Some(p) => p
+      None => if a.popup_set { a.popup } else { ext.manifest.action.default_popup }
+    }
+    None => ext.manifest.action.default_popup
+  }
+  if popup == "" {
+    ""
+  } else {
+    ext_origin_prefix(ext.id) + extensions::ext_clean_rel(popup)
+  }
+}
+
+fn ext_action_title(ext : InstalledExtension, tab : Int) -> String {
+  match ext_actions.get(ext.id) {
+    Some(a) =>
+    match a.tab_title.get(ext_tab_key(tab)) {
+      Some(t) => t
+      None => if a.title_set { a.title } else { ext.manifest.action_title() }
+    }
+    None => ext.manifest.action_title()
+  }
+}
+
+fn ext_badge_text_for(ext_id : String, tab : Int) -> String {
+  match ext_actions.get(ext_id) {
+    Some(a) =>
+    match a.tab_text.get(ext_tab_key(tab)) {
+      Some(t) => t
+      None => a.badge_text
+    }
+    None => ""
+  }
+}
+
+fn ext_badge_bg_for(ext_id : String, tab : Int) -> Int64 {
+  match ext_actions.get(ext_id) {
+    Some(a) =>
+    match a.tab_bg.get(ext_tab_key(tab)) {
+      Some(c) => c
+      None => a.badge_bg
+    }
+    None => 0L
+  }
+}
+
+fn ext_action_enabled_for(ext_id : String, tab : Int) -> Bool {
+  match ext_actions.get(ext_id) {
+    Some(a) =>
+    match a.tab_enabled.get(ext_tab_key(tab)) {
+      Some(e) => e
+      None => a.enabled
+    }
+    None => true
+  }
+}
+
+///| Every installed extension as the shell shows it, for tab `tab` (-1: the current one).
+pub fn list_installed_extensions(tab~ : Int = -1) -> Array[ExtensionRuntimeInfo] {
+  let t = if tab < 0 { ext_current_tab.v } else { tab }
+  let out : Array[ExtensionRuntimeInfo] = []
+  for eid in ext_order {
+    match installed_exts.get(eid) {
+      Some(ext) => {
+        let m = ext.manifest
+        out.push(ExtensionRuntimeInfo::{
+          id: eid,
+          name: m.name,
+          version: m.version,
+          description: m.description,
+          permissions: m.permissions,
+          host_permissions: m.host_permissions,
+          title: ext_action_title(ext, t),
+          badge_text: ext_badge_text_for(eid, t),
+          badge_bg: ext_badge_bg_for(eid, t),
+          popup_url: ext_popup_url(ext, t),
+          options_url: if m.options_page == "" { "" } else { ext_origin_prefix(eid) + m.options_page },
+          has_action: m.action.present,
+          action_enabled: ext_action_enabled_for(eid, t),
+          has_worker: ext.bg_worker_id > 0,
+          install_reason: ext.install_reason,
+        })
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///| A press on an extension's toolbar button: grants `activeTab`, then gives the popup page to open, or (no
+///| popup) fires `chrome.action.onClicked(tab)` and gives "". A disabled action gives "" and fires nothing.
+pub fn extension_action_click(ext_id : String, tab~ : Int = -1) -> String {
+  let t = if tab < 0 { ext_current_tab.v } else { tab }
+  match installed_exts.get(ext_id) {
+    Some(ext) => {
+      if !ext.manifest.action.present || !ext_action_enabled_for(ext_id, t) {
+        return ""
+      }
+      ext_grant_active_tab(ext_id)
+      let popup = ext_popup_url(ext, t)
+      if popup != "" {
+        return popup
+      }
+      ext_emit(ext_id, "action.onClicked", "[" + ext_tab_json_for(Some(ext)) + "]")
+      ""
+    }
+    None => ""
+  }
+}
+
+///| Context menu items the extensions registered that show on `page_url` (visible, `documentUrlPatterns`).
+pub fn extension_context_menu_items(page_url : String) -> Array[ExtContextMenuInfo] {
+  let out : Array[ExtContextMenuInfo] = []
+  for m in ext_menus {
+    if !m.visible {
+      continue
+    }
+    if m.url_patterns.length() > 0 {
+      let mut hit = false
+      for p in m.url_patterns {
+        if extensions::match_url_pattern(p, page_url) {
+          hit = true
+          break
+        }
+      }
+      if !hit {
+        continue
+      }
+    }
+    out.push(ExtContextMenuInfo::{
+      ext_id: m.ext_id,
+      id: m.id,
+      title: m.title,
+      contexts: m.contexts,
+      parent_id: m.parent_id,
+      kind: m.kind,
+      enabled: m.enabled,
+      checked: m.checked,
+    })
+  }
+  out
+}
+
+///| A press on an extension's context menu item: grants `activeTab`, flips a checkbox, fires
+///| `chrome.contextMenus.onClicked(info, tab)`. `info_json` is the press's `OnClickData` fields (an object, may be
+///| "" or `{}`); `menuItemId`, `parentMenuItemId`, `pageUrl` and `checked` are filled in.
+pub fn click_extension_context_menu(ext_id : String, item_id : String, info_json~ : String = "") -> Bool {
+  for m in ext_menus {
+    if m.ext_id == ext_id && m.id == item_id {
+      if !m.enabled {
+        return false
+      }
+      let was = m.checked
+      if m.kind == "checkbox" {
+        m.checked = !m.checked
+      }
+      ext_grant_active_tab(ext_id)
+      let base = match extensions::ext_json_parse(if info_json == "" { "{}" } else { info_json }) {
+        Some(extensions::ExtJson::EJObj(obj)) => obj
+        _ => Map::new()
+      }
+      base.set("menuItemId", extensions::ExtJson::EJStr(m.id))
+      if m.parent_id != "" {
+        base.set("parentMenuItemId", extensions::ExtJson::EJStr(m.parent_id))
+      }
+      base.set("pageUrl", extensions::ExtJson::EJStr(st.url))
+      base.set("editable", extensions::ExtJson::EJBool(false))
+      if m.kind == "checkbox" || m.kind == "radio" {
+        base.set("wasChecked", extensions::ExtJson::EJBool(was))
+        base.set("checked", extensions::ExtJson::EJBool(m.checked))
+      }
+      ext_emit(ext_id, "contextMenus.onClicked", "[" + ext_json_serialize(extensions::ExtJson::EJObj(base)) + "," + ext_tab_json_for(installed_exts.get(ext_id)) + "]")
+      return true
+    }
+  }
+  false
+}
+
+///| Pages the extensions asked to open (`runtime.openOptionsPage`), oldest first, taken once.
+pub fn take_extension_open_requests() -> Array[String] {
+  let out = ext_open_requests.copy()
+  ext_open_requests.clear()
+  out
+}
+
+///| The tab id the current page answers to (`chrome.tabs`, per-tab `action` state).
+pub fn set_extension_current_tab(tab : Int) -> Unit {
+  ext_current_tab.v = if tab > 0 { tab } else { 1 }
+}
+
+fn ext_mime_of(path : String) -> String {
+  let low = ascii_lower(path)
+  if low.ends_with(".html") || low.ends_with(".htm") {
+    "text/html"
+  } else if low.ends_with(".js") || low.ends_with(".mjs") {
+    "text/javascript"
+  } else if low.ends_with(".css") {
+    "text/css"
+  } else if low.ends_with(".json") {
+    "application/json"
+  } else if low.ends_with(".svg") {
+    "image/svg+xml"
+  } else if low.ends_with(".png") {
+    "image/png"
+  } else if low.ends_with(".txt") {
+    "text/plain"
+  } else {
+    "application/octet-stream"
+  }
+}
+
+///| A `chrome-extension://<id>/<path>` resource from the extension's own files, with its type, when
+///| `requester` may have it: a navigation (`requester` ""), the extension's own pages, or a page its
+///| `web_accessible_resources` names.
+///| Extracts `<ext_id>` from a `chrome-extension://<ext_id>/...` URL.
+pub fn extension_id_for_url(u : String) -> Option[String] {
+  let low = ascii_lower(u)
+  if !low.starts_with("chrome-extension://") {
+    return None
+  }
+  let rest = u.slice(19, u.length())
+  let eid = match str_find(rest, "/") {
+    Some(i) => rest.slice(0, i)
+    None => rest
+  }
+  if eid == "" {
+    None
+  } else {
+    Some(eid)
+  }
+}
+
+fn parse_extension_url(u : String) -> Option[(String, String)] {
+  let low = ascii_lower(u)
+  if !low.starts_with("chrome-extension://") {
+    return None
+  }
+  let rest = u.slice(19, u.length())
+  let (eid, raw_path) = match str_find(rest, "/") {
+    Some(i) => (rest.slice(0, i), rest.slice(i + 1, rest.length()))
+    None => (rest, "")
+  }
+  if eid == "" {
+    return None
+  }
+  let p = extensions::ext_clean_rel(raw_path)
+  let rel = if p == "" { "index.html" } else { p }
+  if !extensions::is_safe_archive_path(rel) {
+    return None
+  }
+  Some((eid, rel))
+}
+
+///| Resolves a `chrome-extension://<id>/<path>` URL into `(raw_bytes, content_type)` from binary
+///| `assets`, text `files`, or safe unpacked disk fallback, enforcing `web_accessible_resources`.
+pub fn extension_resolve_url(
+  url : String,
+  initiator_url : String,
+  caller_ext_id : String,
+) -> Option[(Bytes, String)] {
+  let (eid, rel) = match parse_extension_url(url) {
+    Some(v) => v
+    None => return None
+  }
+  let ext = match installed_exts.get(eid) {
+    Some(e) => e
+    None => return None
+  }
+  let same_ext = caller_ext_id == eid ||
+  ascii_lower(initiator_url).starts_with("chrome-extension://" + ascii_lower(eid) + "/")
+  let allowed = same_ext ||
+  initiator_url == "" ||
+  ext.manifest.is_web_accessible(rel, initiator_url)
+  if !allowed {
+    return None
+  }
+  let mime = extensions::mime_type_for_ext_path(rel)
+  match ext.assets.get(rel) {
+    Some(b) => return Some((b, mime))
+    None => ()
+  }
+  match ext.files.get(rel) {
+    Some(s) => return Some((s.to_bytes(), mime))
+    None => ()
+  }
+  if ext.dir != "" {
+    let clean_dir = if ext.dir.ends_with("/") && ext.dir.length() > 1 {
+      ext.dir.slice(0, ext.dir.length() - 1)
+    } else {
+      ext.dir
+    }
+    match posix_read_bytes(clean_dir + "/" + rel) {
+      Some(b) => {
+        ext.assets.set(rel, b)
+        return Some((b, mime))
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+///| A `chrome-extension://<id>/<path>` resource from the extension's own files, with its type.
+pub fn extension_resource(url : String, requester : String) -> Option[(Bytes, String)] {
+  extension_resolve_url(url, requester, "")
+}
+
+///| Checks whether the active extension has host permissions allowing CORS bypass for `url`.
+pub fn extension_has_host_permission(ext_id : String, url : String) -> Bool {
+  if ext_id == "" {
+    return false
+  }
+  match installed_exts.get(ext_id) {
+    Some(ext) => ext.manifest.has_host_permission(url)
+    None => false
+  }
+}
+
+///| Evaluates MV3 declarativeNetRequest rules for a network request.
+pub fn extension_dnr_index_stats() -> (Int, Int, Int, Int) {
+  ext_dnr.index_stats()
+}
+
+pub fn extension_dnr_check(req_url : String, initiator_url : String, resource_type : String) -> extensions::DnrDecision {
+  let init_host = match extensions::split_url_parts(initiator_url) {
+    Some((_, h, _)) => h
+    None => initiator_url
+  }
+  ext_dnr.evaluate_gated(req_url, init_host, resource_type, fn(eid : String, rule : extensions::DnrRule) -> Bool {
+    match installed_exts.get(eid) {
+      Some(ext) => extensions::dnr_rule_may_act(ext.manifest, rule, req_url)
+      None => false
+    }
+  })
+}
+
+///| Records a DOM mutation:
+///| - From main world -> queued for cross-world `MutationObserver` delivery in isolated worlds.
+///| - From an isolated world (`attributes`) -> invalidates the main world's attribute cache on unwind.
+pub fn ext_record_dom_mutation(
+  kind : String,
+  target_id : Int,
+  added_csv : String,
+  removed_csv : String,
+  attr_name : String,
+) -> Unit {
+  if in_ext_world() {
+    if kind == "attributes" && target_id > 0 {
+      ext_iso_dirty_attrs.push(target_id)
+    }
+    return
+  }
+  if active_ext_worlds.length() == 0 {
+    return
+  }
+  if ext_pending_mutations.length() < 512 {
+    ext_pending_mutations.push(ExtMutationRec::{
+      ctx_id: cur_ctx.v,
+      kind,
+      target_id,
+      added_csv,
+      removed_csv,
+      attr_name,
+    })
+  } else if ext_pending_mutations.length() == 512 {
+    ext_pending_mutations.push(ExtMutationRec::{
+      ctx_id: cur_ctx.v,
+      kind: "childList",
+      target_id,
+      added_csv,
+      removed_csv,
+      attr_name: "",
+    })
+  }
+}
+
+fn register_active_world(ctx_id : Int, wk : String, ext_id : String) -> Unit {
+  for w in active_ext_worlds {
+    if w.0 == ctx_id && w.1 == wk {
+      return
+    }
+  }
+  active_ext_worlds.push((ctx_id, wk, ext_id))
+}
+
+fn register_active_ext_page(ctx_id : Int, ext_id : String) -> Unit {
+  for p in active_ext_pages {
+    if p.0 == ctx_id && p.1 == ext_id {
+      return
+    }
+  }
+  active_ext_pages.push((ctx_id, ext_id))
+}
+
+///| Evaluates `code` inside `(ctx_id, wk)` with host context/world tracking and flushes any
+///| isolated-world attribute mutations back to the main world's element attribute cache.
+fn ext_run_in_world(ctx_id : Int, wk : String, ext_id : String, code : String) -> String {
+  if !is_live_ctx(ctx_id) {
+    return ""
+  }
+  let prev_ctx = cur_ctx.v
+  let prev_wctx = cur_world_ctx.v
+  let prev_wk = cur_world_key.v
+  let prev_we = cur_world_ext.v
+  let dirty_mark = ext_iso_dirty_attrs.length()
+  if ctx_id != prev_ctx {
+    cur_ctx.v = ctx_id
+    js::use_context(ctx_id)
+  }
+  cur_world_ctx.v = ctx_id
+  cur_world_key.v = wk
+  cur_world_ext.v = ext_id
+  let res = js::world_eval(ctx_id, wk, code)
+  if ctx_id != prev_ctx {
+    cur_ctx.v = prev_ctx
+    js::use_context(prev_ctx)
+  }
+  cur_world_ctx.v = prev_wctx
+  cur_world_key.v = prev_wk
+  cur_world_ext.v = prev_we
+  // Flush attribute cache invalidations to the main world when unwinding to outermost world
+  if prev_wk == "" && ext_iso_dirty_attrs.length() > dirty_mark {
+    let sb = StringBuilder::new()
+    let mut i = dirty_mark
+    while i < ext_iso_dirty_attrs.length() {
+      if i > dirty_mark {
+        sb.write_string(",")
+      }
+      sb.write_string(ext_iso_dirty_attrs[i].to_string())
+      i += 1
+    }
+    ext_iso_dirty_attrs.clear()
+    let csv = sb.to_string()
+    if csv != "" {
+      in_context(ctx_id, fn() {
+        let _ = js::run(hk() + ".__attrsDirty(" + js_string(csv) + ")")
+      })
+    }
+  }
+  res
+}
+
+fn ext_world_eval(wk : String, src : String) -> String {
+  let eid = if wk.starts_with("ext:") { wk.slice(4, wk.length()) } else { "" }
+  ext_run_in_world(cur_ctx.v, wk, eid, src)
+}
+
+///| Boots a real V8 Isolated World for `(ctx_id, ext)` by running Farview's full cached `prelude.js`
+///| DOM inside the independent `v8::Context` and installing the token-bound `chrome.*` APIs via
+///| `hostOnly.__extPageApi` (keeping `raw` strictly inside `prelude.js`'s private closure).
+fn ensure_ext_isolated_world_ctx(ctx_id : Int, ext : InstalledExtension, page_url : String) -> String {
+  let wk = ext_world_key(ext.id)
+  let _ = js::world_create(ctx_id, wk)
+  let booted = ext_run_in_world(ctx_id, wk, ext.id, "globalThis.__fvIsoBooted ? '1' : '0'")
+  if booted != "1" {
+    // 1. Run Farview's full WPT-tested DOM prelude (hits Isolate-scoped UnboundScript bytecode cache)
+    let _ = ext_run_in_world(ctx_id, wk, ext.id, cached_prelude_js())
+    let init_js = "__fvHostKey(" + js_string(js::host_key()) + "); " +
+    "__setUrl(" + js_string(page_url) + "); " +
+    "innerWidth=" + st.w.to_string() + "; innerHeight=" + st.h.to_string() + "; " +
+    "__readyState='interactive'; " + hk() + ".__extSetWorldFlags(true, null); " +
+    hk() + ".__extPageApi(" + js_string(ext_chrome_api_factory_js()) + ", " + js_string(ext.id) + ", " +
+    js_string(ext.token) + ", " + js_string(ext.manifest.raw_json) + ", " +
+    js_string(encode_i18n_json(ext.i18n_messages)) + ", 'content', " + ctx_id.to_string() + "); " +
+    "Object.defineProperty(globalThis, '__fvIsoBooted', { value: true, enumerable: false, writable: false }); 'ok'"
+    let _ = ext_run_in_world(ctx_id, wk, ext.id, init_js)
+  }
+  register_active_world(ctx_id, wk, ext.id)
+  ext_worlds_live.set(ext.id, true)
+  in_context(ctx_id, fn() { run(hk() + ".__extSetWorldFlags(null, true);") })
+  wk
+}
+
+fn ensure_ext_isolated_world(ext : InstalledExtension, page_url : String) -> String {
+  ensure_ext_isolated_world_ctx(cur_ctx.v, ext, page_url)
+}
+
+///| `chrome.*` in an extension page's own main world (`chrome-extension://<id>/...`, before its scripts run).
+pub fn inject_extension_page_api(ctx_id : Int, page_url : String) -> Unit {
+  if ctx_id == 0 {
+    ext_page_live.v = ""
+  }
+  match extension_id_for_url(page_url) {
+    Some(eid) => match installed_exts.get(eid) {
+      Some(ext) => {
+        in_context(ctx_id, fn() {
+          let _ = js::run(
+            hk() + ".__extPageApi(" + js_string(ext_chrome_api_factory_js()) + ", " + js_string(eid) + ", " +
+            js_string(ext.token) + ", " + js_string(ext.manifest.raw_json) + ", " +
+            js_string(encode_i18n_json(ext.i18n_messages)) + ", 'page', " + ctx_id.to_string() + ")",
+          )
+        })
+        register_active_ext_page(ctx_id, eid)
+        if ctx_id == 0 {
+          ext_page_live.v = eid
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+fn inject_one_content_spec(
+  ctx_id : Int,
+  ext : InstalledExtension,
+  page_url : String,
+  js_files : Array[String],
+  css_files : Array[String],
+  world : String,
+) -> Unit {
+  if world == "MAIN" {
+    in_context(ctx_id, fn() {
+      for css_path in css_files {
+        match ext.files.get(extensions::ext_clean_rel(css_path)) {
+          Some(css_code) => {
+            run(
+              "(() => { const s = document.createElement('style'); s.textContent = " +
+              js_string(css_code) + "; (document.head || document.documentElement).appendChild(s); })()",
+            )
+          }
+          None => ()
+        }
+      }
+      for js_path in js_files {
+        match ext.files.get(extensions::ext_clean_rel(js_path)) {
+          Some(js_code) => run(js_code)
+          None => ()
+        }
+      }
+    })
+    return
+  }
+  let wk = ensure_ext_isolated_world_ctx(ctx_id, ext, page_url)
+  for css_path in css_files {
+    match ext.files.get(extensions::ext_clean_rel(css_path)) {
+      Some(css_code) => {
+        let inject_css = "(() => { const s = document.createElement('style'); s.textContent = " +
+        js_string(css_code) + "; (document.head || document.documentElement).appendChild(s); })()"
+        let _ = ext_run_in_world(ctx_id, wk, ext.id, inject_css)
+      }
+      None => ()
+    }
+  }
+  for js_path in js_files {
+    match ext.files.get(extensions::ext_clean_rel(js_path)) {
+      Some(js_code) => {
+        let r = ext_run_in_world(ctx_id, wk, ext.id, js_code)
+        if r.starts_with("!error") {
+          ext_record_diag(ext.id, "content:" + js_path + ": " + r)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///| Injects matching MV3 content scripts (manifest + dynamically registered) into `ctx_id`.
+pub fn inject_extension_scripts_for_ctx(
+  ctx_id : Int,
+  page_url : String,
+  run_at : String,
+  is_subframe~ : Bool = false,
+) -> Unit {
+  if !is_subframe && run_at == "document_start" {
+    ext_worlds_live.clear()
+    ext_active_tab.clear()
+    inject_extension_page_api(ctx_id, page_url)
+  }
+  if ext_order.length() == 0 {
+    return
+  }
+  for eid in ext_order {
+    match installed_exts.get(eid) {
+      Some(ext) => {
+        for cs in ext.manifest.content_scripts {
+          if cs.run_at != run_at {
+            continue
+          }
+          if is_subframe && !cs.all_frames {
+            continue
+          }
+          if extensions::validate_content_script_injection(ext.manifest, cs, page_url) is Err(_) {
+            continue
+          }
+          inject_one_content_spec(ctx_id, ext, page_url, cs.js, cs.css, cs.world)
+        }
+        for ds in ext.dynamic_scripts {
+          if ds.run_at != run_at {
+            continue
+          }
+          if is_subframe && !ds.all_frames {
+            continue
+          }
+          let spec = extensions::ContentScriptSpec::{
+            matches: ds.matches,
+            exclude_matches: ds.exclude_matches,
+            js: ds.js,
+            css: ds.css,
+            run_at: ds.run_at,
+            all_frames: ds.all_frames,
+            match_about_blank: false,
+            world: ds.world,
+          }
+          if extensions::validate_content_script_injection(ext.manifest, spec, page_url) is Err(_) {
+            continue
+          }
+          inject_one_content_spec(ctx_id, ext, page_url, ds.js, ds.css, ds.world)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///| Injects matching MV3 content scripts for the top-level document.
+pub fn inject_extension_scripts(page_url : String, run_at : String) -> Unit {
+  inject_extension_scripts_for_ctx(0, page_url, run_at, is_subframe=false)
+}
+
+///| Fires `chrome.webNavigation.*` and `chrome.tabs.onUpdated` lifecycle events to extensions.
+pub fn extension_notify_nav(event_name : String, frame_id : Int, nav_url : String) -> Unit {
+  if ext_order.length() == 0 || nav_url == "" {
+    return
+  }
+  let ts = ext_now_epoch_ms().to_string()
+  let details = "{\"tabId\":" + ext_current_tab.v.to_string() + ",\"frameId\":" + frame_id.to_string() +
+  ",\"parentFrameId\":" + (if frame_id == 0 { "-1" } else { "0" }) +
+  ",\"url\":" + cdp::json_escape(nav_url) + ",\"timeStamp\":" + ts + "}"
+  for eid in ext_order {
+    match installed_exts.get(eid) {
+      Some(ext) if ext.bg_worker_id > 0 => {
+        if ext_has_perm(ext, "webNavigation") {
+          ext_post_worker_event(ext, "webNavigation." + event_name, "[" + details + "]")
+        }
+        if frame_id == 0 && (event_name == "onCommitted" || event_name == "onCompleted") {
+          let status = if event_name == "onCompleted" { "complete" } else { "loading" }
+          let change_info = "{\"status\":" + cdp::json_escape(status) + ",\"url\":" + cdp::json_escape(nav_url) + "}"
+          ext_post_worker_event(ext, "tabs.onUpdated", "[" + ext_current_tab.v.to_string() + "," + change_info + "," + ext_tab_json_for(Some(ext)) + "]")
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+///| Evaluates a JS snippet inside an extension's real V8 Isolated World (for testing/diagnostics).
+pub fn eval_in_extension_world(ext_id : String, code : String) -> String {
+  ext_run_in_world(cur_ctx.v, ext_world_key(ext_id), ext_id, code)
+}
+
+///| Pumps extension MutationObservers, workers, native ports, and alarms.
+pub fn pump_extension_mutations() -> Unit {
+  pump_extensions(step_ms=0)
+}
+
+// ============================================================================
+// chrome.storage: local / sync (SQLite, `ext:<id>` partition) and session (memory)
+// ============================================================================
+
+fn ext_area_name(b : Int) -> String {
+  if b == 1 {
+    "sync"
+  } else if b == 2 {
+    "session"
+  } else {
+    "local"
+  }
+}
+
+fn ext_mem_part(ext_id : String, area : String) -> String {
+  "ext:" + ext_id + "|" + area
+}
+
+fn ext_kv_get(ext_id : String, area : String, key : String) -> Option[String] {
+  if area != "session" && ext_use_sqlite() {
+    match page_aux::sqlite_idb_get(ext_storage_dir(), "ext:" + ext_id, area, key) {
+      Some(b) if b.length() > 0 => Some(b.to_string())
+      _ => None
+    }
+  } else {
+    match ext_mem_storage.get(ext_mem_part(ext_id, area)) {
+      Some(m) =>
+      match m.get(key) {
+        Some(v) if v != "" => Some(v)
+        _ => None
+      }
+      None => None
+    }
+  }
+}
+
+fn ext_kv_set(ext_id : String, area : String, key : String, raw_json_val : String) -> Unit {
+  if area != "session" && ext_use_sqlite() {
+    let _ = page_aux::sqlite_idb_put(ext_storage_dir(), "ext:" + ext_id, area, key, raw_json_val.to_bytes())
+  } else {
+    let part = ext_mem_part(ext_id, area)
+    let m = match ext_mem_storage.get(part) {
+      Some(existing) => existing
+      None => {
+        let fresh : Map[String, String] = Map::new()
+        ext_mem_storage.set(part, fresh)
+        fresh
+      }
+    }
+    m.set(key, raw_json_val)
+  }
+}
+
+fn ext_kv_del(ext_id : String, area : String, key : String) -> Unit {
+  if area != "session" && ext_use_sqlite() {
+    let _ = page_aux::sqlite_idb_del(ext_storage_dir(), "ext:" + ext_id, area, key)
+  } else {
+    match ext_mem_storage.get(ext_mem_part(ext_id, area)) {
+      Some(m) => m.remove(key)
+      None => ()
+    }
+  }
+}
+
+fn ext_kv_list_keys(ext_id : String, area : String) -> Array[String] {
+  if area != "session" && ext_use_sqlite() {
+    page_aux::sqlite_idb_list_keys(ext_storage_dir(), "ext:" + ext_id, area, "")
+  } else {
+    let out : Array[String] = []
+    match ext_mem_storage.get(ext_mem_part(ext_id, area)) {
+      Some(m) => {
+        for k in m.keys() {
+          match m.get(k) {
+            Some(v) if v != "" => out.push(k)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    out
+  }
+}
+
+fn ext_kv_clear(ext_id : String, area : String) -> Unit {
+  if area != "session" && ext_use_sqlite() {
+    let _ = page_aux::sqlite_idb_clear_origin(ext_storage_dir(), "ext:" + ext_id, area)
+  } else {
+    match ext_mem_storage.get(ext_mem_part(ext_id, area)) {
+      Some(m) => m.clear()
+      None => ()
+    }
+  }
+}
+
+fn ext_json_serialize(v : extensions::ExtJson) -> String {
+  match v {
+    extensions::ExtJson::EJNull => "null"
+    extensions::ExtJson::EJBool(b) => if b { "true" } else { "false" }
+    extensions::ExtJson::EJInt(n) => n.to_string()
+    extensions::ExtJson::EJFloat(f) => f.to_string()
+    extensions::ExtJson::EJStr(s) => cdp::json_escape(s)
+    extensions::ExtJson::EJArr(items) => {
+      let sb = StringBuilder::new()
+      sb.write_string("[")
+      let mut i = 0
+      while i < items.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(ext_json_serialize(items[i]))
+        i = i + 1
+      }
+      sb.write_string("]")
+      sb.to_string()
+    }
+    extensions::ExtJson::EJObj(m) => {
+      let sb = StringBuilder::new()
+      sb.write_string("{")
+      let mut first = true
+      for k in m.keys() {
+        if !first {
+          sb.write_string(",")
+        }
+        first = false
+        sb.write_string(cdp::json_escape(k))
+        sb.write_string(":")
+        match m.get(k) {
+          Some(vv) => sb.write_string(ext_json_serialize(vv))
+          None => sb.write_string("null")
+        }
+      }
+      sb.write_string("}")
+      sb.to_string()
+    }
+  }
+}
+
+///| Values in storage are kept as the JSON the page gave (`JSON.stringify` of each value), so numbers with
+///| fractions or exponents round-trip although the manifest's JSON reader only knows integers: a set's
+///| payload is split into its top-level `"key": <raw value>` pairs here.
+fn ext_split_object_raw(json : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let n = json.length()
+  let mut i = 0
+  let skip_ws = fn(at : Int) -> Int {
+    let mut p = at
+    while p < n {
+      let c = json.code_unit_at(p)
+      if c == 32 || c == 9 || c == 10 || c == 13 {
+        p = p + 1
+      } else {
+        break
+      }
+    }
+    p
+  }
+  // the end (exclusive) of the JSON string starting at `at` (a quote)
+  let str_end = fn(at : Int) -> Int {
+    let mut p = at + 1
+    while p < n {
+      let c = json.code_unit_at(p)
+      if c == 92 {
+        p = p + 2
+      } else if c == 34 {
+        return p + 1
+      } else {
+        p = p + 1
+      }
+    }
+    n
+  }
+  i = skip_ws(i)
+  if i >= n || json.code_unit_at(i) != 123 {
+    return out
+  }
+  i = i + 1
+  while i < n {
+    i = skip_ws(i)
+    if i >= n || json.code_unit_at(i) == 125 {
+      break
+    }
+    if json.code_unit_at(i) == 44 {
+      i = i + 1
+      continue
+    }
+    if json.code_unit_at(i) != 34 {
+      break
+    }
+    let ke = str_end(i)
+    let key = match extensions::ext_json_parse(json.slice(i, ke)) {
+      Some(extensions::ExtJson::EJStr(k)) => k
+      _ => json.slice(i + 1, ke - 1)
+    }
+    i = skip_ws(ke)
+    if i >= n || json.code_unit_at(i) != 58 {
+      break
+    }
+    i = skip_ws(i + 1)
+    let vs = i
+    let mut depth = 0
+    while i < n {
+      let c = json.code_unit_at(i)
+      if c == 34 {
+        i = str_end(i)
+        continue
+      }
+      if c == 123 || c == 91 {
+        depth = depth + 1
+      } else if c == 125 || c == 93 {
+        if depth == 0 {
+          break
+        }
+        depth = depth - 1
+      } else if c == 44 && depth == 0 {
+        break
+      }
+      i = i + 1
+    }
+    out.push((key, json.slice(vs, i).trim()))
+  }
+  out
+}
+
+fn ext_storage_change_json(changes : Array[(String, String, String)]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{")
+  let mut first = true
+  for ch in changes {
+    let (k, old_v, new_v) = ch
+    if !first {
+      sb.write_string(",")
+    }
+    first = false
+    sb.write_string(cdp::json_escape(k))
+    sb.write_string(":{")
+    let mut inner = false
+    if old_v != "" {
+      sb.write_string("\"oldValue\":")
+      sb.write_string(old_v)
+      inner = true
+    }
+    if new_v != "" {
+      if inner {
+        sb.write_string(",")
+      }
+      sb.write_string("\"newValue\":")
+      sb.write_string(new_v)
+    }
+    sb.write_string("}")
+  }
+  sb.write_string("}")
+  sb.to_string()
+}
+
+fn ext_storage_changed(ext_id : String, area : String, changes : Array[(String, String, String)]) -> Unit {
+  if changes.length() == 0 {
+    return
+  }
+  // (content scripts never see `storage.session`, as in Chrome's default access level)
+  ext_emit(
+    ext_id,
+    "storage.onChanged",
+    "[" + ext_storage_change_json(changes) + "," + cdp::json_escape(area) + "]",
+    to_content=area != "session",
+  )
+}
+
+fn ext_storage_op(eid : String, a : Int, area : String, t : String) -> String {
+  if a == 1 {
+    // get(keys): "" is every key
+    let req_keys : Array[String] = []
+    if t == "" {
+      for k in ext_kv_list_keys(eid, area) {
+        req_keys.push(k)
+      }
+    } else {
+      match extensions::ext_json_parse(t) {
+        Some(extensions::ExtJson::EJArr(items)) => {
+          for it in items {
+            match it {
+              extensions::ExtJson::EJStr(k) => req_keys.push(k)
+              _ => ()
+            }
+          }
+        }
+        Some(extensions::ExtJson::EJObj(m)) => {
+          for k in m.keys() {
+            req_keys.push(k)
+          }
+        }
+        _ => ()
+      }
+    }
+    let sb = StringBuilder::new()
+    sb.write_string("{")
+    let mut first = true
+    for k in req_keys {
+      match ext_kv_get(eid, area, k) {
+        Some(raw_v) if raw_v != "" => {
+          if !first {
+            sb.write_string(",")
+          }
+          first = false
+          sb.write_string(cdp::json_escape(k))
+          sb.write_string(":")
+          sb.write_string(raw_v)
+        }
+        _ => ()
+      }
+    }
+    sb.write_string("}")
+    sb.to_string()
+  } else if a == 2 {
+    let changes : Array[(String, String, String)] = []
+    for kv in ext_split_object_raw(t) {
+      let (k, v) = kv
+      if v == "" {
+        continue
+      }
+      let old_v = ext_kv_get(eid, area, k).unwrap_or("")
+      ext_kv_set(eid, area, k, v)
+      if old_v != v {
+        changes.push((k, old_v, v))
+      }
+    }
+    ext_storage_changed(eid, area, changes)
+    "true"
+  } else if a == 3 {
+    let changes : Array[(String, String, String)] = []
+    match extensions::ext_json_parse(t) {
+      Some(extensions::ExtJson::EJArr(items)) => {
+        for it in items {
+          match it {
+            extensions::ExtJson::EJStr(k) => {
+              match ext_kv_get(eid, area, k) {
+                Some(old_v) => {
+                  ext_kv_del(eid, area, k)
+                  changes.push((k, old_v, ""))
+                }
+                None => ()
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    ext_storage_changed(eid, area, changes)
+    "true"
+  } else {
+    let changes : Array[(String, String, String)] = []
+    for k in ext_kv_list_keys(eid, area) {
+      match ext_kv_get(eid, area, k) {
+        Some(old_v) => changes.push((k, old_v, ""))
+        None => ()
+      }
+    }
+    ext_kv_clear(eid, area)
+    ext_storage_changed(eid, area, changes)
+    "true"
+  }
+}
+
+///| Reads `{"key": value}` back as the raw storage JSON of every area (for the worker's `runtime.onMessage`
+///| sender and tests).
+pub fn extension_storage_dump(ext_id : String, area~ : String = "local") -> String {
+  ext_storage_op(ext_id, 1, area, "")
+}
+
+// ============================================================================
+// Messaging
+// ============================================================================
+
+fn verify_ext_caller_ctx(eid : String) -> Bool {
+  if in_ext_world() {
+    return cur_world_ext.v == eid
+  }
+  match extension_id_for_url(cur_url()) {
+    Some(u_eid) => u_eid == eid
+    None => false
+  }
+}
+
+fn verify_ext_token(prefix : String) -> Option[String] {
+  let sep = Bytes::new(1)
+  sep[0] = (1).to_byte()
+  let sep_s = sep.to_string()
+  match str_find(prefix, sep_s) {
+    Some(i) => {
+      let eid = prefix.slice(0, i)
+      let tok = prefix.slice(i + 1, prefix.length())
+      match installed_exts.get(eid) {
+        Some(ext) if ext.token == tok && verify_ext_caller_ctx(eid) => Some(eid)
+        _ => None
+      }
+    }
+    None => None
+  }
+}
+
+enum ExtSwReply {
+  SwHandled(String)
+  SwError(String)
+  SwPending(Int)
+  SwUnhandled
+}
+
+///| Sends a `chrome.runtime.sendMessage` request to the extension's background OS-thread V8 Isolate.
+///| Registers the request in `ext_pending_sw_reqs` BEFORE posting so even nested re-entrant sends
+///| (e.g. triggered from `storage.onChanged`) route every `{__fvReplyId}` cleanly to its own caller.
+///| Pumps ONLY worker messages and SW-owned fetches (`pump_sw_fetches_only`, zero page fetch reentrancy)
+///| for a brief window, then transitions seamlessly to async pump settlement via `\x02A:<id>`.
+fn send_to_bg_worker(ext : InstalledExtension, from_kind : Int, caller_ctx : Int, msg_json : String, sender_json : String) -> ExtSwReply {
+  if ext.bg_worker_id <= 0 {
+    return SwUnhandled
+  }
+  ext_bg_req_seq.v = ext_bg_req_seq.v + 1
+  let req_id = ext_bg_req_seq.v
+  ext_async_id_seq.v = ext_async_id_seq.v + 1
+  let aid = ext_async_id_seq.v
+  let ckind = if in_ext_world() { "content" } else { "page" }
+  let pr = ExtPendingSwReq::{
+    req_id: req_id,
+    ext_id: ext.id,
+    worker_gen: ext.worker_gen,
+    from_kind: from_kind,
+    msg_json: msg_json,
+    sender_json: sender_json,
+    caller_kind: ckind,
+    caller_ctx: caller_ctx,
+    caller_wk: cur_world_key.v,
+    caller_async_id: aid,
+    started_us: fetch::now_us(),
+    in_fast_wait: true,
+    settled: false,
+    settled_handled: false,
+    settled_out: "",
+  }
+  ext_pending_sw_reqs.set(req_id, pr)
+  let pkt = "{\"__fvReqId\":" + req_id.to_string() +
+  ",\"message\":" + (if msg_json == "" { "null" } else { msg_json }) +
+  ",\"sender\":{\"id\":" + cdp::json_escape(ext.id) + ",\"url\":" + cdp::json_escape(cur_url()) + ",\"frameId\":" + caller_ctx.to_string() + ",\"tab\":" + ext_tab_json_for(Some(ext)) + "}}"
+  if !js::worker_post(ext.bg_worker_id, pkt) {
+    let _ = ext_pending_sw_reqs.delete(req_id)
+    pr.in_fast_wait = false
+    return SwUnhandled
+  }
+  let mut spins = 0
+  let mut msgs = 0
+  while !pr.settled && spins < 40 && msgs < 256 && ext.bg_worker_id > 0 {
+    let (kind, payload) = js::worker_poll(ext.bg_worker_id)
+    if kind == 1 && payload != "" {
+      msgs = msgs + 1
+      let _ = ext_worker_message(ext.id, ext.bg_worker_id, payload)
+    } else if kind == 2 {
+      // Diagnostic exception while worker stays alive; keep waiting for our reply.
+      msgs = msgs + 1
+    } else if kind == 3 {
+      terminate_bg_worker(ext, "The message port closed before a response was received.")
+      break
+    } else {
+      pump_sw_fetches_only()
+      js::worker_sleep_ms(1)
+      spins = spins + 1
+    }
+  }
+  pr.in_fast_wait = false
+  if pr.settled {
+    if pr.settled_handled {
+      return SwHandled(pr.settled_out)
+    }
+    return SwUnhandled
+  }
+  if ext.bg_worker_id <= 0 {
+    let _ = ext_pending_sw_reqs.delete(req_id)
+    return SwUnhandled
+  }
+  // Still awaiting async work (e.g. SW HTTP fetch / native host / timer): already registered in ext_pending_sw_reqs.
+  SwPending(aid)
+}
+
+///| The raw `reply` member of a worker's `{__fvReplyId, ok, reply}` answer.
+fn ext_reply_raw(payload : String) -> String {
+  for kv in ext_split_object_raw(payload) {
+    let (k, v) = kv
+    if k == "reply" {
+      return v
+    }
+  }
+  "null"
+}
+
+fn ext_sender_json(ext_id : String, from_kind : Int) -> String {
+  let url = if from_kind == 1 { ext_origin_prefix(ext_id) } else { cur_url() }
+  "{\"id\":" + cdp::json_escape(ext_id) + ",\"url\":" + cdp::json_escape(url) +
+  (if from_kind == 0 { ",\"frameId\":" + cur_ctx.v.to_string() + ",\"tab\":" + ext_tab_json_for(installed_exts.get(ext_id)) } else { "" }) + "}"
+}
+
+fn ext_send_message_non_worker(ext : InstalledExtension, from_kind : Int, caller_ctx : Int, t : String, sender : String) -> String {
+  if from_kind != 2 && ext_page_live.v == ext.id && st.url.starts_with(ext_origin_prefix(ext.id)) {
+    // the extension's own page (its popup or options page)
+    let r = Ref::{ v: "" }
+    in_context(0, fn() {
+      r.v = js::run(hk() + ".__extPageMessage(" + js_string(ext.id) + ", " + js_string(t) + ", " + js_string(sender) + ", 0)")
+    })
+    if r.v != "" && !r.v.starts_with("!error") {
+      return r.v
+    }
+  }
+  if from_kind == 0 && is_live_ctx(caller_ctx) && ext_worlds_live.contains(ext.id) {
+    // (compat: a content script's message reaches the extension's other content-script listeners in its own frame)
+    return ext_run_in_world(
+      caller_ctx,
+      ext_world_key(ext.id),
+      ext.id,
+      hk() + ".__extPageMessage(" + js_string(ext.id) + ", " + js_string(t) + ", " + js_string(sender) + ", 0)",
+    )
+  }
+  ""
+}
+
+fn ext_send_message(ext : InstalledExtension, from_kind : Int, t : String) -> String {
+  let caller_ctx = cur_ctx.v
+  let sender = ext_sender_json(ext.id, from_kind)
+  if from_kind != 1 {
+    // a content script or an extension page: the worker first
+    match send_to_bg_worker(ext, from_kind, caller_ctx, t, sender) {
+      SwHandled(bg_reply) => return bg_reply
+      SwError(err) => return ext_ctrl_err(err)
+      SwPending(aid) => return ext_ctrl_async(aid)
+      SwUnhandled => ()
+    }
+  }
+  ext_send_message_non_worker(ext, from_kind, caller_ctx, t, sender)
+}
+
+// ============================================================================
+// chrome.action / alarms / scripting / contextMenus
+// ============================================================================
+
+fn ext_rgba_from_json(v : Option[extensions::ExtJson]) -> Int64 {
+  match v {
+    Some(extensions::ExtJson::EJArr(items)) if items.length() >= 3 => {
+      let ch = fn(i : Int) -> Int64 {
+        if i < items.length() {
+          match items[i] {
+            extensions::ExtJson::EJInt(n) => (if n < 0 { 0 } else if n > 255 { 255 } else { n }).to_int64()
+            _ => 0L
+          }
+        } else {
+          255L
+        }
+      }
+      (ch(0) << 24) | (ch(1) << 16) | (ch(2) << 8) | ch(3)
+    }
+    _ => 0L
+  }
+}
+
+fn ext_rgba_json(c : Int64) -> String {
+  "[" + ((c >> 24) & 255L).to_string() + "," + ((c >> 16) & 255L).to_string() + "," + ((c >> 8) & 255L).to_string() + "," +
+  (c & 255L).to_string() + "]"
+}
+
+fn ext_action_op(ext : InstalledExtension, a : Int, tab : Int, t : String) -> String {
+  if !ext.manifest.action.present {
+    return ext_err("chrome.action needs an \"action\" key in manifest.json")
+  }
+  let st_a = match ext_actions.get(ext.id) {
+    Some(s) => s
+    None => {
+      let s = ExtActionState::new()
+      ext_actions.set(ext.id, s)
+      s
+    }
+  }
+  let key = ext_tab_key(tab)
+  let obj = extensions::ext_json_parse(if t == "" { "{}" } else { t }).unwrap_or(extensions::ExtJson::EJNull)
+  if a == 40 {
+    let text = extensions::ej_str(obj, "text")
+    if tab >= 0 { st_a.tab_text.set(key, text) } else { st_a.badge_text = text }
+    "true"
+  } else if a == 41 {
+    cdp::json_escape(ext_badge_text_for(ext.id, if tab >= 0 { tab } else { -1 }))
+  } else if a == 42 {
+    let c = ext_rgba_from_json(extensions::ej_get(obj, "color"))
+    if tab >= 0 { st_a.tab_bg.set(key, c) } else { st_a.badge_bg = c }
+    "true"
+  } else if a == 43 {
+    ext_rgba_json(ext_badge_bg_for(ext.id, if tab >= 0 { tab } else { -1 }))
+  } else if a == 44 {
+    let title = extensions::ej_str(obj, "title")
+    if tab >= 0 {
+      st_a.tab_title.set(key, title)
+    } else {
+      st_a.title = title
+      st_a.title_set = title != ""
+    }
+    "true"
+  } else if a == 45 {
+    cdp::json_escape(ext_action_title(ext, if tab >= 0 { tab } else { -1 }))
+  } else if a == 46 {
+    let raw = extensions::ej_str(obj, "popup")
+    let pre = ext_origin_prefix(ext.id)
+    let rel = extensions::ext_clean_rel(if raw.starts_with(pre) { raw.slice(pre.length(), raw.length()) } else { raw })
+    if tab >= 0 {
+      st_a.tab_popup.set(key, rel)
+    } else {
+      st_a.popup = rel
+      st_a.popup_set = true
+    }
+    "true"
+  } else if a == 47 {
+    cdp::json_escape(ext_popup_url(ext, if tab >= 0 { tab } else { -1 }))
+  } else if a == 48 {
+    let on = extensions::ej_bool(obj, "enabled", true)
+    if tab >= 0 { st_a.tab_enabled.set(key, on) } else { st_a.enabled = on }
+    "true"
+  } else {
+    if ext_action_enabled_for(ext.id, if tab >= 0 { tab } else { -1 }) { "true" } else { "false" }
+  }
+}
+
+fn ext_num(obj : extensions::ExtJson, k : String) -> Double {
+  let s = extensions::ej_str(obj, k)
+  if s == "" {
+    -1.0
+  } else {
+    css::parse_double(s)
+  }
+}
+
+fn ext_alarm_json(al : ExtAlarm) -> String {
+  "{\"name\":" + cdp::json_escape(al.name) + ",\"scheduledTime\":" + al.scheduled.to_string() +
+  (if al.period_min > 0.0 { ",\"periodInMinutes\":" + al.period_min.to_string() } else { "" }) + "}"
+}
+
+fn ext_alarms_op(eid : String, a : Int, t : String) -> String {
+  if a == 50 {
+    let obj = extensions::ext_json_parse(t).unwrap_or(extensions::ExtJson::EJNull)
+    let name = extensions::ej_str(obj, "name")
+    let when = ext_num(obj, "when")
+    let delay = ext_num(obj, "delayInMinutes")
+    let period = ext_num(obj, "periodInMinutes")
+    let now = ext_now_ms()
+    let scheduled = if when >= 0.0 {
+      when
+    } else if delay >= 0.0 {
+      now + delay * 60000.0
+    } else if period > 0.0 {
+      now + period * 60000.0
+    } else {
+      return ext_err("Alarm needs 'when', 'delayInMinutes' or 'periodInMinutes'")
+    }
+    // (a new alarm of the same name replaces the old one)
+    let kept : Array[ExtAlarm] = []
+    for al in ext_alarms {
+      if !(al.ext_id == eid && al.name == name) {
+        kept.push(al)
+      }
+    }
+    ext_alarms.clear()
+    for al in kept {
+      ext_alarms.push(al)
+    }
+    ext_alarms.push(ExtAlarm::{ ext_id: eid, name: name, scheduled: scheduled, period_min: if period > 0.0 { period } else { 0.0 } })
+    "true"
+  } else if a == 51 {
+    for al in ext_alarms {
+      if al.ext_id == eid && al.name == t {
+        return ext_alarm_json(al)
+      }
+    }
+    "null"
+  } else if a == 52 {
+    let parts : Array[String] = []
+    for al in ext_alarms {
+      if al.ext_id == eid {
+        parts.push(ext_alarm_json(al))
+      }
+    }
+    "[" + parts.join(",") + "]"
+  } else {
+    let kept : Array[ExtAlarm] = []
+    let mut hit = false
+    for al in ext_alarms {
+      if al.ext_id == eid && (a == 54 || al.name == t) {
+        hit = true
+      } else {
+        kept.push(al)
+      }
+    }
+    ext_alarms.clear()
+    for al in kept {
+      ext_alarms.push(al)
+    }
+    if hit { "true" } else { "false" }
+  }
+}
+
+fn ext_json_strings(obj : extensions::ExtJson, k : String) -> Array[String] {
+  extensions::ej_str_array(obj, k)
+}
+
+///| A script result as JSON (`undefined` as null; a throw as `{__fvExecError}`), from a world's eval.
+fn ext_exec_wrapper(body : String) -> String {
+  "(function(){ try { const __r = " + body +
+  "; return JSON.stringify(__r === undefined ? null : __r); } catch (e) { return JSON.stringify({ __fvExecError: String((e && e.message) || e) }); } })()"
+}
+
+fn ext_scripting_op(ext : InstalledExtension, a : Int, t : String) -> String {
+  let obj = extensions::ext_json_parse(t).unwrap_or(extensions::ExtJson::EJNull)
+  let tab = extensions::ej_int(obj, "tabId", -1)
+  if tab >= 0 && tab != ext_current_tab.v {
+    return ext_err("No tab with id: " + tab.to_string())
+  }
+  if !st.started {
+    return ext_err("No tab with id: " + ext_current_tab.v.to_string())
+  }
+  let all_frames = extensions::ej_bool(obj, "allFrames", false)
+  let wanted_ids : Array[Int] = []
+  match extensions::ej_get(obj, "frameIds") {
+    Some(extensions::ExtJson::EJArr(items)) => {
+      for it in items {
+        match it {
+          extensions::ExtJson::EJInt(n) => wanted_ids.push(n)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let candidates : Array[(Int, String)] = []
+  if wanted_ids.length() > 0 {
+    if wanted_ids.contains(0) {
+      candidates.push((0, st.url))
+    }
+    for f in frames {
+      if f.ctx > 0 && browsing.contains(f.ctx) && wanted_ids.contains(f.ctx) {
+        candidates.push((f.ctx, f.url))
+      }
+    }
+  } else {
+    candidates.push((0, st.url))
+    if all_frames {
+      for f in frames {
+        if f.ctx > 0 && browsing.contains(f.ctx) {
+          candidates.push((f.ctx, f.url))
+        }
+      }
+    }
+  }
+  let active_origin = ext_active_tab_origin(ext.id)
+  let targets : Array[(Int, String)] = []
+  for c in candidates {
+    match extensions::validate_scripting_injection(ext.manifest, c.1, active_origin) {
+      Ok(_) => targets.push(c)
+      Err(_) => ()
+    }
+  }
+  if targets.length() == 0 {
+    return ext_err("Cannot access contents of the page. Extension manifest must request permission to access the respective host.")
+  }
+  let files = ext_json_strings(obj, "files")
+  // file contents first (a missing one fails the whole call, as Chrome's)
+  let codes : Array[String] = []
+  for f in files {
+    match ext.files.get(extensions::ext_clean_rel(f)) {
+      Some(c) => codes.push(c)
+      None => return ext_err("Could not load file: '" + f + "'.")
+    }
+  }
+  if a == 60 {
+    let main_world = extensions::ej_str(obj, "world") == "MAIN"
+    let func = extensions::ej_str(obj, "func")
+    let args = match extensions::ej_get(obj, "args") {
+      Some(v) => ext_json_serialize(v)
+      None => "[]"
+    }
+    let out_parts : Array[String] = []
+    for target in targets {
+      let (fctx, furl) = target
+      let wk = if main_world { "" } else { ensure_ext_isolated_world_ctx(fctx, ext, furl) }
+      let run_in = fn(src : String) -> String {
+        if main_world {
+          let r = Ref::{ v: "" }
+          in_context(fctx, fn() { r.v = js::run(src) })
+          r.v
+        } else {
+          ext_run_in_world(fctx, wk, ext.id, src)
+        }
+      }
+      let mut result = "null"
+      if func != "" {
+        result = run_in(ext_exec_wrapper("(0, eval)(" + js_string("(" + func + ")") + ").apply(null, " + args + ")"))
+      } else {
+        for c in codes {
+          result = run_in(ext_exec_wrapper("(0, eval)(" + js_string(c) + ")"))
+        }
+      }
+      if result == "" || result.starts_with("!error") {
+        result = "null"
+      }
+      match extensions::ext_json_parse(result) {
+        Some(extensions::ExtJson::EJObj(m)) if m.contains("__fvExecError") =>
+        return ext_err(extensions::ej_str(extensions::ExtJson::EJObj(m), "__fvExecError"))
+        _ => ()
+      }
+      out_parts.push("{\"frameId\":" + fctx.to_string() + ",\"documentId\":" + cdp::json_escape(fctx.to_string()) + ",\"result\":" + result + "}")
+    }
+    "[" + out_parts.join(",") + "]"
+  } else {
+    let css_sb = StringBuilder::new()
+    css_sb.write_string(extensions::ej_str(obj, "css"))
+    for c in codes {
+      css_sb.write_string("\n")
+      css_sb.write_string(c)
+    }
+    let css_text = css_sb.to_string()
+    let key = ext.id + ":" + ext_fnv_hex(css_text)
+    let sel = "style[data-fv-ext-css=\"" + key + "\"]"
+    let js = if a == 61 {
+      "(() => { const s = document.createElement('style'); s.setAttribute('data-fv-ext-css', " + js_string(key) +
+      "); s.textContent = " +
+      js_string(css_text) +
+      "; (document.head || document.documentElement).appendChild(s); return 'ok'; })()"
+    } else {
+      "(() => { const a = document.querySelectorAll(" + js_string(sel) + "); if (a.length) a[a.length - 1].remove(); return 'ok'; })()"
+    }
+    for target in targets {
+      let (fctx, furl) = target
+      let wk = ensure_ext_isolated_world_ctx(fctx, ext, furl)
+      let _ = ext_run_in_world(fctx, wk, ext.id, js)
+    }
+    "true"
+  }
+}
+
+fn ext_menus_op(eid : String, a : Int, t : String) -> String {
+  if a == 73 {
+    let kept : Array[ExtMenuItem] = []
+    for m in ext_menus {
+      if m.ext_id != eid {
+        kept.push(m)
+      }
+    }
+    ext_menus.clear()
+    for m in kept {
+      ext_menus.push(m)
+    }
+    return "true"
+  }
+  if a == 72 {
+    // the item and every item under it
+    let gone : Array[String] = [t]
+    let mut grew = true
+    while grew {
+      grew = false
+      for m in ext_menus {
+        if m.ext_id == eid && m.parent_id != "" && gone.contains(m.parent_id) && !gone.contains(m.id) {
+          gone.push(m.id)
+          grew = true
+        }
+      }
+    }
+    let kept : Array[ExtMenuItem] = []
+    let mut hit = false
+    for m in ext_menus {
+      if m.ext_id == eid && gone.contains(m.id) {
+        hit = true
+      } else {
+        kept.push(m)
+      }
+    }
+    if !hit {
+      return ext_err("Cannot find menu item with id " + t)
+    }
+    ext_menus.clear()
+    for m in kept {
+      ext_menus.push(m)
+    }
+    return "true"
+  }
+  let obj = extensions::ext_json_parse(t).unwrap_or(extensions::ExtJson::EJNull)
+  let mid = extensions::ej_str(obj, "id")
+  let mut found : Option[ExtMenuItem] = None
+  for m in ext_menus {
+    if m.ext_id == eid && m.id == mid {
+      found = Some(m)
+    }
+  }
+  let parent = extensions::ej_str(obj, "parentId")
+  if parent != "" {
+    let mut ok = false
+    for m in ext_menus {
+      if m.ext_id == eid && m.id == parent {
+        ok = true
+      }
+    }
+    if !ok {
+      return ext_err("Cannot find menu item with id " + parent)
+    }
+  }
+  if a == 70 {
+    match found {
+      Some(_) => return ext_err("Cannot create item with duplicate id " + mid)
+      None => ()
+    }
+    let kind = match extensions::ej_get(obj, "type") {
+      Some(extensions::ExtJson::EJStr(k)) => k
+      _ => "normal"
+    }
+    let contexts = match extensions::ej_get(obj, "contexts") {
+      Some(_) => ext_json_strings(obj, "contexts")
+      None => ["page"]
+    }
+    ext_menus.push(ExtMenuItem::{
+      ext_id: eid,
+      id: mid,
+      title: extensions::ej_str(obj, "title"),
+      contexts: contexts,
+      parent_id: parent,
+      kind: kind,
+      enabled: extensions::ej_bool(obj, "enabled", true),
+      checked: extensions::ej_bool(obj, "checked", false),
+      visible: extensions::ej_bool(obj, "visible", true),
+      url_patterns: ext_json_strings(obj, "documentUrlPatterns"),
+    })
+    "true"
+  } else {
+    match found {
+      Some(m) => {
+        match extensions::ej_get(obj, "title") {
+          Some(extensions::ExtJson::EJStr(s)) => m.title = s
+          _ => ()
+        }
+        match extensions::ej_get(obj, "contexts") {
+          Some(_) => m.contexts = ext_json_strings(obj, "contexts")
+          None => ()
+        }
+        match extensions::ej_get(obj, "parentId") {
+          Some(_) => m.parent_id = parent
+          None => ()
+        }
+        match extensions::ej_get(obj, "type") {
+          Some(extensions::ExtJson::EJStr(s)) => m.kind = s
+          _ => ()
+        }
+        m.enabled = extensions::ej_bool(obj, "enabled", m.enabled)
+        m.checked = extensions::ej_bool(obj, "checked", m.checked)
+        m.visible = extensions::ej_bool(obj, "visible", m.visible)
+        match extensions::ej_get(obj, "documentUrlPatterns") {
+          Some(_) => m.url_patterns = ext_json_strings(obj, "documentUrlPatterns")
+          None => ()
+        }
+        "true"
+      }
+      None => ext_err("Cannot find menu item with id " + mid)
+    }
+  }
+}
+
+// ============================================================================
+// Host op 135
+// ============================================================================
+
+///| Host op 135 from a content script, extension page, or cross-world event bridge (`a == 90`).
+fn ext_op(a : Int, b : Int, s : String, t : String) -> String {
+  if a == 90 {
+    // Cross-world interactive event forwarding (input/change/focus/blur/click/keydown/submit).
+    // `from_iso` is determined strictly from host world state (`in_ext_world()`), never caller flags.
+    let from_iso = in_ext_world()
+    let sep = Bytes::new(1)
+    sep[0] = (1).to_byte()
+    let sep_s = sep.to_string()
+    let (ev_type, flags) = match str_find(s, sep_s) {
+      Some(i) => (s.slice(0, i), css::parse_double(s.slice(i + 1, s.length())).to_int())
+      None => (s, 1)
+    }
+    let bubbles = if (flags & 1) != 0 { "true" } else { "false" }
+    let cancelable = if (flags & 2) != 0 { "true" } else { "false" }
+    let fwd_js = hk() + ".__extForwardEvent(" + b.to_string() + ", " + js_string(ev_type) + ", " +
+    bubbles + ", " + cancelable + ", " + js_string(t) + ")"
+    let origin_ctx = cur_ctx.v
+    let origin_wk = cur_world_key.v
+    if from_iso {
+      // Extension world -> main world (and any other extension worlds in the same context)
+      in_context(origin_ctx, fn() {
+        let prev_wk = cur_world_key.v
+        let prev_we = cur_world_ext.v
+        cur_world_key.v = ""
+        cur_world_ext.v = ""
+        let _ = js::run(fwd_js)
+        cur_world_key.v = prev_wk
+        cur_world_ext.v = prev_we
+      })
+      for w in active_ext_worlds {
+        if w.0 == origin_ctx && w.1 != origin_wk {
+          let _ = ext_run_in_world(w.0, w.1, w.2, fwd_js)
+        }
+      }
+    } else {
+      // Main world -> all active extension isolated worlds in this context
+      for w in active_ext_worlds {
+        if w.0 == origin_ctx {
+          let _ = ext_run_in_world(w.0, w.1, w.2, fwd_js)
+        }
+      }
+    }
+    return "ok"
+  }
+  match verify_ext_token(s) {
+    Some(eid) => ext_api(eid, a, b, t, false)
+    None => ""
+  }
+}
+
+///| One `chrome.*` call of extension `eid` (see `extensions_api.pion` for the sub-codes), from its worker
+///| (`from_worker`) or from a content script / extension page.
+fn ext_api(eid : String, a : Int, b : Int, t : String, from_worker : Bool) -> String {
+  ext_api_with_rpc(eid, a, b, t, from_worker, -1).unwrap_or("")
+}
+
+fn ext_api_with_rpc(eid : String, a : Int, b : Int, t : String, from_worker : Bool, worker_rpc_id : Int) -> Option[String] {
+  let ext = match installed_exts.get(eid) {
+    Some(e) => e
+    None => return Some(ext_err("Extension context invalidated."))
+  }
+  if a >= 1 && a <= 4 {
+    if !ext_has_perm(ext, "storage") {
+      return Some(ext_err("missing \"storage\" permission"))
+    }
+    let area = ext_area_name(b)
+    let res = ext_storage_op(eid, a, area, t)
+    return Some(if a == 1 { ext_ctrl_val(res) } else { res })
+  } else if a == 10 {
+    let from_kind = if from_worker { 1 } else if b == 2 { 2 } else { 0 }
+    return Some(ext_send_message(ext, from_kind, t))
+  } else if (a == 20 || a == 21) && !ext_has_perm(ext, "declarativeNetRequest") && !ext_has_perm(ext, "declarativeNetRequestWithHostAccess") {
+    return Some(if a == 21 { "[]" } else { ext_err("missing \"declarativeNetRequest\" permission") })
+  } else if a == 20 {
+    // chrome.declarativeNetRequest.updateDynamicRules
+    match extensions::ext_json_parse(t) {
+      Some(obj) => {
+        let remove_ids : Array[Int] = []
+        match extensions::ej_get(obj, "removeRuleIds") {
+          Some(extensions::ExtJson::EJArr(items)) => {
+            for it in items {
+              match it {
+                extensions::ExtJson::EJInt(n) => remove_ids.push(n)
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        let add_rules : Array[extensions::DnrRule] = []
+        match extensions::ej_get(obj, "addRules") {
+          Some(arr) => {
+            match extensions::parse_dnr_rules_json(ext_json_serialize(arr)) {
+              Ok(rs) => {
+                for r in rs {
+                  add_rules.push(r)
+                }
+              }
+              Err(_) => ()
+            }
+          }
+          None => ()
+        }
+        let existing = ext_dnr.get_dynamic_rules(eid).length()
+        match extensions::validate_dnr_dynamic_update(ext.manifest, existing, remove_ids, add_rules) {
+          Ok(_) => ext_dnr.update_dynamic_rules(eid, remove_ids, add_rules)
+          Err(e) => return Some(ext_err(e))
+        }
+      }
+      None => return Some(ext_err("invalid updateDynamicRules options"))
+    }
+    return Some("true")
+  } else if a == 21 {
+    // chrome.declarativeNetRequest.getDynamicRules
+    let rules = ext_dnr.get_dynamic_rules(eid)
+    let sb = StringBuilder::new()
+    sb.write_string("[")
+    let mut i = 0
+    while i < rules.length() {
+      if i > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string("{\"id\":")
+      sb.write_string(rules[i].id.to_string())
+      sb.write_string(",\"priority\":")
+      sb.write_string(rules[i].priority.to_string())
+      sb.write_string("}")
+      i = i + 1
+    }
+    sb.write_string("]")
+    return Some(sb.to_string())
+  } else if a == 30 {
+    // chrome.tabs.query (the current page is the one tab)
+    return Some("[" + ext_tab_json_for(Some(ext)) + "]")
+  } else if a == 31 {
+    // chrome.tabs.sendMessage -> 3-phase multi-frame dispatch:
+    //   Phase 1: register group + all target entries BEFORE running any JS (so immediate Promise
+    //            microtask replies inside `world_eval` are captured into `group.early_reply`).
+    //   Phase 2: deliver to EVERY matching live world (never short-circuiting fan-out).
+    //   Phase 3: commit/settle once after all worlds have been dispatched.
+    let mut msg_raw = t
+    let mut want_frame = -1
+    match extensions::ext_json_parse(t) {
+      Some(extensions::ExtJson::EJObj(m)) if m.contains("message") && m.contains("frameId") => {
+        want_frame = extensions::ej_int(extensions::ExtJson::EJObj(m), "frameId", -1)
+        for kv in ext_split_object_raw(t) {
+          if kv.0 == "message" {
+            msg_raw = kv.1
+            break
+          }
+        }
+      }
+      _ => ()
+    }
+    let targets : Array[(Int, String, String)] = []
+    for w in active_ext_worlds {
+      if w.2 != eid || !is_live_ctx(w.0) {
+        continue
+      }
+      if want_frame >= 0 && w.0 != want_frame {
+        continue
+      }
+      targets.push(w)
+    }
+    if targets.length() == 0 {
+      return Some(ext_ctrl_err("Could not establish connection. Receiving end does not exist."))
+    }
+    let caller_kind = if from_worker && worker_rpc_id >= 0 {
+      "worker"
+    } else if in_ext_world() {
+      "content"
+    } else {
+      "page"
+    }
+    let caller_ctx = if caller_kind == "worker" { 0 } else { cur_ctx.v }
+    let caller_wk = if caller_kind == "content" { cur_world_key.v } else { "" }
+    let mut caller_async_id = 0
+    if caller_kind != "worker" {
+      ext_async_id_seq.v = ext_async_id_seq.v + 1
+      caller_async_id = ext_async_id_seq.v
+    }
+    ext_deferred_seq.v = ext_deferred_seq.v + 1
+    let group_id = ext_deferred_seq.v
+    let group = ExtDeferredGroup::{
+      group_id: group_id,
+      ext_id: eid,
+      caller_kind: caller_kind,
+      worker_gen: ext.worker_gen,
+      worker_rpc_id: worker_rpc_id,
+      caller_ctx: caller_ctx,
+      caller_wk: caller_wk,
+      caller_async_id: caller_async_id,
+      started_us: fetch::now_us(),
+      dispatching: true,
+      early_reply: None,
+    }
+    ext_deferred_groups.set(group_id, group)
+    let target_rids : Array[Int] = []
+    for w in targets {
+      ext_deferred_seq.v = ext_deferred_seq.v + 1
+      let rid = ext_deferred_seq.v
+      ext_deferred_targets.set(rid, (group_id, eid, w.0))
+      target_rids.push(rid)
+    }
+    let sender = ext_sender_json(eid, if from_worker { 1 } else if caller_kind == "page" { 2 } else { 0 })
+    // Phase 2: dispatch to all matching worlds
+    let mut ti = 0
+    while ti < targets.length() {
+      let w = targets[ti]
+      let rid = target_rids[ti]
+      let res = ext_run_in_world(
+        w.0,
+        w.1,
+        eid,
+        hk() + ".__extPageMessage(" + js_string(eid) + ", " + js_string(msg_raw) + ", " + js_string(sender) + ", " + rid.to_string() + ")",
+      )
+      if res == "__fvAsync__" {
+        // Keep `rid` in `ext_deferred_targets` unless a microtask inside `world_eval` already settled it
+      } else {
+        let _ = ext_deferred_targets.delete(rid)
+        if group.early_reply is None && res != "" && !res.starts_with("!error") {
+          group.early_reply = Some(res)
+        }
+      }
+      ti = ti + 1
+    }
+    // Phase 3: finish dispatch & commit outcome
+    group.dispatching = false
+    match group.early_reply {
+      Some(rep) => {
+        ext_deferred_drop_group(group_id)
+        return Some(rep)
+      }
+      None => ()
+    }
+    if ext_deferred_has_targets(group_id) {
+      if caller_kind == "worker" {
+        return None
+      }
+      return Some(ext_ctrl_async(caller_async_id))
+    }
+    ext_deferred_drop_group(group_id)
+    return Some("")
+  } else if a >= 40 && a <= 49 {
+    return Some(ext_action_op(ext, a, b, t))
+  } else if a >= 50 && a <= 54 {
+    if !ext_has_perm(ext, "alarms") {
+      return Some(ext_err("chrome.alarms needs the \"alarms\" permission"))
+    }
+    return Some(ext_alarms_op(eid, a, t))
+  } else if a >= 60 && a <= 62 {
+    if !ext_has_perm(ext, "scripting") {
+      return Some(ext_err("chrome.scripting needs the \"scripting\" permission"))
+    }
+    return Some(ext_scripting_op(ext, a, t))
+  } else if a >= 70 && a <= 73 {
+    if !ext_has_perm(ext, "contextMenus") {
+      return Some(ext_err("chrome.contextMenus needs the \"contextMenus\" permission"))
+    }
+    return Some(ext_menus_op(eid, a, t))
+  } else if a == 80 {
+    if ext.manifest.options_page == "" {
+      return Some(ext_err("Could not create an options page."))
+    }
+    ext_open_requests.push(ext_origin_prefix(eid) + ext.manifest.options_page)
+    return Some("true")
+  } else {
+    return ext_api_extended(ext, a, b, t, from_worker, worker_rpc_id)
+  }
+}
