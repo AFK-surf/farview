@@ -9,8 +9,9 @@ vars; this file holds only what you must not get wrong.
 - `pion/packages/` — pure-Pion workspace packages:
   - Portable core shared by host and client: `html`, `css`, `layout`, `woff2`, `url`, `display`, `doc` (the
     synced DOM), `proto` (the wire), `fvpaint`, `intmap`, `fvdmath`, `stage` (draws a tab as `invar` UI nodes).
-    Shared pure-Pion packages (`brotli`, `cookie`, `encoding`, `exif`, `gif`, `glsl`, `http_cache`, `idna`, `mime`,
-    `pdf`, `structured_fields`, `webp`, `wgsl`) are fetched from `AFK-surf/pion-packages` into `deps/pion-packages/packages/`.
+    Shared pure-Pion packages (`brotli`, `cookie`, `crypto`, `dash`, `encoding`, `exif`, `gif`, `glsl`, `hls`,
+    `http_cache`, `idna`, `mime`, `mp4`, `pdf`, `rtp`, `sdp`, `structured_fields`, `stun`, `webm`, `webp`,
+    `webvtt`, `wgsl`) are fetched from `AFK-surf/pion-packages` into `deps/pion-packages/packages/`.
   - Host runtime packages: `page` / `page_js` / `page_mid` / `page_aux` (DOM, scripts, prelude), `js` (V8 bridge),
     `fetch` and `net` (`curl-impersonate`), `hostfont` (the host's `FontBackend`), `raster` (`invar/skia` + `invar/pixels`),
     `wire`, `media`, `webauthn`, `agent_cli`, `host_core`, `farview_core` (PDF export uses shared `AFK-surf/pion-packages` `pdf`).
@@ -35,7 +36,7 @@ vars; this file holds only what you must not get wrong.
 - **Never move to "host paints `Op[]` / video frames, client replays them".** The host syncs the authoritative DOM,
   stylesheets, CSSOM, iframes, selection and resources; the client runs `css` + `layout` itself and draws native `invar`
   nodes, keeping interaction state and form editing local.
-- **Pure Pion**: the repository is 100% pure Pion (65 `pion.toml` manifests across `pion/packages/` and `pion/cmd/`, plus shared packages from `AFK-surf/pion-packages`).
+- **Pure Pion**: the repository is 100% pure Pion (56 `pion.toml` manifests across `pion/packages/` and `pion/cmd/`, plus shared packages from `AFK-surf/pion-packages`).
 - **Cross-platform / Windows alignment**:
   - Every `pion.toml` that declares native `c_sources` must also declare `[link.windows]` (enforced by CI).
   - Socket, threading, `dlopen`, `setenv`, and filesystem shims in `native/` must include `native/win_compat.h` unconditionally (using `fv_sock_*`, `fv_win_wsa_init()`, and `#ifdef _WIN32` where Win32 APIs differ) so macOS, Linux, and Windows x64 MSVC all compile cleanly.
@@ -71,7 +72,7 @@ vars; this file holds only what you must not get wrong.
 ```sh
 sh tools/deps_pion.sh                           # fetches pinned deps/invar + deps/curl-impersonate
 pionc fmt --check --json pion/packages pion/cmd # formatting check
-pionc check --json pion/packages                # fast typecheck across 54 library + 11 cmd = 65 manifests
+pionc check --json pion/packages                # fast typecheck across 45 library + 11 cmd = 56 manifests
 pionc test --deps --json pion/packages          # full workspace unit test suite (1,577 tests)
 pionc build pion/cmd/host -o out/pion-host      # build native binary (host/agent/app/wpt/layout/...)
 bash tools/package_pion.sh                      # self-contained macOS/Linux release tarball in dist/
