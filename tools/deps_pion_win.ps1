@@ -1,6 +1,6 @@
 # Fetches pinned pure-Pion native and package dependencies for Windows x64 (MSVC ABI) into deps/:
 #   - AFK-surf/invar (OpenType shaping, Skia/pixels/dmath raster, D3D11/DirectWrite/WIC/WebView2 host)
-#   - AFK-surf/pion-packages (shared PDF/flate packages)
+#   - AFK-surf/pion-packages (shared pure-Pion packages)
 #   - Microsoft.Web.WebView2 1.0.4258.31 NuGet SDK (header + WebView2LoaderStatic.lib)
 #   - lexiforest/curl-impersonate v2.3.2 x86_64-win32 (Chrome TLS fingerprint libcurl + BoringSSL)
 #   - metacall/libnode v24.10.0 (libnode.dll + filtered V8/Node/UV import lib) + Node.js v24.10.0 headers & LICENSE
