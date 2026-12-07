@@ -7,8 +7,10 @@ vars; this file holds only what you must not get wrong.
 ## Layout of the repository
 
 - `pion/packages/` — pure-Pion workspace packages:
-  - Portable core shared by host and client: `html`, `css`, `layout`, `woff2`, `brotli`, `url`, `display`, `doc` (the
+  - Portable core shared by host and client: `html`, `css`, `layout`, `woff2`, `url`, `display`, `doc` (the
     synced DOM), `proto` (the wire), `fvpaint`, `intmap`, `fvdmath`, `stage` (draws a tab as `invar` UI nodes).
+    Shared pure-Pion packages (`brotli`, `cookie`, `encoding`, `exif`, `gif`, `glsl`, `http_cache`, `idna`, `mime`,
+    `pdf`, `structured_fields`, `webp`, `wgsl`) are fetched from `AFK-surf/pion-packages` into `deps/pion-packages/packages/`.
   - Host runtime packages: `page` / `page_js` / `page_mid` / `page_aux` (DOM, scripts, prelude), `js` (V8 bridge),
     `fetch` and `net` (`curl-impersonate`), `hostfont` (the host's `FontBackend`), `raster` (`invar/skia` + `invar/pixels`),
     `wire`, `media`, `webauthn`, `agent_cli`, `host_core`, `farview_core` (PDF export uses shared `AFK-surf/pion-packages` `pdf`).
@@ -16,7 +18,7 @@ vars; this file holds only what you must not get wrong.
   `probe`, `docshot`, `html5lib`, `jsprobe`, `unpack`.
 - `native/` — shared C/C++ shims linked by host packages (`net`, `fetch`, `js`, `hostfont`, `page`).
 - `js/prelude.js`, `js/editing.js` — the page-side JS sources (see below).
-- `deps/` — gitignored external dependencies fetched by `tools/deps_pion.sh` (`deps/invar`, `deps/curl-impersonate`)
+- `deps/` — gitignored external dependencies fetched by `tools/deps_pion.sh` (`deps/invar`, `deps/pion-packages`, `deps/curl-impersonate`)
   and `deps/node` (conda-forge `nodejs=24.*` `libnode`), plus `deps/icon_pack` written by `tools/deps_icons.sh`.
 - Icons: shell_ui draws every icon through `shell_icon_shapes` (`pion/packages/shell_ui/icons.pion`) from
   `deps/icon_pack`: Central Icons (Iconists, licensed, `FV_ICONS=central`) in Farview's own builds, invar's MIT icons
@@ -48,7 +50,7 @@ vars; this file holds only what you must not get wrong.
   together with the JS.
 - An internal entry the host calls in the page must be registered in the `hostOnly` list near the end of
   `js/prelude.js` (it is removed from `globalThis` and called through the hidden handle).
-- Other generators (`tools/gen_entities.py`, `tools/gen_brotli.py`, `tools/gen_hyph.py`) work the same way: change the
+- Other generators (`tools/gen_entities.py`, `tools/gen_hyph.py`) work the same way: change the
   generator or its input, not the output.
 
 ## Layout, DOM and script invariants
