@@ -6,8 +6,8 @@ Instead of streaming video frames or opaque draw commands, the host synchronizes
 
 ## Architecture
 
-- **`pion/packages/`** — pure-Pion workspace packages (77 package manifests total including `pion/cmd/`):
-  - **Portable core** (shared by host and client, zero host V8/`fetch`/OS-only stubs): `html`, `css`, `layout`, `woff2`, `brotli`, `url`, `display`, `doc` (synced DOM), `proto` (wire protocol), `fvpaint` (`paint/`), `intmap`, `fvdmath` (`dmath/`), `stage` (draws a tab as `invar` UI nodes).
+- **`pion/packages/`** — pure-Pion workspace packages (65 package manifests total including `pion/cmd/`, plus shared packages from `AFK-surf/pion-packages`):
+  - **Portable core** (shared by host and client, zero host V8/`fetch`/OS-only stubs): `html`, `css`, `layout`, `woff2`, `url`, `display`, `doc` (synced DOM), `proto` (wire protocol), `fvpaint` (`paint/`), `intmap`, `fvdmath` (`dmath/`), `stage` (draws a tab as `invar` UI nodes). Shared pure-Pion packages (`brotli`, `cookie`, `encoding`, `exif`, `gif`, `glsl`, `http_cache`, `idna`, `mime`, `pdf`, `structured_fields`, `webp`, `wgsl`) are fetched from [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) into `deps/pion-packages/packages/`.
   - **Host runtime**: `page` / `page_js` / `page_mid` / `page_aux` (DOM, scripts, prelude), `js` (V8 bridge via `libnode`), `fetch` and `net` (`curl-impersonate`), `hostfont` (host `FontBackend`), `raster` (`invar/skia` + `invar/pixels` + `invar/svg` + `invar/font`), `wire`, `media`, `webauthn`, `agent_cli`, `host_core`, `farview_core` (PDF export via shared `AFK-surf/pion-packages` `pdf`).
 - **`pion/cmd/`** — 10 native binaries: `host`, `agent`, `app` (Farview's `invar` desktop client), `wpt`, `layout`, `probe`, `docshot`, `html5lib`, `jsprobe`, `unpack`.
 - **`native/`** — C/C++ shims linked by host packages (`net`, `fetch`, `js`, `hostfont`, `page`).
@@ -83,6 +83,6 @@ Farview's own source code is licensed under the **MIT License** — see [`LICENS
 
 Third-party tables, specifications, test suites, and build-time/runtime dependencies retain their respective copyright notices and license terms — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`LICENSES/`](LICENSES/). In particular:
 
-- `pion/packages/cookie/src/psl_data.pion` and `pion/packages/cookie/src/psl_index.pion` are derived from the Mozilla Public Suffix List and remain licensed under **MPL-2.0** (file-level copyleft; see `LICENSES/MPL-2.0.txt`).
+- `deps/pion-packages/packages/psl/src/psl_data.pion` and `deps/pion-packages/packages/psl/src/psl_index.pion` (from [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages)) are derived from the Mozilla Public Suffix List and remain licensed under **MPL-2.0** (file-level copyleft; see `LICENSES/MPL-2.0.txt`).
 - `pion/packages/layout/hyph_tables.pion` embeds Kuiken's `hyph-en-us` patterns (`FSFAP-no-warranty-disclaimer`; see `LICENSES/hyph-en-us.txt`).
 - Binary distributions produced by `tools/package_pion.sh` bundle `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `LICENSES/` alongside runtime dependencies (`AFK-surf/invar`, `AFK-surf/pion`, `curl-impersonate`, Node.js 24 `libnode`, SQLite).
