@@ -86,3 +86,11 @@ Third-party tables, specifications, test suites, and build-time/runtime dependen
 - `deps/pion-packages/packages/psl/src/psl_data.pion` and `deps/pion-packages/packages/psl/src/psl_index.pion` (from [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages)) are derived from the Mozilla Public Suffix List and remain licensed under **MPL-2.0** (file-level copyleft; see `LICENSES/MPL-2.0.txt`).
 - `pion/packages/layout/hyph_tables.pion` embeds Kuiken's `hyph-en-us` patterns (`FSFAP-no-warranty-disclaimer`; see `LICENSES/hyph-en-us.txt`).
 - Binary distributions produced by `tools/package_pion.sh` bundle `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `LICENSES/` alongside runtime dependencies (`AFK-surf/invar`, `AFK-surf/pion`, `curl-impersonate`, Node.js 24 `libnode`, SQLite).
+
+### Isolated browser capture
+
+A local desktop application can launch `pion-host --capture-tab 0 <result-port> <private-profile> <url>` and write a fresh 32-byte random token, encoded as lowercase hexadecimal and followed by a newline, to the host's stdin. The launcher owns the private profile and a result listener bound to loopback. The host runs with an ephemeral profile and prints the selected tab port in its startup JSON. Capture mode does not open the agent or frame port.
+
+Launch `pion-app --capture-window` with `FV_APP_PORT` set to that tab port and send the same token via its private stdin. The window authenticates before the host sends any page frames. Saving sends the token, a line containing `save`, and Playwright storageState JSON to the launcher over the result socket. The launcher must validate the token and consume at most one result. Closing the capture window cancels the session and closes the result channel without sending storage state. The launcher terminates its children and removes the profile when the session ends.
+
+`python3 tools/capture_fixture.py <pion-host> [<pion-app> <screenshot.png>]` exercises a synthetic local login page. Passing the app also exercises Save and closing the offscreen capture window.
