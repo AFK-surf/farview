@@ -434,13 +434,14 @@ EOF
 
   if [ "${FV_MAKE_DMG:-0}" = 1 ]; then
     DMG=${FV_DMG_OUT:-dist/Farview-${FV_VERSION}-macos-${ARCH}.dmg}
+    . "$(dirname "$0")/hdiutil_retry.sh"
     STAGE=$(mktemp -d)
     trap 'rm -rf "$STAGE"' EXIT
     ditto "$A" "$STAGE/Farview.app"
     ln -s /Applications "$STAGE/Applications"
     rm -f "$DMG"
-    hdiutil create -volname "Farview" -srcfolder "$STAGE" -ov -format UDZO -imagekey zlib-level=9 "$DMG" > /dev/null
-    hdiutil verify "$DMG" > /dev/null
+    hdiutil_retry create -volname "Farview" -srcfolder "$STAGE" -ov -format UDZO -imagekey zlib-level=9 "$DMG" > /dev/null
+    hdiutil_retry verify "$DMG" > /dev/null
     rm -rf "$STAGE"
     trap - EXIT
     echo "app_bundle: $DMG ($(du -h "$DMG" | cut -f1))"
