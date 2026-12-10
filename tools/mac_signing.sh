@@ -15,6 +15,7 @@
 set -euo pipefail
 team=D9AAN3VJK8
 profile=AFK-Developer-ID-Keychain
+. "$(dirname "$0")/hdiutil_retry.sh"
 kc_default="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/farview-signing.keychain-db"
 
 # (Apple's notary service now and then fails a submit with a server error a later try does not meet; a verdict,
@@ -96,8 +97,8 @@ case "${1:-}" in
     ditto "$app" "$work/dmg/$(basename "$app")"
     ln -s /Applications "$work/dmg/Applications"
     rm -f "$dmg"
-    hdiutil create -volname "Farview" -srcfolder "$work/dmg" -ov -format UDZO -imagekey zlib-level=9 "$dmg" > /dev/null
-    hdiutil verify "$dmg" > /dev/null
+    hdiutil_retry create -volname "Farview" -srcfolder "$work/dmg" -ov -format UDZO -imagekey zlib-level=9 "$dmg" > /dev/null
+    hdiutil_retry verify "$dmg" > /dev/null
     codesign --force --timestamp --keychain "$FV_SIGN_KEYCHAIN" --sign "$FV_SIGN_IDENTITY" "$dmg"
     codesign --verify --strict -vv "$dmg"
     submit "$dmg"
