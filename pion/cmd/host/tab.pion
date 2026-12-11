@@ -808,7 +808,59 @@ fn tab_main(w_world : World, port : Int, url : String) -> Unit {
     Some(d) => net::write_file_atomic(d + "/host.json", ports)
     None => ()
   }
-  io_println(w_world, ports)
+  guard net::pipe_open() is Some((stop_read, stop_write)) else { net::exit(1); return }
+  guard net::pipe_open() is Some((ready_read, ready_write)) else {
+    net::close(stop_read)
+    net::close(stop_write)
+    net::exit(1)
+    return
+  }
+  // Keep socket acceptance and authentication responsive while navigation owns
+  // the page thread. The bounded handoff leaves additional connections in the
+  // listener backlog instead of growing a queue during a slow page load.
+  let connections : Channel[Int] = Channel::new(1)
+  let token = match host_capture_reply.v {
+    Some(reply) => Some(reply.token)
+    None => None
+  }
+  scope(w_world, fn(worker_scope : Scope) -> Unit {
+    spawn(worker_scope, fn() -> Unit {
+      accept_tab_viewers(server, stop_read, ready_write, token, connections)
+    })
+    io_println(w_world, ports)
+    run_tab(tab, agents, frames, capture, ports, start, restored_nav, ready_read, connections)
+    connections.close()
+    let _ = net::pipe_wake(stop_write)
+  })
+  while connections.recv() is Some(socket) { net::close(socket) }
+  for socket in [server, stop_read, stop_write, ready_read, ready_write] { net::close(socket) }
+  net::exit(0)
+}
+
+fn accept_tab_viewers(
+  server : Int, stop : Int, ready : Int, token : Option[String], connections : Channel[Int],
+) -> Unit {
+  let events = [net::POLL_IN, net::POLL_IN]
+  let revents = [0, 0]
+  while net::poll_fds([stop, server], events, revents, -1) > 0 && revents[0] == 0 {
+    let socket = net::accept_now(server)
+    if socket < 0 { continue }
+    if token is Some(key) && !host_capture_authenticate(socket, key) {
+      net::close(socket)
+      continue
+    }
+    if !connections.send(socket) {
+      net::close(socket)
+      return
+    }
+    let _ = net::pipe_wake(ready)
+  }
+}
+
+fn run_tab(
+  tab : Tab, agents : Int, frames : Int, capture : Bool, ports : String, start : String,
+  restored_nav : Option[(Array[String], Int)], ready : Int, connections : Channel[Int],
+) -> Unit {
   match restored_nav {
     Some((urls, idx)) if urls.length() > 0 => {
       for u in urls {
@@ -844,7 +896,7 @@ fn tab_main(w_world : World, port : Int, url : String) -> Unit {
   let mut last_saved = now_ms64()
   let mut was_busy = false
   while !net::term_asked() && (!capture || host_capture_reply.v is Some(_)) {
-    let socks : Array[Int] = if capture { [server] } else { [server, agents, frames] }
+    let socks : Array[Int] = if capture { [ready] } else { [ready, agents, frames] }
     for v in viewers {
       socks.push(v.sock)
     }
@@ -870,9 +922,8 @@ fn tab_main(w_world : World, port : Int, url : String) -> Unit {
         send_frame(tab.w)
       }
     }
-    let s = net::accept_now(server)
-    if s >= 0 && !host_capture_authenticate(s) { net::close(s) }
-    else if s >= 0 {
+    // The producer writes one wake byte after each successful send.
+    if net::pipe_drain(ready) > 0 && connections.recv() is Some(s) {
       let v = Viewer::new(s)
       viewers.push(v)
       note("client on (\{viewers.length()})")
@@ -1108,7 +1159,6 @@ fn tab_main(w_world : World, port : Int, url : String) -> Unit {
     Some(d) => remove_file_quiet(d + "/host.json")
     None => ()
   }
-  net::exit(0)
 }
 
 fn Tab::person_said(self : Tab, sock : Int, json : String) -> Bool {

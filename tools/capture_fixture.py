@@ -31,6 +31,11 @@ def action(verb, token):
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/":
+            self.server.navigation_started.set()
+            if not self.server.viewer_probe_done.wait(timeout=15):
+                self.send_error(504)
+                return
         body = b"<title>Capture fixture</title><h1 style='font-family:Arial,sans-serif'>Capture fixture</h1><script>localStorage.setItem('fixture', 'storage')</script>"
         self.send_response(200)
         self.send_header("Set-Cookie", "fixture=synthetic; HttpOnly; SameSite=Lax; Path=/")
@@ -40,7 +45,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def capture(binary, url, profile, verb, app=None, screenshot=None):
+def capture(binary, url, profile, verb, site, app=None, screenshot=None):
+    site.navigation_started.clear()
+    site.viewer_probe_done.clear()
     token = secrets.token_hex(32)
     with socket.create_server(("127.0.0.1", 0)) as results:
         results.settimeout(15)
@@ -57,9 +64,12 @@ def capture(binary, url, profile, verb, app=None, screenshot=None):
                 channel, _ = results.accept()
                 with channel:
                     channel.settimeout(15)
-                    with socket.create_connection(("127.0.0.1", port), timeout=15) as wrong:
+                    assert site.navigation_started.wait(timeout=15), "host never requested the page"
+                    # The page cannot respond until the host handles this socket.
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as wrong:
                         wrong.sendall(b"X" * 64)
                         assert wrong.recv(1) == b""
+                    site.viewer_probe_done.set()
                     if app:
                         script = profile.parent / "capture-ux.txt"
                         commands = f"shot {screenshot}\n"
@@ -95,6 +105,7 @@ def capture(binary, url, profile, verb, app=None, screenshot=None):
                 assert proof == token and kind == verb
                 return json.loads(payload) if payload else None
             finally:
+                site.viewer_probe_done.set()
                 if host.poll() is None:
                     host.terminate()
                     host.wait(timeout=15)
@@ -105,16 +116,18 @@ def main():
     app = str(pathlib.Path(sys.argv[2]).resolve()) if len(sys.argv) > 2 else None
     screenshot = pathlib.Path(sys.argv[3]).resolve() if app else None
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as site:
+        site.navigation_started = threading.Event()
+        site.viewer_probe_done = threading.Event()
         worker = threading.Thread(target=site.serve_forever)
         worker.start()
         try:
             url = f"http://127.0.0.1:{site.server_port}/"
             print(f"Fixture URL {url}", flush=True)
             with tempfile.TemporaryDirectory(prefix="farview-capture-fixture-") as root:
-                saved = capture(binary, url, pathlib.Path(root) / "save", "save", app, screenshot)
+                saved = capture(binary, url, pathlib.Path(root) / "save", "save", site, app, screenshot)
                 assert any(cookie["value"] == "synthetic" and cookie["httpOnly"] for cookie in saved["cookies"]), saved
                 assert saved["origins"] == [{"origin": url.rstrip("/"), "localStorage": [{"name": "fixture", "value": "storage"}]}], saved
-                assert capture(binary, url, pathlib.Path(root) / "cancel", "cancel", app, screenshot) is None
+                assert capture(binary, url, pathlib.Path(root) / "cancel", "cancel", site, app, screenshot) is None
                 print("Native isolated capture authenticated both channels, exported state once, and cancelled without state")
         finally:
             site.shutdown()
