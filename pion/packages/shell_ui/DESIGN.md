@@ -22,9 +22,8 @@ The shell takes its structure from Arc and its surfaces, icons and motion from t
   `View::over_all` window chrome layer so window controls and dragging keep working above modals and scrims.
 - **Address**: shows the host only; editing opens the centered command palette.
 - **On the frame** (sidebar rows, address field, favorites): translucent white washes over the tint —
-  `shell_wash` (rest), `shell_wash_hover` (hover), frosted glass + hairline rim (`shell_wash_strong`) at rest for the
-  selected tab (`shell_row_lift` shadow lifts only during drag so the clipped scroll viewport never clips shadows).
-  Inks: `lg::surface().ink`, `shell_frame_ink_secondary`, `shell_frame_ink_tertiary`.
+  `shell_wash` (rest), `shell_wash_hover` (hover), `shell_wash_strong` + `shell_row_lift` (selected). Inks:
+  `lg::surface().ink`, `shell_frame_ink_secondary`, `shell_frame_ink_tertiary`.
 - **Sidebar modes** (`sidebar_modes.pion`, `library_panel.pion`): the sidebar can switch wholesale into Create a Space
   or the Library, as Arc does. The top row stays; the tabs under it crossfade with the mode's content (a mode in over
   `MO_DIALOG_MS` with an 8pt rise, out over `MO_DIALOG_OUT_MS`; the tabs back over `MO_KEY_MS`, no rise; at once as
@@ -48,9 +47,8 @@ The shell takes its structure from Arc and its surfaces, icons and motion from t
   `TX_HEADLINE 17`, `TX_TITLE3 22`, `TX_TITLE1 28`. Weights: 400 and 500; 600 only for a panel/page title; 700 only
   for page headlines. Selection never changes weight.
 - Icon glyphs: `IC_SM 12`, `IC_MD 16`, `IC_LG 20`.
-- Radii: outer containers follow the `lg` ladder (`[28, 20, 12]` — `lg::r_overlay`, `lg::r_card`, `lg::r_block`);
-  32pt controls use pill radius `SP_16`, rows `SP_8`–`SP_10`, nested corners strictly concentric
-  (`lg::concentric(outer, pad)`).
+- Radii: rows `SP_8`, controls `SP_8`–`SP_10`, cards `SP_12`, panels from the `lg` component; nested corners
+  concentric (`lg::concentric(outer, pad)`).
 - Hit targets: at least 32pt (rows 32, icon buttons 32 x 40). A row's press area is its lit area: the whole wash presses, with no dead
   padding inside it and no overlay button stealing more than its own 32pt. Sidebar rows also take presses in the
   inset between the window edge and their wash (Fitts: slamming the pointer to the edge still lands on a row).
@@ -75,9 +73,9 @@ The shell takes its structure from Arc and its surfaces, icons and motion from t
   site uses it, unchanged (sidebar, address palette rows for open tabs / history / bookmarks, Command Bar, Site
   controls, Boosts, Library). A site's icon is the one exception to the monochrome rule (it is the site's identity).
 - One palette (`shell_palette_panel`, `shell_palette_w` / `shell_palette_left` / `shell_palette_top`, `cmd_field_row`
-  in `command_search_panel.pion`): the address palette, the Command Bar and Tab Search share the glass (`lg::r_overlay`
-  radius 28, `SP_8` rim, solid `lg::r_card` radius 20), the width and position (centered over the page column), the
-  48pt frameless field, the rows (`SP_12`+ corners, concentric) and the keycap footer. No dimming behind any of them.
+  in `command_search_panel.pion`): the address palette, the Command Bar and Tab Search share the glass (radius 20,
+  SP_6 rim, solid card), the width and position (centered over the page column), the 48pt frameless field, the
+  rows (SP_12+ corners, concentric) and the keycap footer. No dimming behind any of them.
 - One panel header (`shell_panel_header`, `shell_style.pion`): title at `TX_HEADLINE`/600 for dialogs, sheets and
   drawers, `TX_CALLOUT`/600 for popovers; an optional one-line description (never a counter); trailing controls; and
   the one close button, `shell_panel_close_btn` (32pt flat, radius 8, `row_hover` wash on hover, 0.97 press). No
@@ -118,9 +116,8 @@ Tokens and helpers live in `shell_style.pion` (`MO_*`, `shell_ease_out` / `shell
 - Judge by how often a person sees it. High-frequency acts (tab switch, Cmd+L / Cmd+T, Cmd+S, address palette, command
   bar, sidebar hover, tab close) move by opacity or a tiny scale only, at most `MO_KEY_MS` (100) when the keyboard starts
   them and 160 for the pointer, and never hold back input or content. The palette and the command bar only fade in
-  and close at once. The narrow-window sidebar drawer (Cmd+S) slides in opaque (matching `lg::liquid_drawer_node`, no
-  translucent fade over page text) with a 12pt nudge over `MO_KEY_MS` and out over `MO_POP_OUT_MS`; the History /
-  Bookmarks and Spaces drawers are occasional and keep `lg`'s drawer motion.
+  and close at once. The narrow-window sidebar drawer (Cmd+S) fades in with a 12pt slide over `MO_KEY_MS` and out over
+  `MO_POP_OUT_MS`; the History / Bookmarks and Spaces drawers are occasional and keep `lg`'s drawer motion.
 - Occasional surfaces get standard motion: dialogs `shell_dialog_reveal` (fade + 0.98 -> 1, centered, 200 in /
   100 out); popovers, toasts and the capture sheet `shell_popover_reveal` (fade + 0.97 -> 1 from the edge facing the
   trigger or the edge they are pinned to, 140 / 100); Peek 0.97 -> 1 and its scrim over 200 with the card's opacity
