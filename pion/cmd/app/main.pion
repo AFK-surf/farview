@@ -17,6 +17,7 @@ import "view"
 import "text"
 import "ui"
 import "signals"
+import "utf16"
 import "headless"
 
 let host_addr : String = "127.0.0.1"
@@ -31,13 +32,14 @@ extern "C" fn app_reap_pid(pid : Int) -> Int = "fv_app_reap_pid"
 extern "C" fn app_cleanup_split_hosts() -> Unit = "fv_app_cleanup_split_hosts"
 
 ///| What the spawned host shows its first page as before this client connects to it (FV_PREFERS_DARK, FV_DPR: the
-///| host's `media_prefs_from_env`), so the page's first load is already dark and at the display's ratio.
+///| host's `media_prefs_from_env`), so the page's first load is already dark and at the display's ratio. Read on the
+///| UI thread (the page's media is its state) and handed to the process worker that spawns the host.
 fn split_host_media_env() -> (String, String) {
   (if stage::page_media_dark() { "1" } else { "0" }, stage::page_media_scale().to_string())
 }
 
-fn spawn_split_host(port : Int, url : String) -> Int {
-  let (dark, dpr) = split_host_media_env()
+fn spawn_split_host(port : Int, url : String, media : (String, String)) -> Int {
+  let (dark, dpr) = media
   net::setenv("FV_PREFERS_DARK", dark)
   net::setenv("FV_DPR", dpr)
   let b = url.to_bytes()
@@ -367,7 +369,7 @@ struct AppState {
   mut page_ctx_can_forward : Option[signals::Signal[Bool]]
   ///| The page menu was asked for over a field or an editing host (its edit commands shown), and whether something is
   ///| selected in it.
-  mut page_ctx_edit : Option[signals::Signal[(Bool, Bool)]]
+  mut page_ctx_edit : Option[signals::Signal[(Bool, Bool, Bool, Bool)]]
   mut page_ctx_stage : Option[stage::Stage]
   mut tab_preview_open : Option[signals::Signal[Bool]]
   mut tab_preview_tab_id : Option[signals::Signal[String]]
@@ -955,6 +957,7 @@ fn build_browser_view(root : view::View) -> Unit {
     proto::normalize_chrome_theme(app_state.settings.chrome_theme)
   }
   let chrome_theme = signals::signal(init_theme)
+  chrome_theme.set_broadcast(true)
   sync_lg_theme_from_chrome(init_theme)
   let host_settings_synced = signals::signal(false)
   let site_perms_rev = signals::signal(0)
@@ -1063,7 +1066,7 @@ fn build_browser_view(root : view::View) -> Unit {
   app_state.page_ctx_y = Some(page_ctx_y)
   app_state.page_ctx_can_back = Some(page_ctx_can_back)
   app_state.page_ctx_can_forward = Some(page_ctx_can_forward)
-  app_state.page_ctx_edit = Some(signals::signal_by((false, false), fn(a : (Bool, Bool), b : (Bool, Bool)) -> Bool { a.0 == b.0 && a.1 == b.1 }))
+  app_state.page_ctx_edit = Some(signals::signal_by((false, false, false, false), same=fn(a : (Bool, Bool, Bool, Bool), b : (Bool, Bool, Bool, Bool)) -> Bool { a == b }))
   app_state.tab_preview_open = Some(tab_preview_open)
   app_state.tab_preview_tab_id = Some(tab_preview_tab_id)
   app_state.tab_preview_y = Some(tab_preview_y)
@@ -1166,9 +1169,11 @@ fn build_browser_view(root : view::View) -> Unit {
   } else if app_state.demo_tab_ctx != "" {
     shell_mark_exclusive_open(shell_ui::ExclusiveKind::Menu, "tab_ctx")
   }
-  ui::set_text_interceptor(Some(handle_ime_text))
-  ui::set_key_interceptor(Some(handle_app_key))
-  ui::set_pointer_interceptor(Some(handle_app_pointer))
+  // The app's keys, before a page, a field or a modal layer takes them (`handle_app_key`); the held modifiers as they
+  // change (a change of them alone is no key: `handle_app_modifiers`). What is typed into a page reaches the app by the
+  // page's key catcher (Stage::set_text_hook); a middle click, by the node it is on (View::on_middle).
+  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool { handle_app_key(code, mods) })
+  root.reacts(fn() -> Int { ui::key_modifiers() }, fn(mods : Int) -> Unit { handle_app_modifiers(mods) |> ignore }, at_start=false)
   if app_state.demo_find != "" {
     find_field.set(app_state.demo_find)
   }
@@ -1227,7 +1232,7 @@ fn build_browser_view(root : view::View) -> Unit {
   // macOS: the system's menu bar (the app menu and Window), so ⌘M minimizes, ⌘H hides and ⌘Q quits as in every
   // Mac app. ⌘W has no item there: it stays the app's (close the tab / the pane).
   if keys_mac {
-    ui::menu_setup(proto::mac_menu_bar_json())
+    hostapi::menu_setup(proto::mac_menu_bar_json())
   }
   // (a menu bar item chosen, a link the app was opened with: on the system's channel)
   ui::on_message(hostapi::system_channel, fn(json : String, _b : Option[Bytes]) -> Unit { on_system_said(json) })
@@ -1351,7 +1356,7 @@ fn build_browser_view(root : view::View) -> Unit {
   follow_system_appearance(root)
   // The page's fullscreen fills the window (sync_page_fullscreen); the window leaving full screen ends it.
   root.reacts(fn() -> Bool { get_stage().page_fullscreen() }, fn(on : Bool) -> Unit { sync_page_fullscreen(on) }, at_start=false)
-  root.reacts(fn() -> Bool { ui::full_screen_now() }, fn(fs : Bool) -> Unit { on_window_full_screen(fs) }, at_start=false)
+  window_full_screen_was.v = ui::full_screen()
   // Live Omnibox reactive subscriptions (Contract 4: zero dual Field, preserves Phase 1a gate & IME guard)
   root.reacts(fn() -> String { active_address_raw_url() }, fn(u : String) -> Unit {
     if !address.focused() && !omnibox_editing.untracked() {
@@ -1514,6 +1519,14 @@ fn build_browser_view(root : view::View) -> Unit {
     mru_rev,
     mru_selected,
   )
+  // (the keyboard nowhere in the window and nothing over the page: the page's again, as that comes to be; if a
+  // closing modal layer still blocks can_focus or clears focus at end-of-commit, re-apply once on the next tick)
+  root.reacts(fn() -> Int { shell_page_keys_due(true) }, fn(pane : Int) -> Unit {
+    if pane >= 0 {
+      shell_keys_back_to_page()
+      let _ = root.at_moment(root.cause_at() + 1.0, fn() -> Unit { shell_keys_back_to_page() })
+    }
+  }, at_start=false)
   pump_io_frame()
 }
 
@@ -2136,6 +2149,7 @@ fn main(w : World) -> Unit {
   let _ = ui::on_before_frame(fn() -> Unit {
     sync_page_media()
     page_fullscreen_follow_tab()
+    follow_window_full_screen()
   })
   for u in arg_links {
     open_link_from_system(u)
@@ -2573,47 +2587,7 @@ fn main(w : World) -> Unit {
             open_nav_hist(app_state.initial_nav_hist_dir, ax)
             let _ = ui::view_frame(width, height, scale, now_ms())
           }
-          if app_state.demo_tab_preview != "" {
-            let mut pick_id = app_state.demo_tab_preview
-            let sp_tabs = proto::workspace_space_tabs(app_state.workspace, app_state.workspace.active_space_id)
-            if pick_id == "first" || pick_id == "pinned" || pick_id == "1" || pick_id == "true" {
-              if sp_tabs.length() > 0 {
-                pick_id = sp_tabs[0].id
-              }
-            } else if pick_id == "media" {
-              let mut found_m = ""
-              let mut mi = 0
-              while mi < sp_tabs.length() {
-                let (pl, mu) = tab_preview_media_state(sp_tabs[mi])
-                if pl || mu {
-                  found_m = sp_tabs[mi].id
-                  break
-                }
-                mi = mi + 1
-              }
-              if found_m != "" {
-                pick_id = found_m
-              } else {
-                match app_state.workspace.media {
-                  Some(m) if m.tab_id != "" => pick_id = m.tab_id
-                  _ => if sp_tabs.length() > 0 { pick_id = sp_tabs[0].id }
-                }
-              }
-            }
-            open_tab_hover_preview(pick_id, 152.0, pinned_demo=true)
-            let _ = ui::view_frame(width, height, scale, now_ms())
-          }
-          if app_state.demo_tab_ctx != "" {
-            let mut pick_id = app_state.demo_tab_ctx
-            if pick_id == "first" || pick_id == "pinned" {
-              let sp_tabs = proto::workspace_space_tabs(app_state.workspace, app_state.workspace.active_space_id)
-              if sp_tabs.length() > 0 {
-                pick_id = sp_tabs[0].id
-              }
-            }
-            open_tab_ctx(pick_id, 148.0)
-            let _ = ui::view_frame(width, height, scale, now_ms())
-          }
+          app_offscreen_demo_tab_overlays(width, height, scale)
           if app_state.initial_zoom_popover_open {
             open_zoom_popover()
             let _ = ui::view_frame(width, height, scale, now_ms())

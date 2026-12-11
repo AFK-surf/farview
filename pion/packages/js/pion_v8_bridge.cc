@@ -175,97 +175,9 @@ typedef void (*fv_host_utf8_t)(int32_t op, int32_t a, int32_t b,
 extern "C" void fv_js_set_utf8_host(fv_host_utf8_t fn);
 extern "C" void fv_js_run_utf8(const char *src_utf8, int32_t src_len, fv_utf8_emit_t emit, void *ctx);
 
-// Minimal ABI-compatible view of PionHeader / PionString (fixed by pion_rt.h)
-// so large transient host_call strings (e.g. innerHTML batches > 992B, outside
-// pion's 1024B slab) can reuse a thread-local PionString when Pion does not
-// retain a reference.
-struct PionBridgeHeader {
-  uint32_t owner_tid;
-  uint32_t local_rc;
-  uint32_t shared_rc;
-  uint16_t type_tag;
-  uint16_t flags;
-  void *drop_fn;
-};
-static_assert(sizeof(PionBridgeHeader) == 24, "PionHeader ABI mismatch");
-
-struct PionBridgeString {
-  int64_t len;
-  char data[];
-};
-
-static constexpr uint16_t PION_BRIDGE_FLAG_NONREUSABLE = 1u | 2u | 4u; // FROZEN | IMMORTAL | SLAB
-
-static const char kScratchZeroPad[262144] = {};
-
-struct ScratchPionStr {
-  void *ptr = nullptr;
-  int32_t cap = 0;
-  bool in_use = false;
-
-  void *acquire(const char *s, int32_t slen, bool &used_scratch, bool allow_small = false) {
-    if (in_use || slen > 262144 || (!allow_small && slen <= 992)) {
-      used_scratch = false;
-      return pion_str_from_cstr(s, (int64_t)slen);
-    }
-    if (!ptr || cap < slen) {
-      if (ptr) {
-        pion_rc_dec(ptr);
-        ptr = nullptr;
-        cap = 0;
-      }
-      int32_t want = slen <= 992 ? 1024 : 32768;
-      while (want < slen && want < 262144) want <<= 1;
-      if (want < slen) want = slen;
-      // Allocate non-slab PionString of size `want` (> 992B) using BSS zero pad (zero heap temp alloc)
-      ptr = pion_str_from_cstr(kScratchZeroPad, (int64_t)want);
-      cap = want;
-    }
-    PionBridgeString *ps = reinterpret_cast<PionBridgeString *>(ptr);
-    ps->len = (int64_t)slen;
-    memcpy(ps->data, s, (size_t)slen);
-    ps->data[slen] = '\0';
-    in_use = true;
-    used_scratch = true;
-    return ptr;
-  }
-
-  void release(void *p, bool used_scratch) {
-    if (!used_scratch) {
-      pion_rc_dec(p);
-      return;
-    }
-    in_use = false;
-    PionBridgeHeader *hdr = reinterpret_cast<PionBridgeHeader *>(p) - 1;
-    // Only keep in scratch cache if strictly unshared, RC == 1, and non-slab/non-frozen.
-    if (hdr->owner_tid != 0 && hdr->local_rc == 1 && hdr->shared_rc == 0 &&
-        (hdr->flags & PION_BRIDGE_FLAG_NONREUSABLE) == 0) {
-      return;
-    }
-    // Pion retained or froze this string: detach cache and drop our own reference.
-    ptr = nullptr;
-    cap = 0;
-    pion_rc_dec(p);
-  }
-};
-
-static thread_local ScratchPionStr g_scratch_ps;
-static thread_local ScratchPionStr g_scratch_pt;
-static thread_local ScratchPionStr g_small_ps;
-static thread_local ScratchPionStr g_small_pt;
-
-static inline bool op_transient_strings(int32_t op) {
-  switch (op) {
-    case 2: case 9: case 11: case 13: case 17: case 18: case 20: case 21:
-    case 24: case 32: case 41: case 42: case 45: case 47: case 66: case 69:
-    case 70: case 77: case 79: case 81: case 90: case 92: case 103: case 110:
-    case 115: case 116: case 125: case 126:
-      return true;
-    default:
-      return false;
-  }
-}
-
+// Always allocate immutable PionStrings via pion_str_from_cstr: mutating a live
+// PionString in place breaks Pion's runtime pointer-identity caches (such as
+// PionMapHint, which invalidates only in pion_destroy).
 static void pion_host_utf8_trampoline(
     int32_t op, int32_t a, int32_t b,
     const char *s, int32_t slen, const char *t, int32_t tlen,
@@ -274,16 +186,8 @@ static void pion_host_utf8_trampoline(
     emit(ctx, "", 0);
     return;
   }
-  bool s_scratch = false, t_scratch = false;
-  bool transient = op_transient_strings(op);
-  bool s_small = transient && slen > 0 && slen <= 992;
-  bool t_small = transient && tlen > 0 && tlen <= 992;
-  void *ps = slen > 0
-      ? (s_small ? g_small_ps.acquire(s, slen, s_scratch, true) : g_scratch_ps.acquire(s, slen, s_scratch))
-      : empty_pion_str();
-  void *pt = tlen > 0
-      ? (t_small ? g_small_pt.acquire(t, tlen, t_scratch, true) : g_scratch_pt.acquire(t, tlen, t_scratch))
-      : empty_pion_str();
+  void *ps = slen > 0 ? pion_str_from_cstr(s, (int64_t)slen) : empty_pion_str();
+  void *pt = tlen > 0 ? pion_str_from_cstr(t, (int64_t)tlen) : empty_pion_str();
   void *pr = g_pion_host_fn(op, a, b, ps, pt);
   if (pr) {
     int64_t rlen = pion_str_len(pr);
@@ -293,14 +197,8 @@ static void pion_host_utf8_trampoline(
   } else {
     emit(ctx, "", 0);
   }
-  if (slen > 0) {
-    if (s_small) g_small_ps.release(ps, s_scratch);
-    else g_scratch_ps.release(ps, s_scratch);
-  }
-  if (tlen > 0) {
-    if (t_small) g_small_pt.release(pt, t_scratch);
-    else g_scratch_pt.release(pt, t_scratch);
-  }
+  if (slen > 0) pion_rc_dec(ps);
+  if (tlen > 0) pion_rc_dec(pt);
 }
 
 extern "C" {
