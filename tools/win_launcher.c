@@ -146,9 +146,32 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
       }
     }
   }
-  char fps_env[32];
-  if (GetEnvironmentVariableA("MBUI_FRAMES_MOST", fps_env, sizeof(fps_env)) == 0) {
-    SetEnvironmentVariableA("MBUI_FRAMES_MOST", "240");
+  // Invar's frame cap (INVAR_FRAMES_MOST), also under its old name: the Invar tools/deps.env pins may read only that
+  // one (drop it at the next INVAR_REV bump). The new name, set (even empty), wins; else the old one's, where it says
+  // one; else 240.
+  {
+    char *fps = NULL;
+    SetLastError(ERROR_SUCCESS);
+    DWORD need = GetEnvironmentVariableA("INVAR_FRAMES_MOST", NULL, 0);
+    const char *from = "INVAR_FRAMES_MOST";
+    int said = need > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    if (!said) {
+      need = GetEnvironmentVariableA("MBUI_FRAMES_MOST", NULL, 0);
+      from = "MBUI_FRAMES_MOST";
+      said = need > 1;  // (an old one said empty asked for the default, as before)
+    }
+    if (said && need > 0 && (fps = (char *)calloc(need, 1)) != NULL &&
+        GetEnvironmentVariableA(from, fps, need) >= need) {
+      free(fps);
+      fps = NULL;
+    }
+    // (said but not read: left as it is)
+    const char *value = said ? fps : "240";
+    if (value) {
+      SetEnvironmentVariableA("INVAR_FRAMES_MOST", value);
+      SetEnvironmentVariableA("MBUI_FRAMES_MOST", value);
+    }
+    free(fps);
   }
 
   char host_log[MAX_PATH];
