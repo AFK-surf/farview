@@ -3,6 +3,7 @@
 
 import "sqlite"
 import "fs"
+import "ioerr"
 
 extern "C" fn c_storage_getenv(name : Ptr) -> Ptr = "getenv"
 extern "C" fn c_storage_test_http_start(max_reqs : Int) -> Int = "fv_storage_test_http_start"
@@ -20,14 +21,12 @@ struct StorageState {
   mut world : Option[World]
   mut db : Option[sqlite::Db]
   mut db_dir : String
-  mut ro_tmp_seq : Int
 }
 
 let g_storage : StorageState = StorageState::{
   world: Option::None,
   db: Option::None,
   db_dir: "",
-  ro_tmp_seq: 0,
 }
 
 pub fn storage_sqlite_init(w : World) -> Unit {
@@ -111,15 +110,21 @@ let k_schema_sql : String =
 "  PRIMARY KEY (partition_key, origin, name)" +
 ");"
 
-pub fn storage_sqlite_close() -> Unit {
-  match g_storage.db {
-    Option::Some(db) => {
-      let _ = db.close()
+pub fn storage_sqlite_close_checked() -> Result[Unit, String] {
+  let res = match g_storage.db {
+    Option::Some(db) => match db.close() {
+      Result::Ok(_) => Result::Ok(())
+      Result::Err(e) => Result::Err(e.to_string())
     }
-    Option::None => ()
+    Option::None => Result::Ok(())
   }
   g_storage.db = Option::None
   g_storage.db_dir = ""
+  res
+}
+
+pub fn storage_sqlite_close() -> Unit {
+  let _ = storage_sqlite_close_checked()
 }
 
 fn ensure_db(dir : String) -> Option[sqlite::Db] {
@@ -718,38 +723,105 @@ fn sanitize_tsv_cell(s : String) -> String {
   out.to_string()
 }
 
-///| Executes a read-only SQLite query against an external database (copying safely into a temp snapshot so
-///| locked source browsers never block and source profiles are never modified).
-pub fn sqlite_query_ro_tsv(db_path : String, sql : String, max_rows~ : Int = 2000) -> Option[Array[Array[String]]] {
-  let w = match g_storage.world {
-    Option::Some(w) => w
-    Option::None => return Option::None
+let k_ro_max_db_bytes : Int64 = 134217728L // 128 MiB
+let k_ro_max_wal_bytes : Int64 = 67108864L // 64 MiB
+let k_ro_max_out_bytes : Int = 8388608 // 8 MiB
+
+fn copy_file_bounded(w : World, src : String, dst : String, max_bytes : Int64) -> Result[Bool, ioerr::IoError] {
+  let in_f = match fs::open_read(w, src) {
+    Result::Ok(f) => f
+    Result::Err(e) => return Result::Err(e)
   }
-  if db_path == "" || sql == "" {
+  let out_f = match fs::create_new(w, dst) {
+    Result::Ok(f) => f
+    Result::Err(e) => {
+      let _ = fs::close(w, in_f)
+      return Result::Err(e)
+    }
+  }
+  let mut total : Int64 = 0L
+  let mut within_limit = true
+  let mut io_fail : Option[ioerr::IoError] = Option::None
+  while true {
+    match fs::read(w, in_f, 32768) {
+      Result::Ok(fs::ReadChunk::Eof) => break
+      Result::Ok(fs::ReadChunk::Data(chunk)) => {
+        total = total + chunk.length().to_int64()
+        if total > max_bytes {
+          within_limit = false
+          break
+        }
+        match fs::write_all(w, out_f, chunk) {
+          Result::Ok(_) => ()
+          Result::Err(e) => {
+            io_fail = Option::Some(e)
+            break
+          }
+        }
+      }
+      Result::Err(e) => {
+        io_fail = Option::Some(e)
+        break
+      }
+    }
+  }
+  let _ = fs::close(w, in_f)
+  let _ = fs::close(w, out_f)
+  match io_fail {
+    Option::Some(e) => {
+      let _ = fs::remove_file(w, dst)
+      Result::Err(e)
+    }
+    Option::None => {
+      if !within_limit {
+        let _ = fs::remove_file(w, dst)
+        Result::Ok(false)
+      } else {
+        Result::Ok(true)
+      }
+    }
+  }
+}
+
+///| Pure-World bounded read-only external SQLite query (Send-safe for concurrent profile queries).
+pub fn sqlite_query_ro_tsv_world(
+  w : World,
+  db_path : String,
+  sql : String,
+  max_rows~ : Int = 2000,
+  max_db_bytes~ : Int64 = k_ro_max_db_bytes,
+  max_wal_bytes~ : Int64 = k_ro_max_wal_bytes,
+  max_out_bytes~ : Int = k_ro_max_out_bytes,
+) -> Option[Array[Array[String]]] {
+  if db_path == "" || sql == "" || max_db_bytes <= 0L || max_wal_bytes <= 0L || max_out_bytes <= 0 {
     return Option::None
   }
   let limit = if max_rows <= 0 { 2000 } else if max_rows > 10000 { 10000 } else { max_rows }
-  g_storage.ro_tmp_seq = g_storage.ro_tmp_seq + 1
-  let tmp_dir = fs::temp_dir(w)
-  let tmp_db = tmp_dir + "/fv_mig_" + storage_now_unix().to_string() + "_" + g_storage.ro_tmp_seq.to_string() + ".sqlite"
-  let tmp_wal = tmp_db + "-wal"
-  let tmp_shm = tmp_db + "-shm"
-  let mut copied = false
-  let open_target = if fs::copy_file(w, db_path, tmp_db) is Result::Ok(_) {
-    copied = true
-    let _ = fs::copy_file(w, db_path + "-wal", tmp_wal)
-    tmp_db
-  } else {
-    db_path
+  let snap_dir = match fs::create_temp_dir(w, fs::temp_dir(w), "fv_mig_") {
+    Result::Ok(d) => d
+    Result::Err(_) => return Option::None
   }
-  let db = match sqlite::Db::open_with_flags(w, open_target, sqlite::OPEN_READONLY | sqlite::OPEN_FULLMUTEX) {
+  let tmp_db = fs::join(snap_dir, "snapshot.sqlite")
+  let tmp_wal = tmp_db + "-wal"
+  match copy_file_bounded(w, db_path, tmp_db, max_db_bytes) {
+    Result::Ok(true) => ()
+    _ => {
+      let _ = fs::remove_all(w, snap_dir)
+      return Option::None
+    }
+  }
+  match copy_file_bounded(w, db_path + "-wal", tmp_wal, max_wal_bytes) {
+    Result::Ok(true) => ()
+    Result::Err(e) if ioerr::is_not_found(e) => ()
+    _ => {
+      let _ = fs::remove_all(w, snap_dir)
+      return Option::None
+    }
+  }
+  let db = match sqlite::Db::open_with_flags(w, tmp_db, sqlite::OPEN_READONLY | sqlite::OPEN_FULLMUTEX) {
     Result::Ok(d) => d
     Result::Err(_) => {
-      if copied {
-        let _ = fs::remove_file(w, tmp_db)
-        let _ = fs::remove_file(w, tmp_wal)
-        let _ = fs::remove_file(w, tmp_shm)
-      }
+      let _ = fs::remove_all(w, snap_dir)
       return Option::None
     }
   }
@@ -757,16 +829,13 @@ pub fn sqlite_query_ro_tsv(db_path : String, sql : String, max_rows~ : Int = 200
     Result::Ok(s) => s
     Result::Err(_) => {
       let _ = db.close()
-      if copied {
-        let _ = fs::remove_file(w, tmp_db)
-        let _ = fs::remove_file(w, tmp_wal)
-        let _ = fs::remove_file(w, tmp_shm)
-      }
+      let _ = fs::remove_all(w, snap_dir)
       return Option::None
     }
   }
   let ncols = st.column_count().unwrap_or(0)
   let rows : Array[Array[String]] = []
+  let mut total_out = 0
   let mut ok = true
   while rows.length() < limit {
     match st.step() {
@@ -775,9 +844,29 @@ pub fn sqlite_query_ro_tsv(db_path : String, sql : String, max_rows~ : Int = 200
         let cols : Array[String] = []
         let mut c = 0
         while c < ncols {
-          let cell = st.column_text(c).unwrap_or("")
-          cols.push(sanitize_tsv_cell(cell))
+          if c > 0 {
+            total_out = total_out + 1
+            if total_out > max_out_bytes {
+              ok = false
+              break
+            }
+          }
+          let cell = sanitize_tsv_cell(st.column_text(c).unwrap_or(""))
+          total_out = total_out + cell.to_bytes().length()
+          if total_out > max_out_bytes {
+            ok = false
+            break
+          }
+          cols.push(cell)
           c = c + 1
+        }
+        if !ok {
+          break
+        }
+        total_out = total_out + 1
+        if total_out > max_out_bytes {
+          ok = false
+          break
         }
         rows.push(cols)
       }
@@ -789,12 +878,37 @@ pub fn sqlite_query_ro_tsv(db_path : String, sql : String, max_rows~ : Int = 200
   }
   let _ = st.finalize()
   let _ = db.close()
-  if copied {
-    let _ = fs::remove_file(w, tmp_db)
-    let _ = fs::remove_file(w, tmp_wal)
-    let _ = fs::remove_file(w, tmp_shm)
-  }
+  let _ = fs::remove_all(w, snap_dir)
   if ok { Option::Some(rows) } else { Option::None }
+}
+
+///| Bounded read-only external SQLite query with explicit byte limits (also used by tests).
+pub fn sqlite_query_ro_tsv_with_limits(
+  db_path : String,
+  sql : String,
+  max_rows~ : Int = 2000,
+  max_db_bytes~ : Int64 = k_ro_max_db_bytes,
+  max_wal_bytes~ : Int64 = k_ro_max_wal_bytes,
+  max_out_bytes~ : Int = k_ro_max_out_bytes,
+) -> Option[Array[Array[String]]] {
+  match g_storage.world {
+    Option::Some(w) => sqlite_query_ro_tsv_world(
+      w,
+      db_path,
+      sql,
+      max_rows=max_rows,
+      max_db_bytes=max_db_bytes,
+      max_wal_bytes=max_wal_bytes,
+      max_out_bytes=max_out_bytes,
+    )
+    Option::None => Option::None
+  }
+}
+
+///| Executes a read-only SQLite query against an external database (copying safely into an exclusive temp
+///| snapshot directory so locked source browsers never block and source profiles are never modified).
+pub fn sqlite_query_ro_tsv(db_path : String, sql : String, max_rows~ : Int = 2000) -> Option[Array[Array[String]]] {
+  sqlite_query_ro_tsv_with_limits(db_path, sql, max_rows=max_rows)
 }
 
 ///| Dynamically inspects column names of `table` via `PRAGMA table_info(...)` so migrations adapt

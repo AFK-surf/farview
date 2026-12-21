@@ -531,3 +531,125 @@ test "MV3 Native Messaging: real 4-byte length-prefixed stdio round-trip, genera
   }
   debug_assert(nm_active_count() == 0, "all native messaging ports cleanly reaped")
 }
+
+test "Wave 6H: sqlite_query_ro_tsv exclusive temp snapshot, concurrent profiles, WAL-only records, limits & cleanup" (w : World) {
+  storage_sqlite_init(w)
+  let base = match fs::create_temp_dir(w, fs::temp_dir(w), "fv_ro_test_") {
+    Result::Ok(d) => d
+    Result::Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let p1 = fs::join(base, "profile1")
+  let p2 = fs::join(base, "profile2")
+  let _ = fs::create_dir_all(w, p1)
+  let _ = fs::create_dir_all(w, p2)
+
+  // 1. Seed two separate WAL-mode SQLite profiles (with WAL-only committed records via wal_autocheckpoint=0).
+  let db1_path = fs::join(p1, "history.sqlite")
+  let db2_path = fs::join(p2, "history.sqlite")
+  let db1 = match sqlite::Db::open(w, db1_path) {
+    Result::Ok(d) => d
+    Result::Err(e) => panic("open db1: " + e.to_string())
+  }
+  let _ = db1.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT); INSERT INTO urls VALUES (1, 'https://p1-main.example');")
+  let _ = db1.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+  let _ = db1.exec("INSERT INTO urls VALUES (2, 'https://p1-wal-only.example');")
+
+  let db2 = match sqlite::Db::open(w, db2_path) {
+    Result::Ok(d) => d
+    Result::Err(e) => panic("open db2: " + e.to_string())
+  }
+  let _ = db2.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT); INSERT INTO urls VALUES (1, 'https://p2-wal-only.example');")
+
+  // 2. Query both open WAL profiles concurrently (ensures exclusive temp dirs never collide and WAL-only rows are visible).
+  let ch : Channel[(Int, String)] = Channel::new(2)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let mut out = ""
+      match sqlite_query_ro_tsv_world(w, db1_path, "SELECT id, url FROM urls ORDER BY id") {
+        Option::Some(rows) => {
+          for r in rows {
+            out = out + r[0] + "=" + r[1] + ";"
+          }
+        }
+        Option::None => out = "NONE"
+      }
+      let _ = ch.send((1, out))
+    })
+    spawn(s, fn() -> Unit {
+      let mut out = ""
+      match sqlite_query_ro_tsv_world(w, db2_path, "SELECT id, url FROM urls ORDER BY id") {
+        Option::Some(rows) => {
+          for r in rows {
+            out = out + r[0] + "=" + r[1] + ";"
+          }
+        }
+        Option::None => out = "NONE"
+      }
+      let _ = ch.send((2, out))
+    })
+  })
+  let mut r1 = ""
+  let mut r2 = ""
+  let mut got = 0
+  while got < 2 {
+    match ch.recv() {
+      Option::Some((1, v)) => { r1 = v; got = got + 1 }
+      Option::Some((2, v)) => { r2 = v; got = got + 1 }
+      _ => break
+    }
+  }
+  debug_assert(r1 == "1=https://p1-main.example;2=https://p1-wal-only.example;", "profile 1 WAL-only record visible: " + r1)
+  debug_assert(r2 == "1=https://p2-wal-only.example;", "profile 2 WAL-only record visible: " + r2)
+
+  // 3. Enforce bounded limits: main DB cap, WAL cap, and result output byte cap must reject instead of falling back.
+  debug_assert(
+    sqlite_query_ro_tsv_with_limits(db1_path, "SELECT id, url FROM urls", max_db_bytes=16L) is Option::None,
+    "main DB over max_db_bytes must fail closed",
+  )
+  debug_assert(
+    sqlite_query_ro_tsv_with_limits(db1_path, "SELECT id, url FROM urls", max_wal_bytes=16L) is Option::None,
+    "WAL over max_wal_bytes must fail closed instead of dropping WAL records",
+  )
+  debug_assert(
+    sqlite_query_ro_tsv_with_limits(db1_path, "SELECT id, url FROM urls", max_out_bytes=10) is Option::None,
+    "output over max_out_bytes must fail closed",
+  )
+  debug_assert(
+    sqlite_query_ro_tsv(db1_path, "SELECT * FROM nonexistent_table") is Option::None,
+    "invalid SQL must return None",
+  )
+
+  // 4. WAL copy failure (e.g., -wal exists as a directory, not NotFound) must fail closed, never silently drop WAL.
+  let _ = db1.close()
+  let _ = db2.close()
+  let p3 = fs::join(base, "profile3")
+  let _ = fs::create_dir_all(w, p3)
+  let db3_path = fs::join(p3, "plain.sqlite")
+  let db3 = match sqlite::Db::open(w, db3_path) {
+    Result::Ok(d) => d
+    Result::Err(e) => panic("open db3: " + e.to_string())
+  }
+  let _ = db3.exec("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('ok');")
+  let _ = db3.close()
+  let _ = fs::create_dir_all(w, db3_path + "-wal")
+  debug_assert(
+    sqlite_query_ro_tsv(db3_path, "SELECT x FROM t") is Option::None,
+    "unreadable -wal (non-NotFound error) must fail closed",
+  )
+
+  // 5. Verify no fv_mig_* temp directories leaked in temp_dir.
+  let mut leaked = 0
+  match fs::read_dir_names_unsorted(w, fs::temp_dir(w)) {
+    Result::Ok(names) => {
+      for n in names {
+        if n.starts_with("fv_mig_") {
+          leaked = leaked + 1
+        }
+      }
+    }
+    Result::Err(_) => ()
+  }
+  debug_assert(leaked == 0, "all fv_mig_* snapshot directories cleaned up, leaked=" + leaked.to_string())
+
+  let _ = fs::remove_all(w, base)
+}
