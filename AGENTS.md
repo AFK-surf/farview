@@ -1,8 +1,9 @@
 # Farview — agent rules
 
-A 100% pure-Pion browser engine: pages run on a **host** (V8 + `curl-impersonate`), and a **client** lays them out and
-draws them with `invar` UI/Metal on the person's device. Read `README.md` for the tab/agent/frame-port protocol and env
-vars; this file holds only what you must not get wrong.
+A Pion browser engine (no MoonBit left): the portable browser core and `shell_ui` are pure Pion, while the host runtime
+and platform bridges use C/C++ FFI (V8 via `libnode`, `curl-impersonate`, and dynamically loaded FFmpeg when available).
+Pages run on a **host**, and a **client** lays them out and draws them with `invar` UI/Metal on the person's device. Read
+`README.md` for the tab/agent/frame-port protocol and env vars; this file holds only what you must not get wrong.
 
 ## Layout of the repository
 
@@ -39,7 +40,10 @@ vars; this file holds only what you must not get wrong.
 - **Never move to "host paints `Op[]` / video frames, client replays them".** The host syncs the authoritative DOM,
   stylesheets, CSSOM, iframes, selection and resources; the client runs `css` + `layout` itself and draws native `invar`
   nodes, keeping interaction state and form editing local.
-- **Pure Pion**: the repository is 100% pure Pion (49 `pion.toml` manifests across `pion/packages/` and `pion/cmd/`, plus shared packages from `AFK-surf/pion-packages`).
+- **Pion + host FFI boundary**: MoonBit is fully retired. Portable browser core packages (`html`, `css`, `layout`, `doc`,
+  `proto`, `fvpaint`, `stage`, etc.) and `shell_ui` are pure Pion; host runtime and platform bridges use C/C++ FFI (V8
+  via `libnode`, `curl-impersonate`, and dynamically loaded FFmpeg when available) across the 49 `pion.toml` manifests in
+  `pion/packages/` and `pion/cmd/` plus shared packages from `AFK-surf/pion-packages`.
 - **Cross-platform / Windows alignment**:
   - Every `pion.toml` that declares native `c_sources` must also declare `[link.windows]` (enforced by CI).
   - Socket, threading, `dlopen`, `setenv`, and filesystem shims in `native/` must include `native/win_compat.h` unconditionally (using `fv_sock_*`, `fv_win_wsa_init()`, and `#ifdef _WIN32` where Win32 APIs differ) so macOS, Linux, and Windows x64 MSVC all compile cleanly.
