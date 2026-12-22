@@ -1,0 +1,149 @@
+import "websocket"
+
+let cdp_test_upgrade : String = "GET /devtools/page/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+fn cdp_test_frame(fin : Bool, opcode : websocket::Opcode, payload : Bytes) -> Bytes {
+  websocket::encode_frame(websocket::Frame::new(fin, opcode, Some(0x10203040U), payload))
+}
+
+fn wait_cdp_upgrade(transport : CdpTransport, handle : Int, fd : Int) -> Bool {
+  let mut wire = Bytes::new(0)
+  for _ in 0..<40 {
+    debug_assert(transport.poll(handle) is None, "upgrade alone yields no complete command")
+    wire = wire.concat(client_recv_raw(fd, 10))
+    let response = wire.to_string()
+    if response.contains("\r\n\r\n") {
+      return response.contains("101 Switching Protocols")
+    }
+  }
+  false
+}
+
+fn wait_cdp_closed(transport : CdpTransport, handle : Int, fd : Int) -> Bool {
+  for _ in 0..<40 {
+    let _ = transport.poll(handle)
+    if client_recv_raw(fd, 10).length() != 0 {
+      return false
+    }
+    if cdp_client_at(handle, 0) == 0 {
+      return true
+    }
+  }
+  false
+}
+
+test "CDP strict upgrade rejects incomplete WebSocket requests" {
+  let handle = cdp_listen(0)
+  let transport = CdpTransport::new()
+  for request in [
+    "GET /devtools/page/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    "POST /devtools/page/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    "GET /devtools/page/1 HTTP/1.0\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+  ] {
+    let fd = client_connect(cdp_port(handle))
+    debug_assert(client_send_raw(fd, request.to_bytes()) > 0, "send invalid upgrade")
+    debug_assert(wait_cdp_closed(transport, handle, fd), "invalid upgrade was disconnected")
+    client_close(fd)
+  }
+  cdp_close(handle)
+}
+
+test "CDP upgrade preserves first frame and reassembles fragments with Ping/Pong" {
+  let handle = cdp_listen(0)
+  let transport = CdpTransport::new()
+  let fd = client_connect(cdp_port(handle))
+  let first = cdp_test_frame(false, websocket::Opcode::Text, "{\"id\":".to_bytes())
+  let initial = cdp_test_upgrade.to_bytes().concat(first)
+  debug_assert(client_send_raw(fd, initial) == initial.length(), "send upgrade and first fragment together")
+  debug_assert(wait_cdp_upgrade(transport, handle, fd), "upgrade succeeded")
+
+  let ping = cdp_test_frame(true, websocket::Opcode::Ping, "ping".to_bytes())
+  let last = cdp_test_frame(true, websocket::Opcode::Continuation, "7}".to_bytes())
+  let finish = ping.concat(last)
+  debug_assert(client_send_raw(fd, finish) == finish.length(), "send Ping and continuation")
+  let decoder = websocket::Decoder::new(websocket::Role::Client, 256)
+  let mut saw_command = false
+  let mut saw_pong = false
+  let mut saw_reply = false
+  for _ in 0..<40 {
+    match transport.poll(handle) {
+      Some((id, text)) => {
+        debug_assert(text == "{\"id\":7}", "fragments reassembled in order")
+        saw_command = true
+        transport.send(handle, id, "{\"value\":\"你好\"}")
+      }
+      None => ()
+    }
+    decoder.feed(client_recv_raw(fd, 10))
+    for _ in 0..<2 {
+      match decoder.next_message() {
+        Ok(Some(websocket::Message::Pong(data))) => saw_pong = data.to_string() == "ping"
+        Ok(Some(websocket::Message::Text(data))) => saw_reply = data == "{\"value\":\"你好\"}"
+        _ => ()
+      }
+    }
+    if saw_pong && saw_reply {
+      break
+    }
+  }
+  debug_assert(saw_command && saw_pong && saw_reply, "Pong and UTF-8 text sent as separate frames")
+  client_close(fd)
+  cdp_close(handle)
+}
+
+fn send_cdp_test_chunks(transport : CdpTransport, handle : Int, fd : Int, wire : Bytes) -> Option[String] {
+  let mut offset = 0
+  let mut got : Option[String] = None
+  while offset < wire.length() {
+    let end = if offset + 8192 < wire.length() { offset + 8192 } else { wire.length() }
+    debug_assert(client_send_raw(fd, wire.slice(offset, end)) == end - offset, "send frame chunk")
+    match transport.poll(handle) {
+      Some((_, text)) => got = Some(text)
+      None => ()
+    }
+    offset = end
+  }
+  got
+}
+
+test "CDP 4 MiB limit applies to the complete fragmented message" {
+  let handle = cdp_listen(0)
+  let transport = CdpTransport::new()
+  let half = Bytes::new(max_cdp_message / 2)
+  let first = cdp_test_frame(false, websocket::Opcode::Text, half)
+  for over in [false, true] {
+    let fd = client_connect(cdp_port(handle))
+    debug_assert(client_send_raw(fd, cdp_test_upgrade.to_bytes()) > 0, "send upgrade")
+    debug_assert(wait_cdp_upgrade(transport, handle, fd), "upgrade succeeded")
+    debug_assert(send_cdp_test_chunks(transport, handle, fd, first) is None, "first fragment not dispatched")
+    if over {
+      // The decoder can reject the aggregate length as soon as the second frame header arrives.
+      match websocket::encode_frame_header(true, websocket::Opcode::Continuation, half.length().to_int64() + 1L, Some(7U)) {
+        Ok(header) => {
+          debug_assert(client_send_raw(fd, header) == header.length(), "send over-limit frame header")
+          debug_assert(wait_cdp_closed(transport, handle, fd), "over-limit connection closed")
+        }
+        Err(_) => debug_assert(false, "encode continuation header")
+      }
+    } else {
+      let mut complete = send_cdp_test_chunks(transport, handle, fd, cdp_test_frame(true, websocket::Opcode::Continuation, half))
+      for _ in 0..<40 {
+        if complete is Some(_) {
+          break
+        }
+        let _ = client_recv_raw(fd, 10)
+        complete = match transport.poll(handle) {
+          Some((_, text)) => Some(text)
+          None => None
+        }
+      }
+      match complete {
+        Some(text) => debug_assert(text.length() == max_cdp_message, "4 MiB exactly is allowed")
+        None => debug_assert(false, "complete 4 MiB message missing")
+      }
+    }
+    client_close(fd)
+    let _ = transport.poll(handle)
+  }
+  cdp_close(handle)
+}

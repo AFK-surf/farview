@@ -1,0 +1,252 @@
+///| HTTP discovery and per-connection RFC 6455 decoding on the loopback transport.
+
+import "fvjson"
+import "http1"
+import "websocket"
+
+let max_cdp_message : Int = 4 * 1024 * 1024
+let max_cdp_http_head : Int = 16384
+let max_cdp_clients : Int = 16
+
+struct CdpHttp {
+  buf : Bytes
+  mut len : Int
+}
+
+enum CdpClientPhase {
+  Http(CdpHttp)
+  WebSocket(websocket::Decoder)
+}
+
+struct CdpConnection {
+  id : Int
+  mut phase : CdpClientPhase
+}
+
+struct CdpTransport {
+  clients : Array[Option[CdpConnection]]
+  read_buf : Bytes
+  frame_header : Bytes
+  http_spans : http1::HeadSpans
+  mut title : String
+  mut url : String
+}
+
+fn CdpTransport::new() -> CdpTransport {
+  let clients : Array[Option[CdpConnection]] = []
+  for _ in 0..<max_cdp_clients {
+    clients.push(None)
+  }
+  CdpTransport::{
+    clients,
+    read_buf: Bytes::new(8192),
+    frame_header: Bytes::new(14),
+    http_spans: http1::HeadSpans::new(),
+    title: "Farview",
+    url: "about:blank",
+  }
+}
+
+pub fn ws_accept_key(key : String) -> String {
+  websocket::compute_accept_key(key)
+}
+
+fn write_cdp_text(handle : Int, client : Int, head : Bytes, head_len : Int, payload : String) -> Bool {
+  let result = cdp_write(handle, client, bytes_data_ptr(head), head_len, str_data_ptr(payload), payload.length())
+  let _ = head.length() + payload.length()
+  result == 0
+}
+
+fn write_cdp_bytes(handle : Int, client : Int, payload : Bytes) -> Bool {
+  let p = bytes_data_ptr(payload)
+  let result = cdp_write(handle, client, p, payload.length(), p, 0)
+  let _ = payload.length()
+  result == 0
+}
+
+fn CdpTransport::send(self : CdpTransport, handle : Int, client : Int, payload : String) -> Unit {
+  let len = payload.length()
+  if len > max_cdp_message {
+    cdp_drop(handle, client)
+    return
+  }
+  match websocket::encode_frame_header_into(self.frame_header, 0, true, websocket::Opcode::Text, len.to_int64(), None) {
+    Ok(n) => { let _ = write_cdp_text(handle, client, self.frame_header, n, payload) }
+    Err(_) => cdp_drop(handle, client)
+  }
+}
+
+fn cdp_meta_value(value : String, fallback : String, limit : Int) -> String {
+  if value == "" {
+    return fallback
+  }
+  if value.length() <= limit {
+    return value
+  }
+  let bytes = value.to_bytes()
+  let mut end = limit
+  while (bytes[end].to_int() & 0xC0) == 0x80 {
+    end -= 1
+  }
+  value.slice(0, end)
+}
+
+fn CdpTransport::set_meta(self : CdpTransport, title : String, url : String) -> Unit {
+  self.title = cdp_meta_value(title, "Farview", 255)
+  self.url = cdp_meta_value(url, "about:blank", 1023)
+}
+
+fn CdpTransport::discovery(self : CdpTransport, port : Int, path : String) -> (Int, String, String) {
+  let endpoint = "ws://127.0.0.1:" + port.to_string()
+  if path == "/json/version" {
+    (200, "OK", "{\"Browser\":\"Farview/1.0 (Chrome/131.0.0.0)\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"Mozilla/5.0 Farview/1.0\",\"V8-Version\":\"13.1\",\"webSocketDebuggerUrl\":\"" + endpoint + "/devtools/browser/farview\"}")
+  } else if path == "/json/list" || path == "/json" {
+    (200, "OK", "[{\"description\":\"\",\"devtoolsFrontendUrl\":\"\",\"id\":\"page-1\",\"title\":" + fvjson::quote(self.title) +
+      ",\"type\":\"page\",\"url\":" + fvjson::quote(self.url) + ",\"webSocketDebuggerUrl\":\"" + endpoint + "/devtools/page/1\"}]")
+  } else {
+    (404, "Not Found", "{\"error\":\"Not Found\"}")
+  }
+}
+
+fn CdpTransport::feed_http(self : CdpTransport, handle : Int, conn : CdpConnection, http : CdpHttp, n : Int) -> Bool {
+  let chunk = self.read_buf
+  let copied = if n < max_cdp_http_head - http.len { n } else { max_cdp_http_head - http.len }
+  chunk.blit_to(http.buf, 0, http.len, copied)
+  http.len += copied
+  let spans = self.http_spans
+  let end = match http1::parse_request_spans(http.buf, 0, http.len, http1::Limits::default(), spans) {
+    Ok(http1::ParseStatus::Partial) => return http.len < max_cdp_http_head
+    Ok(http1::ParseStatus::Complete(_, end)) => end
+    Err(_) => return false
+  }
+  let upgrade = spans.find_header(http.buf, "upgrade") >= 0 ||
+  spans.find_header(http.buf, "sec-websocket-key") >= 0 ||
+  spans.find_header(http.buf, "sec-websocket-version") >= 0
+  if upgrade {
+    match spans.framing() {
+      http1::Framing::None | http1::Framing::ContentLength(0L) => ()
+      _ => return false
+    }
+    let request = match websocket::parse_client_handshake(http.buf.slice(0, end).to_string()) {
+      Ok(request) => request
+      Err(_) => return false
+    }
+    let response = websocket::build_server_handshake(request.key, None)
+    if response == "" || !write_cdp_bytes(handle, conn.id, response.to_bytes()) {
+      return false
+    }
+    let decoder = websocket::Decoder::new(websocket::Role::Server, max_cdp_message)
+    conn.phase = CdpClientPhase::WebSocket(decoder)
+    if end < http.len {
+      decoder.feed(http.buf.slice(end, http.len))
+    }
+    if copied < n {
+      let remaining = Bytes::new(n - copied)
+      chunk.blit_to(remaining, copied, 0, n - copied)
+      decoder.feed(remaining)
+    }
+    return true
+  }
+  let (m0, m1) = spans.method_range()
+  if http.buf.slice(m0, m1).to_string() != "GET" {
+    return false
+  }
+  let (p0, p1) = spans.path_range()
+  let (status, reason, body) = self.discovery(cdp_port(handle), http.buf.slice(p0, p1).to_string())
+  let headers = [
+    http1::Header::new("Content-Type", "application/json; charset=UTF-8"),
+    http1::Header::new("Content-Length", body.length().to_string()),
+    http1::Header::new("Connection", "close"),
+  ]
+  match http1::encode_response(http1::Version::Http11, status, reason, headers) {
+    Ok(head) => { let _ = write_cdp_text(handle, conn.id, head, head.length(), body) }
+    Err(_) => ()
+  }
+  false
+}
+
+fn CdpTransport::read_client(self : CdpTransport, handle : Int, conn : CdpConnection) -> Option[String] {
+  let buf = self.read_buf
+  // Bound the work per client on one poll while checking message limits after each read.
+  for _ in 0..<32 {
+    match conn.phase {
+      CdpClientPhase::WebSocket(decoder) =>
+      match decoder.next_message() {
+        Ok(Some(websocket::Message::Text(text))) => return Some(text)
+        Ok(Some(websocket::Message::Binary(data))) => return Some(data.to_string())
+        Ok(Some(websocket::Message::Ping(data))) => {
+          let pong = websocket::encode_message(websocket::Message::Pong(data), None)
+          if !write_cdp_bytes(handle, conn.id, pong) {
+            return None
+          }
+          continue
+        }
+        Ok(Some(websocket::Message::Pong(_))) => continue
+        Ok(Some(websocket::Message::Close(close))) => {
+          let _ = write_cdp_bytes(handle, conn.id, websocket::encode_message(websocket::Message::Close(close), None))
+          cdp_drop(handle, conn.id)
+          return None
+        }
+        Err(_) => {
+          cdp_drop(handle, conn.id)
+          return None
+        }
+        Ok(None) => ()
+      }
+      CdpClientPhase::Http(_) => ()
+    }
+    let n = cdp_recv(handle, conn.id, bytes_data_ptr(buf), buf.length())
+    if n <= 0 {
+      return None
+    }
+    match conn.phase {
+      CdpClientPhase::Http(http) =>
+      if !self.feed_http(handle, conn, http, n) {
+        cdp_drop(handle, conn.id)
+        return None
+      }
+      CdpClientPhase::WebSocket(decoder) => {
+        // The decoder owns queued bytes, while read_buf is reused for the next recv.
+        let chunk = Bytes::new(n)
+        buf.blit_to(chunk, 0, 0, n)
+        decoder.feed(chunk)
+      }
+    }
+  }
+  None
+}
+
+fn CdpTransport::poll(self : CdpTransport, handle : Int) -> Option[(Int, String)] {
+  cdp_accept(handle)
+  for slot in 0..<max_cdp_clients {
+    let id = cdp_client_at(handle, slot)
+    if id == 0 {
+      self.clients[slot] = None
+      continue
+    }
+    let conn = match self.clients[slot] {
+      Some(conn) if conn.id == id => conn
+      _ => {
+        let phase = CdpClientPhase::Http(CdpHttp::{ buf: Bytes::new(max_cdp_http_head), len: 0 })
+        let conn = CdpConnection::{ id, phase }
+        self.clients[slot] = Some(conn)
+        conn
+      }
+    }
+    let message = self.read_client(handle, conn)
+    if cdp_client_at(handle, slot) == 0 {
+      self.clients[slot] = None
+    }
+    match message {
+      Some(text) if text != "" => return Some((id, text))
+      _ => ()
+    }
+  }
+  None
+}
+
+fn CdpTransport::clear(self : CdpTransport) -> Unit {
+  for slot in 0..<max_cdp_clients {
+    self.clients[slot] = None
+  }
+}
