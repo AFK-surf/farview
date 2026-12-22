@@ -6,7 +6,7 @@
 #   - metacall/libnode v24.10.0 (libnode.dll + filtered V8/Node/UV import lib) + Node.js v24.10.0 headers & LICENSE
 param(
   [switch]$Force,
-  [ValidateSet('invar', 'packages', 'curl', 'node')]
+  [ValidateSet('invar', 'packages', 'native', 'curl', 'node')]
   [string]$Lane
 )
 $ErrorActionPreference = 'Stop'
@@ -83,6 +83,7 @@ if (-not $Lane) {
   $missing = @()
   if (-not ((Test-GitDep 'deps/invar' $depsEnv['INVAR_REV']) -and
             (-not $Force -and (Test-Path "$wv2Dir/build/native/x64/WebView2LoaderStatic.lib") -and (Test-Path "$wv2Dir/build/native/include/WebView2.h")))) { $missing += 'invar' }
+  if (-not (Test-GitDep 'deps/pion-native' $depsEnv['PION_NATIVE_REV'])) { $missing += 'native' }
   if (-not (Test-GitDep 'deps/pion-packages' $depsEnv['PION_PACKAGES_REV'])) { $missing += 'packages' }
   if (-not (-not $Force -and (Test-Path "$ciDir/lib/libcurl-impersonate.lib") -and (Test-Path "$ciDir/LICENSE") -and (Test-Path $ciVersionFile) -and ((Get-Content $ciVersionFile -Raw).Trim() -eq $ciStamp))) { $missing += 'curl' }
   if (-not (-not $Force -and (Test-Path "$nodeDir/lib/libnode.dll") -and (Test-Path "$nodeDir/lib/libnode.lib") -and (Test-Path "$nodeDir/include/node/v8.h") -and (Test-Path "$nodeDir/LICENSE") -and (Test-Path $nodeVersionFile) -and ((Get-Content $nodeVersionFile -Raw).Trim() -eq $nodeStamp))) { $missing += 'node' }
@@ -113,6 +114,10 @@ if (-not $Lane) {
   New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 
   try {
+    if ($Lane -eq 'native') {
+      Sync-GitDep 'https://github.com/AFK-surf/pion-native.git' $depsEnv['PION_NATIVE_REV'] 'deps/pion-native' 'pion-native'
+      return
+    }
     if ($Lane -eq 'packages') {
       Sync-GitDep 'https://github.com/AFK-surf/pion-packages.git' $depsEnv['PION_PACKAGES_REV'] 'deps/pion-packages' 'pion-packages'
       return
