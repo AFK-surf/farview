@@ -46,24 +46,7 @@ int32_t fv_clipboard_read(const char *mime, void *out_buf, int32_t cap);
 int32_t fv_clipboard_types(char *out_buf, int32_t cap);
 
 /* ============================================================================
- * 2. System Proxy Auto-Detection & Bypass Rules
- *    (Env HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY + macOS CFNetwork dlopen).
- * ============================================================================ */
-
-/* Returns 1 if `host` matches a single bypass rule (exact, localhost, *.local,
- * .suffix, IPv4/IPv6 CIDR including macOS short-form e.g. 169.254/16, or *). */
-int32_t fv_proxy_host_matches_bypass(const char *host, const char *rule);
-
-/* Returns 1 if the URL's host matches any comma-separated rule in `no_proxy_list`. */
-int32_t fv_proxy_url_is_bypassed(const char *url, const char *no_proxy_list);
-
-/* Resolve proxy URI for `url` into `out_proxy_buf` (e.g. "http://127.0.0.1:7890"
- * or "socks5h://127.0.0.1:1080"). Writes "" and returns 0 for direct connection.
- * Returns length written (> 0) when a proxy applies, 0 for direct, < 0 on error. */
-int32_t fv_system_proxy_for_url(const char *url, char *out_proxy_buf, int32_t cap);
-
-/* ============================================================================
- * 3. Credential / Cookie Vault Encryption (AES-256-GCM via BoringSSL +
+ * 2. Credential / Cookie Vault Encryption (AES-256-GCM via BoringSSL +
  *    macOS Keychain via dlopen Security.framework).
  * ============================================================================ */
 

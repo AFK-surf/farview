@@ -1,8 +1,7 @@
 // Farview OS-level platform integration layer:
 //   1. Rich multi-format clipboard (macOS NSPasteboard via dlopen AppKit + ObjC runtime;
 //      FV_CLIPBOARD_MEM=1 / Linux in-process fallback).
-//   2. System proxy auto-detection & bypass rules (env vars + macOS CFNetwork dlopen).
-//   3. Credential/cookie AES-256-GCM vault (BoringSSL from libcurl-impersonate) +
+//   2. Credential/cookie AES-256-GCM vault (BoringSSL from libcurl-impersonate) +
 //      macOS Keychain via dlopen Security.framework (with FV_VAULT_TEST_KEY headless mode).
 // Pure C, zero .m sources, zero new hard-linked frameworks, 0 warnings under -Wall -Wextra.
 
@@ -12,7 +11,6 @@
 
 #include "os_platform.h"
 
-#include <ctype.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,7 +22,6 @@
 #ifdef _WIN32
 #include "../win_compat.h"
 #else
-#include <arpa/inet.h>
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -737,310 +734,39 @@ int32_t fv_clipboard_types(char *out_buf, int32_t cap) {
 }
 
 /* ============================================================================
- * Part 2: System Proxy Auto-Detection & Bypass Rules
+ * Part 2: AES-256-GCM Credential Vault (BoringSSL) + macOS Keychain (dlopen)
  * ============================================================================ */
-
-static int parse_ipv4_short(const char *s, uint32_t *out_addr) {
-  /* Supports full a.b.c.d and macOS short-form a.b or a.b.c or a (for CIDR e.g. 169.254/16). */
-  unsigned int octets[4] = {0, 0, 0, 0};
-  int count = 0;
-  const char *p = s;
-  if (!*p) return 0;
-  while (*p && count < 4) {
-    if (!isdigit((unsigned char)*p)) return 0;
-    unsigned int val = 0;
-    int digits = 0;
-    while (isdigit((unsigned char)*p)) {
-      val = val * 10u + (unsigned int)(*p - '0');
-      if (val > 255u) return 0;
-      digits++;
-      p++;
-    }
-    if (digits == 0) return 0;
-    octets[count++] = val;
-    if (*p == '.') {
-      p++;
-      if (!*p) return 0;
-    } else if (*p != '\0') {
-      return 0;
-    }
-  }
-  if (*p != '\0' || count == 0) return 0;
-  *out_addr = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
-  return 1;
-}
-
-static int parse_ipv4_full(const char *s, uint32_t *out_addr) {
-  struct in_addr a;
-  if (inet_pton(AF_INET, s, &a) != 1) return 0;
-  *out_addr = ntohl(a.s_addr);
-  return 1;
-}
-
-static int match_cidr_rule(const char *host, const char *rule) {
-  const char *slash = strchr(rule, '/');
-  if (!slash) return 0;
-  char net_buf[128];
-  size_t net_len = (size_t)(slash - rule);
-  if (net_len == 0 || net_len >= sizeof(net_buf)) return 0;
-  memcpy(net_buf, rule, net_len);
-  net_buf[net_len] = '\0';
-
-  const char *p = slash + 1;
-  if (!*p) return 0;
-  int prefix = 0;
-  while (*p) {
-    if (!isdigit((unsigned char)*p)) return 0;
-    prefix = prefix * 10 + (*p - '0');
-    if (prefix > 128) return 0;
-    p++;
-  }
-
-  /* IPv6 CIDR */
-  if (strchr(net_buf, ':') != NULL) {
-    struct in6_addr h6, n6;
-    if (inet_pton(AF_INET6, host, &h6) != 1) return 0;
-    if (inet_pton(AF_INET6, net_buf, &n6) != 1) return 0;
-    if (prefix > 128) return 0;
-    int full_bytes = prefix / 8;
-    int rem_bits = prefix % 8;
-    if (full_bytes > 0 && memcmp(h6.s6_addr, n6.s6_addr, (size_t)full_bytes) != 0) return 0;
-    if (rem_bits > 0) {
-      uint8_t mask = (uint8_t)(0xFFu << (8 - rem_bits));
-      if ((h6.s6_addr[full_bytes] & mask) != (n6.s6_addr[full_bytes] & mask)) return 0;
-    }
-    return 1;
-  }
-
-  /* IPv4 CIDR (including macOS shorthand like 169.254/16) */
-  if (prefix > 32) return 0;
-  uint32_t h4 = 0, n4 = 0;
-  if (!parse_ipv4_full(host, &h4)) return 0;
-  if (!parse_ipv4_short(net_buf, &n4)) return 0;
-  if (prefix == 0) return 1;
-  uint32_t mask = 0xFFFFFFFFu << (32 - prefix);
-  return (h4 & mask) == (n4 & mask);
-}
-
-int32_t fv_proxy_host_matches_bypass(const char *host, const char *rule) {
-  if (!host || !host[0] || !rule) return 0;
-
-  /* Trim whitespace on rule */
-  while (*rule && isspace((unsigned char)*rule)) rule++;
-  size_t rlen = strlen(rule);
-  while (rlen > 0 && isspace((unsigned char)rule[rlen - 1])) rlen--;
-  if (rlen == 0) return 0;
-
-  char rbuf[256];
-  if (rlen >= sizeof(rbuf)) return 0;
-  memcpy(rbuf, rule, rlen);
-  rbuf[rlen] = '\0';
-
-  /* Strip brackets on host if IPv6 literal */
-  char hbuf[256];
-  size_t hlen = strlen(host);
-  if (hlen >= sizeof(hbuf)) return 0;
-  if (hlen >= 2 && host[0] == '[' && host[hlen - 1] == ']') {
-    memcpy(hbuf, host + 1, hlen - 2);
-    hbuf[hlen - 2] = '\0';
-    hlen -= 2;
-  } else {
-    memcpy(hbuf, host, hlen + 1);
-  }
-
-  /* Strip brackets on rule if IPv6 literal like [::1] */
-  if (rlen >= 2 && rbuf[0] == '[' && rbuf[rlen - 1] == ']') {
-    memmove(rbuf, rbuf + 1, rlen - 2);
-    rbuf[rlen - 2] = '\0';
-    rlen -= 2;
-  }
-
-  if (strcmp(rbuf, "*") == 0) return 1;
-
-  if (ascii_casecmp(rbuf, "<local>") == 0) {
-    return (strchr(hbuf, '.') == NULL && strchr(hbuf, ':') == NULL) ? 1 : 0;
-  }
-
-  /* CIDR rule */
-  if (strchr(rbuf, '/') != NULL) {
-    return match_cidr_rule(hbuf, rbuf) ? 1 : 0;
-  }
-
-  /* Strip optional :port from non-IPv6 rule (e.g. localhost:8080) */
-  char *colon = strchr(rbuf, ':');
-  if (colon && strchr(colon + 1, ':') == NULL) {
-    *colon = '\0';
-    rlen = strlen(rbuf);
-  }
-
-  /* Exact match */
-  if (ascii_casecmp(hbuf, rbuf) == 0) return 1;
-
-  /* Wildcard prefix: *.example.com or .example.com */
-  const char *suffix = NULL;
-  int match_bare = 0;
-  if (rlen >= 2 && rbuf[0] == '*' && rbuf[1] == '.') {
-    suffix = rbuf + 1; /* ".example.com" */
-    match_bare = 0;
-  } else if (rlen >= 2 && rbuf[0] == '.') {
-    suffix = rbuf; /* ".example.com" */
-    match_bare = 1;
-  }
-  if (suffix) {
-    size_t slen = strlen(suffix);
-    if (hlen > slen && ascii_casecmp(hbuf + (hlen - slen), suffix) == 0) return 1;
-    if (match_bare && ascii_casecmp(hbuf, suffix + 1) == 0) return 1;
-    return 0;
-  }
-
-  /* Suffix match for bare domain rule in NO_PROXY (e.g. "example.com" matches "sub.example.com") */
-  if (hlen > rlen && hbuf[hlen - rlen - 1] == '.' && ascii_casecmp(hbuf + (hlen - rlen), rbuf) == 0) {
-    return 1;
-  }
-
-  return 0;
-}
-
-static int extract_url_scheme_and_host(const char *url,
-                                       char *scheme_out, size_t scheme_cap,
-                                       char *host_out, size_t host_cap) {
-  if (!url || !url[0]) return 0;
-  const char *sep = strstr(url, "://");
-  if (!sep) return 0;
-  size_t slen = (size_t)(sep - url);
-  if (slen == 0 || slen >= scheme_cap) return 0;
-  for (size_t i = 0; i < slen; i++) {
-    scheme_out[i] = (char)ascii_lower_ch((unsigned char)url[i]);
-  }
-  scheme_out[slen] = '\0';
-
-  const char *auth = sep + 3;
-  const char *end = auth;
-  while (*end && *end != '/' && *end != '?' && *end != '#') end++;
-
-  /* Skip userinfo if present */
-  const char *at = NULL;
-  for (const char *p = auth; p < end; p++) {
-    if (*p == '@') at = p;
-  }
-  const char *hstart = at ? (at + 1) : auth;
-  const char *hend = end;
-  if (hstart >= hend) return 0;
-
-  if (*hstart == '[') {
-    const char *rb = memchr(hstart, ']', (size_t)(hend - hstart));
-    if (!rb) return 0;
-    hstart++;
-    hend = rb;
-  } else {
-    const char *colon = memchr(hstart, ':', (size_t)(hend - hstart));
-    if (colon) hend = colon;
-  }
-
-  size_t hlen = (size_t)(hend - hstart);
-  if (hlen == 0 || hlen >= host_cap) return 0;
-  memcpy(host_out, hstart, hlen);
-  host_out[hlen] = '\0';
-  return 1;
-}
-
-int32_t fv_proxy_url_is_bypassed(const char *url, const char *no_proxy_list) {
-  if (!url || !no_proxy_list || !no_proxy_list[0]) return 0;
-  char scheme[32], host[256];
-  if (!extract_url_scheme_and_host(url, scheme, sizeof(scheme), host, sizeof(host))) return 0;
-
-  const char *p = no_proxy_list;
-  while (*p) {
-    const char *comma = strchr(p, ',');
-    size_t len = comma ? (size_t)(comma - p) : strlen(p);
-    if (len > 0 && len < 256) {
-      char rule[256];
-      memcpy(rule, p, len);
-      rule[len] = '\0';
-      if (fv_proxy_host_matches_bypass(host, rule)) return 1;
-    }
-    if (!comma) break;
-    p = comma + 1;
-  }
-  return 0;
-}
-
-static int32_t write_proxy_uri(const char *raw, char *out, int32_t cap) {
-  if (!raw || !raw[0]) {
-    if (out && cap > 0) out[0] = '\0';
-    return 0;
-  }
-  while (*raw && isspace((unsigned char)*raw)) raw++;
-  size_t len = strlen(raw);
-  while (len > 0 && isspace((unsigned char)raw[len - 1])) len--;
-  if (len == 0) {
-    if (out && cap > 0) out[0] = '\0';
-    return 0;
-  }
-  int has_scheme = 0;
-  for (size_t i = 0; i + 2 < len; i++) {
-    if (raw[i] == ':' && raw[i + 1] == '/' && raw[i + 2] == '/') {
-      has_scheme = 1;
-      break;
-    }
-  }
-  int written;
-  if (has_scheme) {
-    written = snprintf(out, (size_t)cap, "%.*s", (int)len, raw);
-  } else {
-    written = snprintf(out, (size_t)cap, "http://%.*s", (int)len, raw);
-  }
-  if (written < 0) return -1;
-  if (written >= cap) return cap - 1;
-  return (int32_t)written;
-}
 
 #ifdef __APPLE__
 
 typedef const void *FvCFTypeRef;
 typedef const void *FvCFStringRef;
 typedef const void *FvCFDictionaryRef;
-typedef const void *FvCFArrayRef;
-typedef const void *FvCFNumberRef;
 typedef const void *FvCFDataRef;
 typedef long FvCFIndex;
 
 #define FV_CF_STR_UTF8  0x08000100u
-#define FV_CF_NUM_SINT32 3
 
 typedef struct {
   int initialized;
   int cf_ok;
-  int cfn_ok;
   int sec_ok;
   void *h_cf;
-  void *h_cfn;
   void *h_sec;
 
   /* CoreFoundation */
   FvCFStringRef (*CFStringCreateWithCString)(const void *alloc, const char *cStr, uint32_t encoding);
-  bool (*CFStringGetCString)(FvCFStringRef str, char *buf, FvCFIndex bufSize, uint32_t encoding);
-  const void *(*CFDictionaryGetValue)(FvCFDictionaryRef dict, const void *key);
   FvCFDictionaryRef (*CFDictionaryCreate)(const void *alloc, const void **keys, const void **values,
                                           FvCFIndex numValues, const void *keyCallBacks, const void *valCallBacks);
-  FvCFIndex (*CFArrayGetCount)(FvCFArrayRef arr);
-  const void *(*CFArrayGetValueAtIndex)(FvCFArrayRef arr, FvCFIndex idx);
-  bool (*CFNumberGetValue)(FvCFNumberRef num, int type, void *valuePtr);
   FvCFDataRef (*CFDataCreate)(const void *alloc, const uint8_t *bytes, FvCFIndex length);
   FvCFIndex (*CFDataGetLength)(FvCFDataRef data);
   const uint8_t *(*CFDataGetBytePtr)(FvCFDataRef data);
   unsigned long (*CFGetTypeID)(FvCFTypeRef cf);
-  unsigned long (*CFStringGetTypeID)(void);
-  unsigned long (*CFNumberGetTypeID)(void);
-  unsigned long (*CFArrayGetTypeID)(void);
   unsigned long (*CFDataGetTypeID)(void);
   void (*CFRelease)(FvCFTypeRef cf);
   const void *kCFTypeDictionaryKeyCallBacks;
   const void *kCFTypeDictionaryValueCallBacks;
   FvCFTypeRef kCFBooleanTrue;
-
-  /* CFNetwork */
-  FvCFDictionaryRef (*CFNetworkCopySystemProxySettings)(void);
 
   /* Security.framework Keychain */
   int32_t (*SecItemCopyMatching)(FvCFDictionaryRef query, FvCFTypeRef *result);
@@ -1075,43 +801,22 @@ static void load_apple_sys_api(void) {
   if (g_sys.h_cf) {
     g_sys.CFStringCreateWithCString =
         (FvCFStringRef (*)(const void *, const char *, uint32_t))dlsym(g_sys.h_cf, "CFStringCreateWithCString");
-    g_sys.CFStringGetCString =
-        (bool (*)(FvCFStringRef, char *, FvCFIndex, uint32_t))dlsym(g_sys.h_cf, "CFStringGetCString");
-    g_sys.CFDictionaryGetValue =
-        (const void *(*)(FvCFDictionaryRef, const void *))dlsym(g_sys.h_cf, "CFDictionaryGetValue");
     g_sys.CFDictionaryCreate =
         (FvCFDictionaryRef (*)(const void *, const void **, const void **, FvCFIndex, const void *, const void *))
             dlsym(g_sys.h_cf, "CFDictionaryCreate");
-    g_sys.CFArrayGetCount = (FvCFIndex (*)(FvCFArrayRef))dlsym(g_sys.h_cf, "CFArrayGetCount");
-    g_sys.CFArrayGetValueAtIndex =
-        (const void *(*)(FvCFArrayRef, FvCFIndex))dlsym(g_sys.h_cf, "CFArrayGetValueAtIndex");
-    g_sys.CFNumberGetValue = (bool (*)(FvCFNumberRef, int, void *))dlsym(g_sys.h_cf, "CFNumberGetValue");
     g_sys.CFDataCreate = (FvCFDataRef (*)(const void *, const uint8_t *, FvCFIndex))dlsym(g_sys.h_cf, "CFDataCreate");
     g_sys.CFDataGetLength = (FvCFIndex (*)(FvCFDataRef))dlsym(g_sys.h_cf, "CFDataGetLength");
     g_sys.CFDataGetBytePtr = (const uint8_t *(*)(FvCFDataRef))dlsym(g_sys.h_cf, "CFDataGetBytePtr");
     g_sys.CFGetTypeID = (unsigned long (*)(FvCFTypeRef))dlsym(g_sys.h_cf, "CFGetTypeID");
-    g_sys.CFStringGetTypeID = (unsigned long (*)(void))dlsym(g_sys.h_cf, "CFStringGetTypeID");
-    g_sys.CFNumberGetTypeID = (unsigned long (*)(void))dlsym(g_sys.h_cf, "CFNumberGetTypeID");
-    g_sys.CFArrayGetTypeID = (unsigned long (*)(void))dlsym(g_sys.h_cf, "CFArrayGetTypeID");
     g_sys.CFDataGetTypeID = (unsigned long (*)(void))dlsym(g_sys.h_cf, "CFDataGetTypeID");
     g_sys.CFRelease = (void (*)(FvCFTypeRef))dlsym(g_sys.h_cf, "CFRelease");
     g_sys.kCFTypeDictionaryKeyCallBacks = dlsym(g_sys.h_cf, "kCFTypeDictionaryKeyCallBacks");
     g_sys.kCFTypeDictionaryValueCallBacks = dlsym(g_sys.h_cf, "kCFTypeDictionaryValueCallBacks");
     g_sys.kCFBooleanTrue = dlsym_cf_const(g_sys.h_cf, "kCFBooleanTrue");
 
-    if (g_sys.CFStringCreateWithCString && g_sys.CFStringGetCString && g_sys.CFDictionaryGetValue &&
-        g_sys.CFArrayGetCount && g_sys.CFArrayGetValueAtIndex && g_sys.CFNumberGetValue &&
-        g_sys.CFGetTypeID && g_sys.CFStringGetTypeID && g_sys.CFNumberGetTypeID &&
-        g_sys.CFArrayGetTypeID && g_sys.CFRelease) {
+    if (g_sys.CFStringCreateWithCString && g_sys.CFGetTypeID && g_sys.CFRelease) {
       g_sys.cf_ok = 1;
     }
-  }
-
-  g_sys.h_cfn = dlopen("/System/Library/Frameworks/CFNetwork.framework/CFNetwork", RTLD_LAZY | RTLD_LOCAL);
-  if (g_sys.cf_ok && g_sys.h_cfn) {
-    g_sys.CFNetworkCopySystemProxySettings =
-        (FvCFDictionaryRef (*)(void))dlsym(g_sys.h_cfn, "CFNetworkCopySystemProxySettings");
-    if (g_sys.CFNetworkCopySystemProxySettings) g_sys.cfn_ok = 1;
   }
 
   g_sys.h_sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY | RTLD_LOCAL);
@@ -1138,298 +843,7 @@ static void load_apple_sys_api(void) {
   }
   pthread_mutex_unlock(&g_sys_mu);
 }
-
-static int cf_dict_get_int(FvCFDictionaryRef dict, const char *key_cstr, int32_t *out_val) {
-  FvCFStringRef k = g_sys.CFStringCreateWithCString(NULL, key_cstr, FV_CF_STR_UTF8);
-  if (!k) return 0;
-  FvCFTypeRef v = g_sys.CFDictionaryGetValue(dict, k);
-  g_sys.CFRelease(k);
-  if (!v || g_sys.CFGetTypeID(v) != g_sys.CFNumberGetTypeID()) return 0;
-  return g_sys.CFNumberGetValue(v, FV_CF_NUM_SINT32, out_val) ? 1 : 0;
-}
-
-static int cf_dict_get_str(FvCFDictionaryRef dict, const char *key_cstr, char *buf, size_t cap) {
-  FvCFStringRef k = g_sys.CFStringCreateWithCString(NULL, key_cstr, FV_CF_STR_UTF8);
-  if (!k) return 0;
-  FvCFTypeRef v = g_sys.CFDictionaryGetValue(dict, k);
-  g_sys.CFRelease(k);
-  if (!v || g_sys.CFGetTypeID(v) != g_sys.CFStringGetTypeID()) return 0;
-  return g_sys.CFStringGetCString(v, buf, (FvCFIndex)cap, FV_CF_STR_UTF8) ? 1 : 0;
-}
-
-static int32_t macos_system_proxy_for_host(const char *scheme, const char *host,
-                                           char *out_buf, int32_t cap) {
-  load_apple_sys_api();
-  if (!g_sys.cfn_ok) return 0;
-  FvCFDictionaryRef dict = g_sys.CFNetworkCopySystemProxySettings();
-  if (!dict) return 0;
-
-  /* Check ExcludeSimpleHostnames */
-  int32_t exclude_simple = 0;
-  if (cf_dict_get_int(dict, "ExcludeSimpleHostnames", &exclude_simple) && exclude_simple) {
-    if (strchr(host, '.') == NULL && strchr(host, ':') == NULL) {
-      g_sys.CFRelease(dict);
-      return 0;
-    }
-  }
-
-  /* Check ExceptionsList */
-  FvCFStringRef exc_key = g_sys.CFStringCreateWithCString(NULL, "ExceptionsList", FV_CF_STR_UTF8);
-  if (exc_key) {
-    FvCFTypeRef exc = g_sys.CFDictionaryGetValue(dict, exc_key);
-    g_sys.CFRelease(exc_key);
-    if (exc && g_sys.CFGetTypeID(exc) == g_sys.CFArrayGetTypeID()) {
-      FvCFIndex n = g_sys.CFArrayGetCount(exc);
-      for (FvCFIndex i = 0; i < n; i++) {
-        FvCFTypeRef item = g_sys.CFArrayGetValueAtIndex(exc, i);
-        if (item && g_sys.CFGetTypeID(item) == g_sys.CFStringGetTypeID()) {
-          char rule[256];
-          if (g_sys.CFStringGetCString(item, rule, (FvCFIndex)sizeof(rule), FV_CF_STR_UTF8)) {
-            if (fv_proxy_host_matches_bypass(host, rule)) {
-              g_sys.CFRelease(dict);
-              return 0;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  int is_https = (strcmp(scheme, "https") == 0 || strcmp(scheme, "wss") == 0);
-  int is_http = (strcmp(scheme, "http") == 0 || strcmp(scheme, "ws") == 0);
-  int32_t enable = 0, port = 0;
-  char proxy_host[256];
-  int32_t written = 0;
-
-  if (is_https && cf_dict_get_int(dict, "HTTPSEnable", &enable) && enable &&
-      cf_dict_get_str(dict, "HTTPSProxy", proxy_host, sizeof(proxy_host)) && proxy_host[0]) {
-    if (!cf_dict_get_int(dict, "HTTPSPort", &port) || port <= 0) port = 443;
-    int w = snprintf(out_buf, (size_t)cap, "http://%s:%d", proxy_host, (int)port);
-    written = (w < 0) ? 0 : (w >= cap ? cap - 1 : (int32_t)w);
-  } else if (is_http && cf_dict_get_int(dict, "HTTPEnable", &enable) && enable &&
-             cf_dict_get_str(dict, "HTTPProxy", proxy_host, sizeof(proxy_host)) && proxy_host[0]) {
-    if (!cf_dict_get_int(dict, "HTTPPort", &port) || port <= 0) port = 80;
-    int w = snprintf(out_buf, (size_t)cap, "http://%s:%d", proxy_host, (int)port);
-    written = (w < 0) ? 0 : (w >= cap ? cap - 1 : (int32_t)w);
-  } else if (cf_dict_get_int(dict, "SOCKSEnable", &enable) && enable &&
-             cf_dict_get_str(dict, "SOCKSProxy", proxy_host, sizeof(proxy_host)) && proxy_host[0]) {
-    if (!cf_dict_get_int(dict, "SOCKSPort", &port) || port <= 0) port = 1080;
-    int w = snprintf(out_buf, (size_t)cap, "socks5h://%s:%d", proxy_host, (int)port);
-    written = (w < 0) ? 0 : (w >= cap ? cap - 1 : (int32_t)w);
-  }
-
-  g_sys.CFRelease(dict);
-  return written;
-}
-
 #endif /* __APPLE__ */
-
-#ifdef _WIN32
-
-typedef struct {
-  BOOL fAutoDetect;
-  LPWSTR lpszAutoConfigUrl;
-  LPWSTR lpszProxy;
-  LPWSTR lpszProxyBypass;
-} FvWinHttpIEProxyConfig;
-
-typedef struct {
-  int initialized;
-  int ok;
-  void *h_winhttp;
-  BOOL (WINAPI *WinHttpGetIEProxyConfigForCurrentUser)(FvWinHttpIEProxyConfig *pProxyConfig);
-} FvWinHttpAPI;
-
-static FvWinHttpAPI g_winhttp = {0};
-static pthread_mutex_t g_winhttp_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static int load_winhttp_api(void) {
-  pthread_mutex_lock(&g_winhttp_mu);
-  if (g_winhttp.initialized) {
-    int ok = g_winhttp.ok;
-    pthread_mutex_unlock(&g_winhttp_mu);
-    return ok;
-  }
-  g_winhttp.initialized = 1;
-  g_winhttp.h_winhttp = dlopen("winhttp.dll", RTLD_LAZY | RTLD_LOCAL);
-  if (g_winhttp.h_winhttp) {
-    g_winhttp.WinHttpGetIEProxyConfigForCurrentUser =
-        (BOOL (WINAPI *)(FvWinHttpIEProxyConfig *))dlsym(
-            g_winhttp.h_winhttp, "WinHttpGetIEProxyConfigForCurrentUser");
-    if (g_winhttp.WinHttpGetIEProxyConfigForCurrentUser) {
-      g_winhttp.ok = 1;
-    }
-  }
-  int ok = g_winhttp.ok;
-  pthread_mutex_unlock(&g_winhttp_mu);
-  return ok;
-}
-
-static int win_proxy_bypassed(const char *host, const char *bypass_utf8) {
-  if (!host || !host[0] || !bypass_utf8 || !bypass_utf8[0]) return 0;
-  const char *p = bypass_utf8;
-  while (*p) {
-    while (*p == ';' || *p == ',' || isspace((unsigned char)*p)) p++;
-    if (!*p) break;
-    const char *start = p;
-    while (*p && *p != ';' && *p != ',' && !isspace((unsigned char)*p)) p++;
-    size_t len = (size_t)(p - start);
-    if (len == 0 || len >= 256) continue;
-    char rule[256];
-    memcpy(rule, start, len);
-    rule[len] = '\0';
-    if (ascii_casecmp(rule, "<local>") == 0) {
-      if (strchr(host, '.') == NULL || ascii_casecmp(host, "localhost") == 0 ||
-          strcmp(host, "127.0.0.1") == 0 || strcmp(host, "::1") == 0) {
-        return 1;
-      }
-      continue;
-    }
-    if (fv_proxy_host_matches_bypass(host, rule)) return 1;
-  }
-  return 0;
-}
-
-static int32_t win_system_proxy_for_host(const char *scheme, const char *host,
-                                         char *out_buf, int32_t cap) {
-  if (!load_winhttp_api()) return 0;
-  FvWinHttpIEProxyConfig cfg;
-  memset(&cfg, 0, sizeof(cfg));
-  if (!g_winhttp.WinHttpGetIEProxyConfigForCurrentUser(&cfg)) return 0;
-
-  int32_t written = 0;
-  char proxy_utf8[1024] = {0};
-  char bypass_utf8[2048] = {0};
-  if (cfg.lpszProxy) {
-    WideCharToMultiByte(CP_UTF8, 0, cfg.lpszProxy, -1, proxy_utf8, (int)sizeof(proxy_utf8), NULL, NULL);
-    GlobalFree(cfg.lpszProxy);
-  }
-  if (cfg.lpszProxyBypass) {
-    WideCharToMultiByte(CP_UTF8, 0, cfg.lpszProxyBypass, -1, bypass_utf8, (int)sizeof(bypass_utf8), NULL, NULL);
-    GlobalFree(cfg.lpszProxyBypass);
-  }
-  if (cfg.lpszAutoConfigUrl) {
-    GlobalFree(cfg.lpszAutoConfigUrl);
-  }
-  if (!proxy_utf8[0] || win_proxy_bypassed(host, bypass_utf8)) {
-    return 0;
-  }
-
-  /* Parse either single proxy ("127.0.0.1:7890") or scheme map ("http=...;https=...;socks=...") */
-  if (strchr(proxy_utf8, '=') == NULL) {
-    return write_proxy_uri(proxy_utf8, out_buf, cap);
-  }
-
-  char match_https[512] = {0};
-  char match_http[512] = {0};
-  char match_socks[512] = {0};
-  const char *p = proxy_utf8;
-  while (*p) {
-    while (*p == ';' || isspace((unsigned char)*p)) p++;
-    if (!*p) break;
-    const char *start = p;
-    while (*p && *p != ';') p++;
-    size_t len = (size_t)(p - start);
-    const char *eq = (const char *)memchr(start, '=', len);
-    if (!eq) continue;
-    size_t klen = (size_t)(eq - start);
-    const char *val = eq + 1;
-    size_t vlen = len - klen - 1;
-    while (vlen > 0 && isspace((unsigned char)*val)) { val++; vlen--; }
-    while (vlen > 0 && isspace((unsigned char)val[vlen - 1])) vlen--;
-    if (vlen == 0 || vlen >= 500) continue;
-    if (klen == 5 && strncasecmp(start, "https", 5) == 0) {
-      memcpy(match_https, val, vlen); match_https[vlen] = '\0';
-    } else if (klen == 4 && strncasecmp(start, "http", 4) == 0) {
-      memcpy(match_http, val, vlen); match_http[vlen] = '\0';
-    } else if (klen == 5 && strncasecmp(start, "socks", 5) == 0) {
-      memcpy(match_socks, val, vlen); match_socks[vlen] = '\0';
-    }
-  }
-
-  int want_https = (strcmp(scheme, "https") == 0 || strcmp(scheme, "wss") == 0);
-  if (want_https && match_https[0]) {
-    written = write_proxy_uri(match_https, out_buf, cap);
-  } else if (match_http[0]) {
-    written = write_proxy_uri(match_http, out_buf, cap);
-  } else if (match_socks[0]) {
-    if (strstr(match_socks, "://")) {
-      written = write_proxy_uri(match_socks, out_buf, cap);
-    } else {
-      int w = snprintf(out_buf, (size_t)cap, "socks5h://%s", match_socks);
-      written = (w < 0) ? 0 : (w >= cap ? cap - 1 : (int32_t)w);
-    }
-  }
-  return written;
-}
-
-#endif /* _WIN32 */
-
-static const char *fv_getenv_exact(const char *name) {
-#ifdef _WIN32
-  if (!name || !name[0] || !_environ) return NULL;
-  size_t nlen = strlen(name);
-  for (char **ep = _environ; *ep; ep++) {
-    if (strncmp(*ep, name, nlen) == 0 && (*ep)[nlen] == '=') {
-      return *ep + nlen + 1;
-    }
-  }
-  return NULL;
-#else
-  return getenv(name);
-#endif
-}
-
-int32_t fv_system_proxy_for_url(const char *url, char *out_proxy_buf, int32_t cap) {
-  if (!out_proxy_buf || cap <= 0) return -1;
-  out_proxy_buf[0] = '\0';
-  if (!url || !url[0]) return 0;
-
-  char scheme[32], host[256];
-  if (!extract_url_scheme_and_host(url, scheme, sizeof(scheme), host, sizeof(host))) {
-    return 0;
-  }
-
-  /* 1. Respect NO_PROXY (case-sensitive) first */
-  const char *no_proxy = fv_getenv_exact("NO_PROXY");
-  if (no_proxy && no_proxy[0] && fv_proxy_url_is_bypassed(url, no_proxy)) {
-    return 0;
-  }
-
-  /* 2. Respect standard uppercase proxy env vars (case-sensitive) */
-  const char *env_proxy = NULL;
-  if (strcmp(scheme, "https") == 0 || strcmp(scheme, "wss") == 0) {
-    env_proxy = fv_getenv_exact("HTTPS_PROXY");
-    if (!env_proxy || !env_proxy[0]) env_proxy = fv_getenv_exact("ALL_PROXY");
-  } else if (strcmp(scheme, "http") == 0 || strcmp(scheme, "ws") == 0) {
-    env_proxy = fv_getenv_exact("HTTP_PROXY");
-    if (!env_proxy || !env_proxy[0]) env_proxy = fv_getenv_exact("ALL_PROXY");
-  } else {
-    env_proxy = fv_getenv_exact("ALL_PROXY");
-  }
-  if (env_proxy && env_proxy[0]) {
-    return write_proxy_uri(env_proxy, out_proxy_buf, cap);
-  }
-
-  /* Optional escape hatch for tests to bypass host macOS proxy settings */
-  const char *ignore_sys = getenv("FV_IGNORE_SYSTEM_PROXY");
-  if (ignore_sys && ignore_sys[0] == '1' && ignore_sys[1] == '\0') {
-    return 0;
-  }
-
-  /* 3. OS system proxy settings (macOS CFNetwork / Windows WinHTTP) */
-#ifdef __APPLE__
-  return macos_system_proxy_for_host(scheme, host, out_proxy_buf, cap);
-#elif defined(_WIN32)
-  return win_system_proxy_for_host(scheme, host, out_proxy_buf, cap);
-#else
-  return 0;
-#endif
-}
-
-/* ============================================================================
- * Part 3: AES-256-GCM Credential Vault (BoringSSL) + macOS Keychain (dlopen)
- * ============================================================================ */
 
 typedef struct evp_aead_st EVP_AEAD;
 typedef struct evp_aead_ctx_st EVP_AEAD_CTX;

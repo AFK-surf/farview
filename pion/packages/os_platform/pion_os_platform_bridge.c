@@ -51,37 +51,6 @@ int32_t pion_os_clip_types(void *out_buf, int32_t cap) {
   return fv_clipboard_types((char *)out_buf, cap);
 }
 
-int32_t pion_os_proxy_host_matches_bypass(const void *host, int32_t host_len,
-                                          const void *rule, int32_t rule_len) {
-  char *h = dup_cstr(host, host_len);
-  char *r = dup_cstr(rule, rule_len);
-  int32_t res = 0;
-  if (h && r) res = fv_proxy_host_matches_bypass(h, r);
-  free(h);
-  free(r);
-  return res;
-}
-
-int32_t pion_os_proxy_url_is_bypassed(const void *url, int32_t url_len,
-                                      const void *list, int32_t list_len) {
-  char *u = dup_cstr(url, url_len);
-  char *l = dup_cstr(list, list_len);
-  int32_t res = 0;
-  if (u && l) res = fv_proxy_url_is_bypassed(u, l);
-  free(u);
-  free(l);
-  return res;
-}
-
-int32_t pion_os_system_proxy_for_url(const void *url, int32_t url_len,
-                                     void *out_buf, int32_t cap) {
-  char *u = dup_cstr(url, url_len);
-  if (!u) return -1;
-  int32_t res = fv_system_proxy_for_url(u, (char *)out_buf, cap);
-  free(u);
-  return res;
-}
-
 int32_t pion_os_vault_seal(const void *key32,
                            const void *pt, int32_t pt_len,
                            const void *aad, int32_t aad_len,
