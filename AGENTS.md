@@ -11,7 +11,7 @@ vars; this file holds only what you must not get wrong.
     synced DOM), `proto` (the wire), `fvpaint`, `intmap`, `fvjson` (`std/json` plus what browsers accept; parse and
     write all JSON through it), `stage` (draws a tab as `invar` UI nodes).
     Shared pure-Pion packages (`brotli`, `charset_sniff`, `cookie`, `crypto`, `csp`, `css_color`, `csv`, `dash`,
-    `encoding`, `exif`, `gif`, `glsl`, `hls`, `http_cache`, `icc`, `ico`, `idna`, `mime`, `mp4`, `netaddr`,
+    `encoding`, `exif`, `flate`, `gif`, `glsl`, `hls`, `http_cache`, `icc`, `ico`, `idna`, `mime`, `mp4`, `netaddr`,
     `opentype`, `pdf`, `png`, `psl`, `rtp`, `sdp`, `strs`, `structured_fields`, `stun`, `unicode_linebreak`,
     `unicode_segment`, `webm`, `webp`, `webvtt`, `wgsl`, `woff2`) are fetched from
     `AFK-surf/pion-packages` into `deps/pion-packages/packages/`.
