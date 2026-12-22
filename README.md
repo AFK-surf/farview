@@ -36,7 +36,7 @@ for c in host wpt agent layout probe html5lib jsprobe unpack; do
   pionc check --json "pion/cmd/$c"
 done
 
-# 3. Full unit test suite across all workspace packages (1,487 tests)
+# 3. Full unit test suite across all workspace packages (1,488 tests)
 pionc test --deps --json pion/packages
 
 # 4. Build native binaries
