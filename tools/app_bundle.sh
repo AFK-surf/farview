@@ -33,6 +33,9 @@
 #   PIONC               pionc binary path (default: pionc)
 set -eu
 PIONC=${PIONC:-pionc}
+if [ "$(uname -s)" = Darwin ]; then
+  export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.5}
+fi
 FV_VERSION=${FV_VERSION:-0.1.0}
 FV_VERSION=${FV_VERSION#v}
 FV_BUILD=${FV_BUILD:-1}
@@ -55,7 +58,7 @@ plist() {
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleShortVersionString</key><string>${FV_VERSION}</string>
   <key>CFBundleVersion</key><string>${FV_BUILD}</string>
-$(if [ "$has_icon" = 1 ]; then printf '  <key>CFBundleIconFile</key><string>AppIcon</string>\n'; fi)  <key>LSMinimumSystemVersion</key><string>13.0</string>
+$(if [ "$has_icon" = 1 ]; then printf '  <key>CFBundleIconFile</key><string>AppIcon</string>\n'; fi)  <key>LSMinimumSystemVersion</key><string>${MACOSX_DEPLOYMENT_TARGET}</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
@@ -333,7 +336,7 @@ $A/Contents/MacOS/pion-app"
       done
     done
     case "$f" in
-      */Contents/MacOS/*) strip -x "$f" 2>/dev/null || true ;;
+      */Contents/MacOS/*) run_quiet strip -x "$f" ;;
     esac
   }
 
@@ -414,7 +417,7 @@ EOF
     SIGN_FAIL=0
     for f in "$A/Contents/Frameworks/"* "$A/Contents/MacOS/pion-host" "$A/Contents/MacOS/pion-app"; do
       [ -f "$f" ] || continue
-      run_quiet codesign --force --sign - "$f" &
+      sh tools/sign_adhoc.sh "$f" &
       SIGN_PIDS="$SIGN_PIDS $!"
     done
     for pid in $SIGN_PIDS; do

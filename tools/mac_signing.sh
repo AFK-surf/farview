@@ -84,7 +84,12 @@ case "${1:-}" in
     app="$2"
     zip="$3"
     rm -f "$zip"
-    ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+    if [ "${FV_SIGN_IDENTITY:--}" = - ]; then
+      python3 "$(dirname "$0")/package_archive.py" "$app" "$zip"
+    else
+      # Preserve Apple metadata when submitting a Developer ID build.
+      ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+    fi
     ;;
   staple-and-dmg)
     app="$2"
