@@ -30,6 +30,9 @@ case "$GZIP_LVL" in
 esac
 
 PIONC=${PIONC:-pionc}
+if [ "$(uname -s)" = Darwin ]; then
+  export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.5}
+fi
 command -v "$PIONC" > /dev/null 2>&1 || { echo "package_pion: pionc not found (set PIONC=/path/to/pionc)" >&2; exit 1; }
 [ -d deps/invar/packages/shape ] || { echo "package_pion: deps/invar missing — run sh tools/deps_pion.sh first" >&2; exit 1; }
 
@@ -108,11 +111,7 @@ $D/bin/agent"
   left=$(for f in "$D/bin/"* "$D/lib/"*; do [ -f "$f" ] || continue; LD_LIBRARY_PATH= ldd "$f" | awk '/not found/{print $1}'; done)
   [ -z "$left" ] || { echo "package_pion: not found next to it: $left" >&2; exit 1; }
   copy_licenses "$D"
-  COMPRESSOR=gzip
-  if command -v pigz >/dev/null 2>&1; then COMPRESSOR=pigz; fi
-  rm -f "dist/$N.tar" "dist/$N.tar.gz"
-  tar -C dist -cf "dist/$N.tar" "$N"
-  "$COMPRESSOR" -n -"$GZIP_LVL" "dist/$N.tar"
+  python3 tools/package_archive.py "$D" "dist/$N.tar.gz" "$GZIP_LVL"
   echo "package_pion: dist/$N.tar.gz ($(du -h "dist/$N.tar.gz" | cut -f1)), $(ls "$D/lib" | wc -l | tr -d ' ') libraries"
   exit 0
 fi
@@ -245,7 +244,7 @@ rewrite_macho() {
       run_quiet install_name_tool -delete_rpath "$rp" "$f" || break 2
     done
   done
-  case "$f" in */bin/*) strip -x "$f" 2>/dev/null || true ;; esac
+  case "$f" in */bin/*) run_quiet strip -x "$f" ;; esac
 }
 
 RW_PIDS=""
@@ -265,7 +264,7 @@ SIGN_PIDS=""
 SIGN_FAIL=0
 for f in "$D/lib/"* "$D/bin/"*; do
   [ -f "$f" ] || continue
-  codesign -f -s - "$f" 2>/dev/null &
+  sh tools/sign_adhoc.sh "$f" &
   SIGN_PIDS="$SIGN_PIDS $!"
 done
 for pid in $SIGN_PIDS; do
@@ -280,9 +279,5 @@ left_rp=$(for f in "$D/lib/"* "$D/bin/"*; do [ -f "$f" ] || continue; rpaths_of 
 ls "$D/lib/"libnode*.dylib >/dev/null 2>&1 || { echo "package_pion: libnode*.dylib missing from $D/lib/" >&2; exit 1; }
 
 copy_licenses "$D"
-COMPRESSOR=gzip
-if command -v pigz >/dev/null 2>&1; then COMPRESSOR=pigz; fi
-rm -f "dist/$N.tar" "dist/$N.tar.gz"
-tar -C dist -cf "dist/$N.tar" "$N"
-"$COMPRESSOR" -n -"$GZIP_LVL" "dist/$N.tar"
+python3 tools/package_archive.py "$D" "dist/$N.tar.gz" "$GZIP_LVL"
 echo "package_pion: dist/$N.tar.gz ($(du -h "dist/$N.tar.gz" | cut -f1)), $(ls "$D/lib" | wc -l | tr -d ' ') libraries"
