@@ -2,16 +2,33 @@
 ///| Integrates JSEP SDP (sdp), RFC 8489/8445 STUN/ICE (stun),
 ///| RFC 7983 single-port demux, real BoringSSL DTLS 1.2 + SRTP key export,
 ///| pure-Pion RFC 7714 AEAD-AES-128-GCM / RFC 3711 AES128-CM-SHA1-80 SRTP (rtp),
-///| and encrypted DTLS RTCDataChannel framing.
+///| and RTCDataChannel over SCTP + DCEP inside DTLS (RFC 8831, RFC 8832, RFC 8841; `sctp`).
 
 import "sdp"
 import "stun"
 import "rtp"
 import "netaddr"
+import "sctp"
 
 ///| Delay before the second STUN connectivity check; doubles per check up to `stun_max_interval_ms`.
 let stun_min_interval_ms : Int = 50
 let stun_max_interval_ms : Int = 500
+
+///| SCTP port and largest message of this side, as advertised in `a=sctp-port` and `a=max-message-size`.
+let sctp_local_port : Int = 5000
+let sctp_max_message : Int = 262144
+///| What a peer accepts that sends no `a=max-message-size` (RFC 8841 §6.1).
+let sctp_default_peer_message : Int = 65536
+///| Streams in each direction, as in Chromium. It bounds the channels a peer can open, each with a label of up to 64 KB.
+let sctp_streams : Int = 1024
+///| Bytes a page may queue before `send` fails, as in Chromium.
+let sctp_send_buffer : Int = 16777216
+///| Received messages kept for the caller. Beyond it the rest stays in the association, whose receive window then
+///| closes: a peer cannot fill memory faster than the page reads.
+let dc_rx_backlog_bytes : Int = 1048576
+let dc_rx_backlog_events : Int = 1024
+///| Counted for each message besides its data, so that tiny and empty ones are bounded too.
+let dc_rx_message_overhead : Int = 64
 
 pub struct RemoteCandidate {
   pub ip : String
@@ -20,10 +37,18 @@ pub struct RemoteCandidate {
 }
 
 pub struct DataChannelInfo {
+  ///| Handle of the channel in this `PeerConnection`, known before the SCTP stream is.
   pub id : Int
   pub label : String
+  ///| `connecting`, `open`, `closing` or `closed`.
   pub mut state : String
+  ///| DATA_CHANNEL_OPEN was queued here or received from the peer, or the channel is negotiated.
   pub mut announced : Bool
+  ///| The SCTP stream, `RTCDataChannel.id`; -1 until the DTLS roles are known.
+  pub mut stream_id : Int
+  pub negotiated : Bool
+  pub config : sctp::ChannelConfig
+  mut low_threshold : Int
 }
 
 pub struct DataChannelMessage {
@@ -111,10 +136,24 @@ pub struct PeerConnection {
   pub mut next_dc_id : Int
   pub pending_dc_opens : Array[Int]
   pub pending_remote_dcs : Array[Int]
+  pub pending_dc_closes : Array[Int]
+  pub pending_dc_lows : Array[Int]
   pub received_dc_messages : Array[DataChannelMessage]
 
   pub received_rtp : Array[Bytes]
   pub received_rtcp : Array[Bytes]
+
+  ///| `None` until DTLS is up, or when the peer accepts no data channels.
+  mut sctp : Option[sctp::DataChannels]
+  ///| Channels that have a stream, by stream ID.
+  dc_by_stream : Map[Int, DataChannelInfo]
+  ///| The peer's SCTP port and message limit; port 0 when its SDP has no usable data channel section.
+  mut remote_sctp_port : Int
+  ///| Bytes of `received_dc_messages`, with the overhead of each; counted anew once the caller has cleared them.
+  mut dc_rx_held : Int
+  mut remote_max_message : Int
+  ///| Media sections of the remote offer, which the answer repeats in order (RFC 3264 §6).
+  mut offered : Array[SdpSection]
 
   pub mut stun_tx : Int
   pub mut stun_rx : Int
@@ -131,6 +170,13 @@ pub struct PeerConnection {
   pub mut dc_rx_messages : Int
   pub mut dc_rx_bytes : Int
   pub mut srtp_auth_failures : Int
+}
+
+struct SdpSection {
+  kind : String
+  mid : String
+  ///| Of a section this side cannot take, its protocol and formats, to reject it with port 0.
+  rejected : Option[String]
 }
 
 fn random_alnum(len : Int) -> String {
@@ -244,9 +290,17 @@ pub fn PeerConnection::new(loopback_only : Bool) -> Result[PeerConnection, Strin
     next_dc_id: 1,
     pending_dc_opens: [],
     pending_remote_dcs: [],
+    pending_dc_closes: [],
+    pending_dc_lows: [],
     received_dc_messages: [],
     received_rtp: [],
     received_rtcp: [],
+    sctp: None,
+    dc_by_stream: Map::new(),
+    remote_sctp_port: 0,
+    dc_rx_held: 0,
+    remote_max_message: sctp_default_peer_message,
+    offered: [],
     stun_tx: 0,
     stun_rx: 0,
     rtp_tx_packets: 0,
@@ -269,6 +323,12 @@ pub fn PeerConnection::close(self : PeerConnection) -> Unit {
   if self.closed {
     return
   }
+  // Tell the peer, whose channels close with the association; best effort, as the packet may be lost
+  if self.sctp is Some(dcs) {
+    dcs.abort("closed")
+    flush_sctp(self, dcs, monotonic_ms())
+    self.sctp = None
+  }
   self.closed = true
   if self.udp_handle > 0 {
     udp_close(self.udp_handle)
@@ -286,6 +346,7 @@ pub fn PeerConnection::close(self : PeerConnection) -> Unit {
   for dc in self.data_channels {
     dc.state = "closed"
   }
+  self.dc_by_stream.clear()
   if g_active_peers.count > 0 {
     g_active_peers.count = g_active_peers.count - 1
   }
@@ -319,7 +380,7 @@ fn build_host_candidates(self : PeerConnection) -> Array[String] {
   out
 }
 
-fn build_sdp(self : PeerConnection, setup_role : String) -> String {
+fn build_sdp(self : PeerConnection, setup_role : String, sections : Array[SdpSection]) -> String {
   let cands = build_host_candidates(self)
   let primary_ip = if self.loopback_only { "127.0.0.1" } else { local_ips()[0] }
   let port_s = self.local_port.to_string()
@@ -327,49 +388,120 @@ fn build_sdp(self : PeerConnection, setup_role : String) -> String {
   for c in cands {
     cand_lines = cand_lines + "a=" + c + "\r\n"
   }
+  let transport = "a=ice-ufrag:" + self.local_ufrag + "\r\n" +
+  "a=ice-pwd:" + self.local_pwd + "\r\n" +
+  "a=setup:" + setup_role + "\r\n"
+  let mut bundle = ""
+  let mut media = ""
+  for sec in sections {
+    let mid_line = if sec.mid == "" { "" } else { "a=mid:" + sec.mid + "\r\n" }
+    if sec.rejected is Some(rest) {
+      media = media + "m=" + sec.kind + " 0 " + rest + "\r\n" + "c=IN IP4 0.0.0.0\r\n" + mid_line
+      continue
+    }
+    if sec.mid != "" {
+      bundle = bundle + " " + sec.mid
+    }
+    media = media + (if sec.kind == "application" {
+      "m=application " + port_s + " UDP/DTLS/SCTP webrtc-datachannel\r\n" +
+      "c=IN IP4 " + primary_ip + "\r\n" +
+      mid_line +
+      transport +
+      "a=sctp-port:" + sctp_local_port.to_string() + "\r\n" +
+      "a=max-message-size:" + sctp_max_message.to_string() + "\r\n"
+    } else {
+      let (formats, maps) = if sec.kind == "audio" {
+        ("111", "a=rtpmap:111 opus/48000/2\r\n")
+      } else {
+        ("96 98 100", "a=rtpmap:96 VP8/90000\r\na=rtpmap:98 H264/90000\r\na=rtpmap:100 VP9/90000\r\n")
+      }
+      "m=" + sec.kind + " " + port_s + " UDP/TLS/RTP/SAVPF " + formats + "\r\n" +
+      "c=IN IP4 " + primary_ip + "\r\n" +
+      mid_line +
+      "a=sendrecv\r\n" +
+      "a=rtcp-mux\r\n" +
+      transport +
+      maps
+    }) + cand_lines
+  }
   let sess_id = (self.ice_tie_breaker & 0x7FFFFFFFUL).to_string()
-  // Note: the m=application UDP/DTLS/SCTP section is advertised for SDP shape only.
-  // DataChannel traffic currently uses a private 0xDC loopback frame over DTLS
-  // (not RFC 8831/8832 SCTP + DCEP), so it cannot interoperate with standard browsers
-  // until replaced by shared pure-Pion dtls/sctp packages.
   "v=0\r\n" +
   "o=- " + sess_id + " 2 IN IP4 " + primary_ip + "\r\n" +
   "s=-\r\n" +
   "t=0 0\r\n" +
-  "a=group:BUNDLE 0 1 2\r\n" +
+  (if bundle == "" { "" } else { "a=group:BUNDLE" + bundle + "\r\n" }) +
   "a=ice-options:trickle\r\n" +
   "a=fingerprint:sha-256 " + self.local_fingerprint + "\r\n" +
-  "m=audio " + port_s + " UDP/TLS/RTP/SAVPF 111\r\n" +
-  "c=IN IP4 " + primary_ip + "\r\n" +
-  "a=mid:0\r\n" +
-  "a=sendrecv\r\n" +
-  "a=rtcp-mux\r\n" +
-  "a=ice-ufrag:" + self.local_ufrag + "\r\n" +
-  "a=ice-pwd:" + self.local_pwd + "\r\n" +
-  "a=setup:" + setup_role + "\r\n" +
-  "a=rtpmap:111 opus/48000/2\r\n" +
-  cand_lines +
-  "m=video " + port_s + " UDP/TLS/RTP/SAVPF 96 98 100\r\n" +
-  "c=IN IP4 " + primary_ip + "\r\n" +
-  "a=mid:1\r\n" +
-  "a=sendrecv\r\n" +
-  "a=rtcp-mux\r\n" +
-  "a=ice-ufrag:" + self.local_ufrag + "\r\n" +
-  "a=ice-pwd:" + self.local_pwd + "\r\n" +
-  "a=setup:" + setup_role + "\r\n" +
-  "a=rtpmap:96 VP8/90000\r\n" +
-  "a=rtpmap:98 H264/90000\r\n" +
-  "a=rtpmap:100 VP9/90000\r\n" +
-  cand_lines +
-  "m=application " + port_s + " UDP/DTLS/SCTP webrtc-datachannel\r\n" +
-  "c=IN IP4 " + primary_ip + "\r\n" +
-  "a=mid:2\r\n" +
-  "a=ice-ufrag:" + self.local_ufrag + "\r\n" +
-  "a=ice-pwd:" + self.local_pwd + "\r\n" +
-  "a=setup:" + setup_role + "\r\n" +
-  "a=sctp-port:5000\r\n" +
-  "a=max-message-size:262144\r\n" +
-  cand_lines
+  media
+}
+
+fn default_sections() -> Array[SdpSection] {
+  [
+    SdpSection::{ kind: "audio", mid: "0", rejected: None },
+    SdpSection::{ kind: "video", mid: "1", rejected: None },
+    SdpSection::{ kind: "application", mid: "2", rejected: None },
+  ]
+}
+
+///| The sections of a remote description, in order.
+fn read_sections(desc : sdp::SessionDescription) -> Array[SdpSection] {
+  let out : Array[SdpSection] = []
+  for m in desc.media {
+    let taken = (m.media_type == "audio" || m.media_type == "video" ||
+      (m.media_type == "application" && is_data_section(m))) && !is_rejected(m)
+    out.push(SdpSection::{
+      kind: m.media_type,
+      mid: sdp::media_mid(m).unwrap_or(""),
+      rejected: if taken { None } else { Some(m.protocol + " " + m.formats.join(" ")) },
+    })
+  }
+  out
+}
+
+///| Port 0 refuses a section, except in an offer that bundles it with another one (RFC 8843 §6).
+fn is_rejected(m : sdp::MediaDescription) -> Bool {
+  m.port == 0 && !has_attribute(m, "bundle-only")
+}
+
+fn has_attribute(m : sdp::MediaDescription, key : String) -> Bool {
+  for a in m.attributes {
+    if a.key == key {
+      return true
+    }
+  }
+  false
+}
+
+fn is_data_section(m : sdp::MediaDescription) -> Bool {
+  m.media_type == "application" && m.protocol.contains("DTLS/SCTP")
+}
+
+///| The SCTP port and message limit of the peer (RFC 8841): port 0 when it takes no data channels. A limit of 0 means
+///| any size; nobody is sent more than this side takes.
+fn read_sctp(desc : sdp::SessionDescription) -> Result[(Int, Int), String] {
+  for m in desc.media {
+    if !is_data_section(m) || is_rejected(m) {
+      continue
+    }
+    let port = match sdp::sctp_port(m) {
+      Some(p) => p
+      None => if has_attribute(m, "sctp-port") || has_attribute(m, "sctpmap") {
+        return Err("invalid a=sctp-port")
+      } else {
+        sctp_local_port
+      }
+    }
+    let limit = match sdp::max_message_size(m) {
+      Some(n) => if n == 0L || n > sctp_max_message.to_int64() { sctp_max_message } else { n.to_int() }
+      None => if has_attribute(m, "max-message-size") {
+        return Err("invalid a=max-message-size")
+      } else {
+        sctp_default_peer_message
+      }
+    }
+    return Ok((port, limit))
+  }
+  Ok((0, sctp_default_peer_message))
 }
 
 pub fn PeerConnection::create_offer(self : PeerConnection) -> Result[String, String] {
@@ -377,7 +509,7 @@ pub fn PeerConnection::create_offer(self : PeerConnection) -> Result[String, Str
     return Err("RTCPeerConnection is closed")
   }
   self.is_controlling = true
-  Ok(build_sdp(self, "actpass"))
+  Ok(build_sdp(self, "actpass", default_sections()))
 }
 
 pub fn PeerConnection::create_answer(self : PeerConnection) -> Result[String, String] {
@@ -386,7 +518,7 @@ pub fn PeerConnection::create_answer(self : PeerConnection) -> Result[String, St
   }
   self.is_controlling = false
   let role = if self.is_dtls_server { "passive" } else { "active" }
-  Ok(build_sdp(self, role))
+  Ok(build_sdp(self, role, if self.offered.length() > 0 { self.offered } else { default_sections() }))
 }
 
 pub fn PeerConnection::set_local_description(
@@ -451,6 +583,13 @@ pub fn PeerConnection::set_remote_description(
     Err(e) => return Err("invalid remote SDP: " + sdp::sdp_error_message(e))
     Ok(d) => d
   }
+  let (sctp_port, max_message) = match read_sctp(desc) {
+    Ok(v) => v
+    Err(e) => return Err("invalid remote SDP: " + e)
+  }
+  self.remote_sctp_port = sctp_port
+  self.remote_max_message = max_message
+  self.offered = if sdp_type == "offer" { read_sections(desc) } else { [] }
   self.remote_sdp = sdp_str
   self.remote_sdp_type = sdp_type
 
@@ -472,20 +611,20 @@ pub fn PeerConnection::set_remote_description(
     let remote_setup = sdp::dtls_setup(desc.media[0])
     if sdp_type == "offer" {
       self.is_controlling = false
-      self.is_dtls_server = match remote_setup {
-        Some(sdp::DtlsSetup::Active) => true
-        _ => false
-      }
       self.signaling_state = "have-remote-offer"
     } else {
       self.is_controlling = true
-      self.is_dtls_server = match remote_setup {
-        Some(sdp::DtlsSetup::Passive) => false
-        _ => true
-      }
       self.signaling_state = "stable"
     }
-    let _ = dtls_set_role(self.dtls_handle, if self.is_dtls_server { 1 } else { 0 })
+    // The DTLS association outlives a renegotiation, and with it the roles that number the SCTP streams
+    if !self.dtls_verified {
+      self.is_dtls_server = if sdp_type == "offer" {
+        remote_setup is Some(sdp::DtlsSetup::Active)
+      } else {
+        !(remote_setup is Some(sdp::DtlsSetup::Passive))
+      }
+      let _ = dtls_set_role(self.dtls_handle, if self.is_dtls_server { 1 } else { 0 })
+    }
 
     match sdp::ice_candidates(desc.media[0]) {
       Ok(cands) => {
@@ -541,40 +680,189 @@ fn flush_dtls_out(self : PeerConnection) -> Unit {
   }
 }
 
-// Private 0xDC frame used only for Farview self-to-self loopback over DTLS.
-// This is NOT RFC 8831/8832 SCTP + DCEP and cannot interoperate with standard
-// browsers; replace once shared pure-Pion dtls/sctp packages are wired in.
-fn encode_dc_frame(kind : Int, chan_id : Int, label : String, payload : Bytes) -> Bytes {
-  let lb = label.to_bytes()
-  let llen = lb.length()
-  let plen = payload.length()
-  let out = Bytes::new(6 + llen + plen)
-  out[0] = (0xDC).to_byte()
-  out[1] = (kind & 0xFF).to_byte()
-  out[2] = ((chan_id >> 8) & 0xFF).to_byte()
-  out[3] = (chan_id & 0xFF).to_byte()
-  out[4] = ((llen >> 8) & 0xFF).to_byte()
-  out[5] = (llen & 0xFF).to_byte()
-  let mut i = 0
-  while i < llen {
-    out[6 + i] = lb[i]
-    i = i + 1
+///| Start SCTP over the finished DTLS connection. The DTLS client sends the INIT and opens even streams, the server
+///| odd ones (RFC 8832 §6), so channels created on both sides at once never share a stream.
+fn start_sctp(self : PeerConnection) -> Unit {
+  if self.sctp is Some(_) || !self.dtls_verified || self.closed || self.remote_sctp_port == 0 {
+    return
   }
-  let mut j = 0
-  while j < plen {
-    out[6 + llen + j] = payload[j]
-    j = j + 1
+  let config = sctp::SctpConfig::{
+    ..sctp::SctpConfig::default(),
+    local_port: sctp_local_port,
+    remote_port: self.remote_sctp_port,
+    max_message_size: self.remote_max_message,
+    max_receive_message_size: sctp_max_message,
+    send_buffer: sctp_send_buffer,
+    outbound_streams: sctp_streams,
+    inbound_streams: sctp_streams,
   }
-  out
-}
-
-fn find_dc_label(self : PeerConnection, chan_id : Int) -> String {
+  let dcs = match sctp::DataChannels::new(config, random_bytes(32), !self.is_dtls_server) {
+    Ok(d) => d
+    Err(_) => return
+  }
+  self.sctp = Some(dcs)
+  // Agreed streams first: the others then keep clear of them
   for dc in self.data_channels {
-    if dc.id == chan_id {
-      return dc.label
+    if dc.negotiated {
+      open_stream(self, dcs, dc)
     }
   }
-  ""
+  for dc in self.data_channels {
+    if !dc.negotiated {
+      open_stream(self, dcs, dc)
+    }
+  }
+  if !self.is_dtls_server {
+    let _ = dcs.connect(monotonic_ms())
+  }
+}
+
+///| Give a channel created here its stream and queue its DATA_CHANNEL_OPEN.
+fn open_stream(self : PeerConnection, dcs : sctp::DataChannels, dc : DataChannelInfo) -> Unit {
+  if dc.state != "connecting" || dc.announced {
+    return
+  }
+  let opened = if dc.negotiated {
+    match dcs.open_negotiated(dc.stream_id, dc.config) {
+      Ok(_) => Ok(dc.stream_id)
+      Err(e) => Err(e)
+    }
+  } else {
+    dcs.open(dc.config)
+  }
+  match opened {
+    Ok(sid) => {
+      dc.stream_id = sid
+      dc.announced = true
+      self.dc_by_stream.set(sid, dc)
+      if dc.low_threshold > 0 {
+        dcs.set_buffered_amount_low_threshold(sid, dc.low_threshold)
+      }
+    }
+    Err(_) => close_channel(self, dc)
+  }
+}
+
+fn close_channel(self : PeerConnection, dc : DataChannelInfo) -> Unit {
+  if dc.state != "closed" {
+    dc.state = "closed"
+    self.pending_dc_closes.push(dc.id)
+  }
+}
+
+///| Send what the association has ready, one packet to a DTLS record and one record to a datagram.
+fn flush_sctp(self : PeerConnection, dcs : sctp::DataChannels, now : Int64) -> Unit {
+  while true {
+    match dcs.poll_transmit(now) {
+      Some(packet) => {
+        let _ = dtls_app_write(self.dtls_handle, packet)
+        flush_dtls_out(self)
+      }
+      None => break
+    }
+  }
+}
+
+///| Run the timers, take the events, then send: SACKs, retransmissions, DCEP answers and queued messages.
+fn service_sctp(self : PeerConnection) -> Unit {
+  let dcs = match self.sctp {
+    Some(d) => d
+    None => return
+  }
+  let now = monotonic_ms()
+  if dcs.next_timeout() is Some(at) && at <= now {
+    dcs.handle_timeout(now)
+  }
+  // Closed channels are forgotten once the caller has taken every event that names them
+  if self.pending_dc_closes.length() == 0 && self.pending_remote_dcs.length() == 0 {
+    let mut i = self.data_channels.length()
+    while i > 0 {
+      i = i - 1
+      if self.data_channels[i].state == "closed" {
+        let _ = self.data_channels.remove(i)
+      }
+    }
+  }
+  answer_sctp(self, dcs, now)
+}
+
+///| Take the events, then send what they and the packets before them call for.
+fn answer_sctp(self : PeerConnection, dcs : sctp::DataChannels, now : Int64) -> Unit {
+  if self.received_dc_messages.length() == 0 {
+    self.dc_rx_held = 0
+  }
+  while self.dc_rx_held < dc_rx_backlog_bytes &&
+  self.pending_remote_dcs.length() + self.pending_dc_closes.length() < dc_rx_backlog_events {
+    match dcs.poll_event() {
+      Some(event) => on_channel_event(self, event)
+      None => break
+    }
+  }
+  flush_sctp(self, dcs, now)
+}
+
+fn on_channel_event(self : PeerConnection, event : sctp::ChannelEvent) -> Unit {
+  match event {
+    sctp::ChannelEvent::Opened(info) => {
+      if self.dc_by_stream.get(info.id) is Some(dc) {
+        if dc.state == "connecting" {
+          dc.state = "open"
+          self.pending_dc_opens.push(dc.id)
+        }
+        return
+      }
+      let id = self.next_dc_id
+      self.next_dc_id = id + 1
+      let dc = DataChannelInfo::{
+        id: id,
+        label: info.config.label,
+        state: "open",
+        announced: true,
+        stream_id: info.id,
+        negotiated: info.negotiated,
+        config: info.config,
+        low_threshold: 0,
+      }
+      self.data_channels.push(dc)
+      self.dc_by_stream.set(info.id, dc)
+      self.pending_remote_dcs.push(id)
+    }
+    sctp::ChannelEvent::Message(m) => {
+      if self.dc_by_stream.get(m.id) is Some(dc) {
+        self.dc_rx_messages = self.dc_rx_messages + 1
+        self.dc_rx_bytes = self.dc_rx_bytes + m.data.length()
+        self.received_dc_messages.push(DataChannelMessage::{
+          channel_id: dc.id,
+          label: dc.label,
+          is_binary: !m.text,
+          data: m.data.to_bytes(),
+        })
+        self.dc_rx_held = self.dc_rx_held + m.data.length() + dc_rx_message_overhead
+      }
+    }
+    sctp::ChannelEvent::Closed(sid) => {
+      if self.dc_by_stream.get(sid) is Some(dc) {
+        let _ = self.dc_by_stream.remove(sid)
+        close_channel(self, dc)
+      }
+    }
+    sctp::ChannelEvent::BufferedAmountLow(sid) => {
+      if self.dc_by_stream.get(sid) is Some(dc) {
+        self.pending_dc_lows.push(dc.id)
+      }
+    }
+    sctp::ChannelEvent::Connected | sctp::ChannelEvent::Writable | sctp::ChannelEvent::Restarted |
+    sctp::ChannelEvent::Disconnected(_) => ()
+  }
+}
+
+fn find_channel(self : PeerConnection, channel_id : Int) -> Option[DataChannelInfo] {
+  for dc in self.data_channels {
+    if dc.id == channel_id {
+      return Some(dc)
+    }
+  }
+  None
 }
 
 fn complete_dtls_and_export_srtp(self : PeerConnection) -> Unit {
@@ -653,67 +941,24 @@ fn complete_dtls_and_export_srtp(self : PeerConnection) -> Unit {
   self.dtls_verified = true
   self.connection_state = "connected"
 
-  // Announce & open any locally created data channels
-  for dc in self.data_channels {
-    if dc.state != "open" {
-      dc.state = "open"
-      self.pending_dc_opens.push(dc.id)
-    }
-    if !dc.announced {
-      dc.announced = true
-      // Loopback-only private 0xDC open frame (not RFC 8831/8832 SCTP + DCEP).
-      let frame = encode_dc_frame(0, dc.id, dc.label, Bytes::new(0))
-      let _ = dtls_app_write(self.dtls_handle, frame)
-    }
-  }
+  start_sctp(self)
   flush_dtls_out(self)
 }
 
+///| Hand decrypted records to SCTP.
 fn drain_dtls_app(self : PeerConnection) -> Unit {
   if !self.dtls_verified || self.closed || self.dtls_handle <= 0 {
     return
   }
+  let now = monotonic_ms()
   let mut steps = 0
   while steps < 32 {
     match dtls_app_read(self.dtls_handle) {
-      Some(buf) => {
-        // Loopback-only private 0xDC frame decode (not RFC 8831/8832 SCTP + DCEP).
-        if buf.length() >= 6 && (buf[0].to_int() & 0xFF) == 0xDC {
-          let kind = buf[1].to_int() & 0xFF
-          let chan_id = ((buf[2].to_int() & 0xFF) << 8) | (buf[3].to_int() & 0xFF)
-          let llen = ((buf[4].to_int() & 0xFF) << 8) | (buf[5].to_int() & 0xFF)
-          if 6 + llen <= buf.length() {
-            let label = if llen > 0 { bytes_slice(buf, 6, 6 + llen).to_string() } else { find_dc_label(self, chan_id) }
-            let payload = bytes_slice(buf, 6 + llen, buf.length())
-            if kind == 0 {
-              // Remote DataChannel OPEN
-              let mut exists = false
-              for dc in self.data_channels {
-                if dc.id == chan_id {
-                  exists = true
-                  dc.state = "open"
-                }
-              }
-              if !exists {
-                self.data_channels.push(DataChannelInfo::{
-                  id: chan_id,
-                  label: label,
-                  state: "open",
-                  announced: true,
-                })
-                self.pending_remote_dcs.push(chan_id)
-              }
-            } else if kind == 1 || kind == 2 {
-              self.dc_rx_messages = self.dc_rx_messages + 1
-              self.dc_rx_bytes = self.dc_rx_bytes + payload.length()
-              self.received_dc_messages.push(DataChannelMessage::{
-                channel_id: chan_id,
-                label: label,
-                is_binary: kind == 2,
-                data: payload,
-              })
-            }
-          }
+      Some(packet) => {
+        if self.sctp is Some(dcs) {
+          // Answer each packet: a sender grows its window, and sends its next few packets, by the SACKs it gets
+          dcs.handle_packet(now, packet)
+          answer_sctp(self, dcs, now)
         }
         steps = steps + 1
       }
@@ -824,7 +1069,8 @@ fn handle_stun_packet(self : PeerConnection, pkt : UdpPacket) -> Unit {
 }
 
 ///| Drive one non-blocking transport iteration: ICE/STUN checks, RFC 7983 UDP demux,
-///| BoringSSL DTLS handshake & fingerprint verification, SRTP/SRTCP decrypt, and DataChannel reads.
+///| BoringSSL DTLS handshake & fingerprint verification, SRTP/SRTCP decrypt, and SCTP: its handshake, data channels,
+///| acknowledgements and retransmission timers.
 pub fn PeerConnection::pump(self : PeerConnection) -> Unit {
   if self.closed || self.dtls_failed {
     return
@@ -925,25 +1171,63 @@ pub fn PeerConnection::pump(self : PeerConnection) -> Unit {
   if self.dtls_verified {
     drain_dtls_app(self)
     flush_dtls_out(self)
+    // (a renegotiation may have added the data channel section)
+    start_sctp(self)
+    service_sctp(self)
   }
 }
 
+///| Create an ordered, reliable channel, before or after the connection is up, and return its handle.
 pub fn PeerConnection::create_data_channel(self : PeerConnection, label : String) -> Int {
+  add_channel(self, sctp::ChannelConfig::new(label), -1)
+}
+
+///| `create_data_channel` with the properties of `RTCDataChannelInit`. A `stream_id` that is not negative makes the
+///| channel negotiated: the other side creates it too, with the same ID, and nothing is announced.
+pub fn PeerConnection::create_data_channel_with(
+  self : PeerConnection,
+  config : sctp::ChannelConfig,
+  stream_id : Int,
+) -> Result[Int, String] {
+  if self.closed {
+    return Err("RTCPeerConnection is closed")
+  }
+  match sctp::DcepMessage::Open(config).encode() {
+    Ok(m) => if m.length() > sctp_default_peer_message {
+      return Err("label and protocol too long")
+    }
+    Err(e) => return Err(e.to_string())
+  }
+  if stream_id >= sctp_streams {
+    return Err("data channel id out of range")
+  }
+  if stream_id >= 0 {
+    for dc in self.data_channels {
+      if dc.stream_id == stream_id && dc.state != "closed" {
+        return Err("data channel id in use")
+      }
+    }
+  }
+  Ok(add_channel(self, config, stream_id))
+}
+
+fn add_channel(self : PeerConnection, config : sctp::ChannelConfig, stream_id : Int) -> Int {
   let id = self.next_dc_id
-  self.next_dc_id = self.next_dc_id + 1
-  let is_open = self.dtls_verified && !self.closed
+  self.next_dc_id = id + 1
   let dc = DataChannelInfo::{
     id: id,
-    label: label,
-    state: if is_open { "open" } else { "connecting" },
-    announced: is_open,
+    label: config.label,
+    state: if self.closed { "closed" } else { "connecting" },
+    announced: false,
+    stream_id: stream_id,
+    negotiated: stream_id >= 0,
+    config: config,
+    low_threshold: 0,
   }
   self.data_channels.push(dc)
-  if is_open {
-    self.pending_dc_opens.push(id)
-    let frame = encode_dc_frame(0, id, label, Bytes::new(0))
-    let _ = dtls_app_write(self.dtls_handle, frame)
-    flush_dtls_out(self)
+  if self.sctp is Some(dcs) {
+    open_stream(self, dcs, dc)
+    flush_sctp(self, dcs, monotonic_ms())
   }
   id
 }
@@ -957,16 +1241,65 @@ pub fn PeerConnection::send_data_channel(
   if self.closed || !self.dtls_verified || self.dtls_handle <= 0 {
     return Err("DTLS transport is not connected")
   }
-  let label = find_dc_label(self, channel_id)
-  let frame = encode_dc_frame(if is_binary { 2 } else { 1 }, channel_id, label, payload)
-  let n = dtls_app_write(self.dtls_handle, frame)
-  if n <= 0 {
-    return Err("DTLS SSL_write failed")
+  let dcs = match self.sctp {
+    Some(d) => d
+    None => return Err("the peer accepts no data channels")
   }
-  flush_dtls_out(self)
+  let dc = match find_channel(self, channel_id) {
+    Some(d) => d
+    None => return Err("unknown data channel")
+  }
+  let now = monotonic_ms()
+  match dcs.send(now, dc.stream_id, payload.to_imm(), !is_binary) {
+    Ok(_) => ()
+    Err(e) => return Err("SCTP send failed: " + e.to_string())
+  }
+  flush_sctp(self, dcs, now)
   self.dc_tx_messages = self.dc_tx_messages + 1
   self.dc_tx_bytes = self.dc_tx_bytes + payload.length()
   Ok(payload.length())
+}
+
+///| Close a channel once what is queued on it has been sent. It is named in `pending_dc_closes` when both sides have
+///| closed it.
+pub fn PeerConnection::close_data_channel(self : PeerConnection, channel_id : Int) -> Unit {
+  let dc = match find_channel(self, channel_id) {
+    Some(d) => d
+    None => return
+  }
+  if dc.state == "closing" || dc.state == "closed" {
+    return
+  }
+  match self.sctp {
+    Some(dcs) => {
+      dc.state = "closing"
+      if dcs.close(dc.stream_id) is Err(_) {
+        // A peer without stream resets: closed on this side alone
+        let _ = self.dc_by_stream.remove(dc.stream_id)
+        close_channel(self, dc)
+      }
+      flush_sctp(self, dcs, monotonic_ms())
+    }
+    None => close_channel(self, dc)
+  }
+}
+
+///| Bytes sent on the channel that are still waiting to leave: `RTCDataChannel.bufferedAmount`.
+pub fn PeerConnection::data_channel_buffered_amount(self : PeerConnection, channel_id : Int) -> Int {
+  match (self.sctp, find_channel(self, channel_id)) {
+    (Some(dcs), Some(dc)) => if dc.stream_id >= 0 { dcs.buffered_amount(dc.stream_id) } else { 0 }
+    _ => 0
+  }
+}
+
+///| Name the channel in `pending_dc_lows` when its buffered amount falls to `bytes`.
+pub fn PeerConnection::set_data_channel_low_threshold(self : PeerConnection, channel_id : Int, bytes : Int) -> Unit {
+  if find_channel(self, channel_id) is Some(dc) {
+    dc.low_threshold = bytes
+    if self.sctp is Some(dcs) && dc.announced {
+      dcs.set_buffered_amount_low_threshold(dc.stream_id, bytes)
+    }
+  }
 }
 
 pub fn PeerConnection::send_rtp(self : PeerConnection, plaintext_rtp : Bytes) -> Result[Int, String] {

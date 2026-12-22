@@ -524,3 +524,252 @@ test "Wave R1.5: DTLS handshake recovers from a lost flight in each direction" {
   pc2.close()
   debug_assert(active_peer_count() == 0 && udp_active_count() == 0 && dtls_active_count() == 0, "zero leaks")
 }
+
+///| Two peers that have exchanged offer and answer, each SDP passed through `edit` on its way.
+fn negotiated_pair(edit : (String) -> String) -> (PeerConnection, PeerConnection) {
+  let make = fn() -> PeerConnection {
+    match PeerConnection::new(true) {
+      Ok(p) => p
+      Err(e) => panic("PeerConnection::new: " + e)
+    }
+  }
+  let a = make()
+  let b = make()
+  let offer = match a.create_offer() { Ok(s) => s Err(e) => panic(e) }
+  debug_assert(a.set_local_description("offer", offer) is Ok(_), "setLocal(offer)")
+  debug_assert(b.set_remote_description("offer", edit(offer)) is Ok(_), "setRemote(offer)")
+  let answer = match b.create_answer() { Ok(s) => s Err(e) => panic(e) }
+  debug_assert(b.set_local_description("answer", answer) is Ok(_), "setLocal(answer)")
+  debug_assert(a.set_remote_description("answer", edit(answer)) is Ok(_), "setRemote(answer)")
+  (a, b)
+}
+
+fn pump_until(a : PeerConnection, b : PeerConnection, done : () -> Bool) -> Bool {
+  let deadline = monotonic_ms() + 4L * loopback_deadline_ms
+  while !done() {
+    if !before(deadline) {
+      return false
+    }
+    a.pump()
+    b.pump()
+    wait_readable(a, b)
+  }
+  true
+}
+
+fn close_pair(a : PeerConnection, b : PeerConnection) -> Unit {
+  a.close()
+  b.close()
+  debug_assert(active_peer_count() == 0 && udp_active_count() == 0 && dtls_active_count() == 0, "zero leaks")
+}
+
+fn channel(p : PeerConnection, id : Int) -> DataChannelInfo {
+  match find_channel(p, id) {
+    Some(dc) => dc
+    None => panic("no channel \{id}")
+  }
+}
+
+fn pattern(n : Int) -> Bytes {
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = (i * 31 + (i >> 8)).to_byte()
+  }
+  out
+}
+
+test "SCTP: channels created on both sides before and after DTLS get distinct streams by DTLS role" {
+  let (a, b) = negotiated_pair(fn(s) { s })
+  debug_assert(a.is_dtls_server && !b.is_dtls_server, "the answerer is the DTLS client")
+  let a1 = a.create_data_channel("a1")
+  let a2 = a.create_data_channel("a2")
+  let b1 = b.create_data_channel("b1")
+  debug_assert(channel(a, a1).stream_id == -1, "no stream before the roles are known")
+  debug_assert(pump_until(a, b, fn() { a.pending_dc_opens.length() == 2 && b.pending_dc_opens.length() == 1 &&
+    a.pending_remote_dcs.length() == 1 && b.pending_remote_dcs.length() == 2 }), "early channels open")
+  let a3 = a.create_data_channel("a3")
+  let b2 = b.create_data_channel("b2")
+  debug_assert(channel(a, a3).state == "connecting", "open once acknowledged")
+  debug_assert(pump_until(a, b, fn() { a.pending_dc_opens.length() == 3 && b.pending_dc_opens.length() == 2 &&
+    a.pending_remote_dcs.length() == 2 && b.pending_remote_dcs.length() == 3 }), "late channels open")
+  debug_assert(channel(a, a1).stream_id == 1 && channel(a, a2).stream_id == 3 && channel(a, a3).stream_id == 5, "server: odd")
+  debug_assert(channel(b, b1).stream_id == 0 && channel(b, b2).stream_id == 2, "client: even")
+  for id in b.pending_remote_dcs {
+    let dc = channel(b, id)
+    debug_assert(dc.label == "a\{(dc.stream_id + 1) / 2}", "label on stream \{dc.stream_id}: " + dc.label)
+  }
+  close_pair(a, b)
+}
+
+test "SCTP: text, binary, empty and 256 KiB messages in both directions" {
+  let (a, b) = negotiated_pair(fn(s) { s })
+  let id = a.create_data_channel("m")
+  debug_assert(pump_until(a, b, fn() { a.pending_dc_opens.length() == 1 && b.pending_remote_dcs.length() == 1 }), "open")
+  let rid = b.pending_remote_dcs[0]
+  let big = pattern(sctp_max_message)
+  let none = Bytes::new(0)
+  let sent = [(false, "h\u{e9}llo".to_bytes()), (true, pattern(300)), (false, none), (true, none), (true, big), (false, "end".to_bytes())]
+  for m in sent {
+    debug_assert(a.send_data_channel(id, m.0, m.1) is Ok(_), "a sends")
+    debug_assert(b.send_data_channel(rid, m.0, m.1) is Ok(_), "b sends")
+  }
+  debug_assert(a.send_data_channel(id, true, Bytes::new(sctp_max_message + 1)) is Err(_), "over the limit")
+  let n = sent.length()
+  debug_assert(pump_until(a, b, fn() { a.received_dc_messages.length() == n && b.received_dc_messages.length() == n }), "all arrive")
+  for i in 0..<n {
+    for got in [(a, id), (b, rid)] {
+      let m = got.0.received_dc_messages[i]
+      debug_assert(m.channel_id == got.1 && m.is_binary == sent[i].0 && bytes_eq(m.data, sent[i].1), "message \{i}")
+    }
+  }
+  debug_assert(a.dc_tx_messages == n && a.dc_rx_messages == n && a.dc_tx_bytes == a.dc_rx_bytes, "statistics")
+  debug_assert(a.data_channel_buffered_amount(id) == 0, "nothing left to send")
+  close_pair(a, b)
+}
+
+test "SCTP: lost datagrams are retransmitted by the timers that pump() runs" {
+  let (a, b) = negotiated_pair(fn(s) { s })
+  let id = a.create_data_channel("lossy")
+  debug_assert(pump_until(a, b, fn() { b.pending_remote_dcs.length() == 1 }), "open")
+  let big = pattern(100000)
+  debug_assert(a.send_data_channel(id, true, big) is Ok(_), "send")
+  // Everything of the first flight is lost
+  let mut lost = 0
+  while udp_wait(b.udp_handle, 0, 20) > 0 && udp_recv(b.udp_handle) is Some(_) {
+    lost = lost + 1
+  }
+  debug_assert(lost > 0, "datagrams dropped")
+  debug_assert(pump_until(a, b, fn() { b.received_dc_messages.length() == 1 }), "recovered")
+  debug_assert(bytes_eq(b.received_dc_messages[0].data, big), "intact")
+  close_pair(a, b)
+}
+
+test "SCTP: a reader that does not keep up bounds what the peer can make it hold" {
+  let (a, b) = negotiated_pair(fn(s) { s })
+  let id = a.create_data_channel("flood")
+  debug_assert(pump_until(a, b, fn() { a.pending_dc_opens.length() == 1 }), "open")
+  a.set_data_channel_low_threshold(id, 65536)
+  let part = pattern(65536)
+  let total = 64
+  for _ in 0..<total {
+    debug_assert(a.send_data_channel(id, true, part) is Ok(_), "4 MiB fit the send buffer")
+  }
+  let until = monotonic_ms() + 700L
+  while before(until) {
+    a.pump()
+    b.pump()
+    wait_readable(a, b)
+  }
+  let held = b.received_dc_messages.length() * part.length()
+  debug_assert(held >= dc_rx_backlog_bytes / 2 && held <= dc_rx_backlog_bytes + part.length(), "held \{held} bytes")
+  debug_assert(a.data_channel_buffered_amount(id) > 65536 && a.pending_dc_lows.length() == 0, "the sender waits")
+  let mut got = 0
+  debug_assert(pump_until(a, b, fn() {
+    for m in b.received_dc_messages {
+      debug_assert(bytes_eq(m.data, part), "intact")
+    }
+    got = got + b.received_dc_messages.length()
+    b.received_dc_messages.clear()
+    got == total
+  }), "everything arrives once it is read")
+  debug_assert(a.pending_dc_lows.length() == 1 && a.pending_dc_lows[0] == id, "bufferedamountlow once")
+  close_pair(a, b)
+}
+
+test "SCTP: channel properties, negotiated channels, closing and the end of the peer" {
+  let (a, b) = negotiated_pair(fn(s) { s })
+  let fast = sctp::ChannelConfig::{ ..sctp::ChannelConfig::new("fast"), ordered: false, max_retransmits: 0, protocol: "p" }
+  let agreed = sctp::ChannelConfig::new("agreed")
+  let make = fn(p : PeerConnection, c : sctp::ChannelConfig, sid : Int) -> Int {
+    match p.create_data_channel_with(c, sid) {
+      Ok(id) => id
+      Err(e) => panic(e)
+    }
+  }
+  let a_fast = make(a, fast, -1)
+  let a_agreed = make(a, agreed, 1)
+  let b_agreed = make(b, agreed, 1)
+  debug_assert(a.create_data_channel_with(agreed, 1) is Err(_), "stream in use")
+  debug_assert(a.create_data_channel_with(agreed, sctp_streams) is Err(_), "stream out of range")
+  debug_assert(pump_until(a, b, fn() { a.pending_dc_opens.length() == 2 && b.pending_dc_opens.length() == 1 &&
+    b.pending_remote_dcs.length() == 1 }), "open")
+  debug_assert(channel(a, a_fast).stream_id == 3, "keeps clear of the agreed stream")
+  let b_fast = b.pending_remote_dcs[0]
+  let c = channel(b, b_fast).config
+  debug_assert(!c.ordered && c.max_retransmits == 0 && c.max_lifetime == -1 && c.protocol == "p", "properties of the peer's channel")
+  debug_assert(b.send_data_channel(b_agreed, false, "x".to_bytes()) is Ok(_), "send on the agreed channel")
+  debug_assert(pump_until(a, b, fn() { a.received_dc_messages.length() == 1 }), "agreed channel delivers")
+  debug_assert(a.received_dc_messages[0].channel_id == a_agreed, "by its own handle")
+  b.pending_remote_dcs.clear()
+
+  a.close_data_channel(a_fast)
+  debug_assert(channel(a, a_fast).state == "closing" && a.send_data_channel(a_fast, false, "x".to_bytes()) is Err(_), "closing")
+  debug_assert(pump_until(a, b, fn() { a.pending_dc_closes.length() == 1 && b.pending_dc_closes.length() == 1 }), "closed on both sides")
+  debug_assert(a.pending_dc_closes[0] == a_fast && b.pending_dc_closes[0] == b_fast, "the right channel")
+  a.pending_dc_closes.clear()
+  b.pending_dc_closes.clear()
+  a.pump()
+  debug_assert(find_channel(a, a_fast) is None, "forgotten")
+
+  a.close()
+  let deadline = monotonic_ms() + loopback_deadline_ms
+  while before(deadline) && b.pending_dc_closes.length() == 0 {
+    b.pump()
+    let _ = udp_wait(b.udp_handle, 0, 5)
+  }
+  debug_assert(b.pending_dc_closes.length() == 1 && channel(b, b_agreed).state == "closed", "closed with the peer")
+  close_pair(a, b)
+}
+
+test "SDP: a=sctp-port and a=max-message-size of the peer (RFC 8841)" {
+  let pc = match PeerConnection::new(true) { Ok(p) => p Err(e) => panic(e) }
+  let offer = match pc.create_offer() { Ok(s) => s Err(e) => panic(e) }
+  let port = "a=sctp-port:5000\r\n"
+  let size = "a=max-message-size:262144\r\n"
+  let cases = [
+    (offer, 5000, 262144),
+    (offer.replace(port, "a=sctp-port:6001\r\n").replace(size, "a=max-message-size:1000\r\n"), 6001, 1000),
+    (offer.replace(port, "").replace(size, ""), 5000, 65536),
+    (offer.replace(size, "a=max-message-size:0\r\n"), 5000, 262144),
+    (offer.replace(size, "a=max-message-size:1073741823\r\n"), 5000, 262144),
+    (offer.replace(port, "a=sctp-port:0\r\n"), 0, 262144),
+    (offer.replace("m=application \{pc.local_port} ", "m=application 0 "), 0, 65536),
+    (offer.replace("m=application \{pc.local_port} ", "m=application 0 ").replace(port, port + "a=bundle-only\r\n"), 5000, 262144),
+  ]
+  for i in 0..<cases.length() {
+    let (text, want_port, want_size) = cases[i]
+    debug_assert(pc.set_remote_description("offer", text) is Ok(_), "case \{i} accepted")
+    debug_assert(pc.remote_sctp_port == want_port && pc.remote_max_message == want_size,
+      "case \{i}: \{pc.remote_sctp_port} \{pc.remote_max_message}")
+  }
+  for bad in ["a=sctp-port:70000\r\n", "a=sctp-port:x\r\n", "a=sctp-port\r\n"] {
+    debug_assert(pc.set_remote_description("offer", offer.replace(port, bad)) is Err(_), bad)
+  }
+  debug_assert(pc.set_remote_description("offer", offer.replace(size, "a=max-message-size:-1\r\n")) is Err(_), "negative size")
+  pc.close()
+
+  // The peer's limit is what `send` enforces
+  let (a, b) = negotiated_pair(fn(s) { s.replace(size, "a=max-message-size:1000\r\n") })
+  let id = a.create_data_channel("small")
+  debug_assert(pump_until(a, b, fn() { a.pending_dc_opens.length() == 1 }), "open")
+  debug_assert(a.send_data_channel(id, true, Bytes::new(1001)) is Err(_), "1001 bytes refused")
+  debug_assert(a.send_data_channel(id, true, Bytes::new(1000)) is Ok(_), "1000 bytes sent")
+  close_pair(a, b)
+}
+
+test "SDP: the answer repeats the sections of the offer" {
+  let pc = match PeerConnection::new(true) { Ok(p) => p Err(e) => panic(e) }
+  let offer = match pc.create_offer() { Ok(s) => s Err(e) => panic(e) }
+  let at = offer.index_of("m=audio")
+  let app = offer.index_of("m=application")
+  let data_only = offer.slice(0, at) + offer.slice(app, offer.length()).replace("a=mid:2", "a=mid:data")
+  debug_assert(pc.set_remote_description("offer", data_only) is Ok(_), "data-only offer")
+  let answer = match pc.create_answer() { Ok(s) => s Err(e) => panic(e) }
+  debug_assert(!answer.contains("m=audio") && !answer.contains("m=video") && answer.contains("a=mid:data\r\n") &&
+    answer.contains("a=group:BUNDLE data\r\n"), "one section: " + answer)
+  let odd = offer.slice(0, at) + "m=text 9 RTP/AVP 98\r\nc=IN IP4 0.0.0.0\r\na=mid:t\r\n" + offer.slice(app, offer.length())
+  debug_assert(pc.set_remote_description("offer", odd) is Ok(_), "offer with a text section")
+  let refused = match pc.create_answer() { Ok(s) => s Err(e) => panic(e) }
+  debug_assert(refused.contains("m=text 0 RTP/AVP 98\r\n") && refused.contains("a=group:BUNDLE 2\r\n"), "text refused: " + refused)
+  pc.close()
+}

@@ -319,42 +319,15 @@ static inline void fv_hash_128(const char* p, size_t n, uint64_t& out1, uint64_t
   out2 = fv_fmix64(h2 ^ out1);
 }
 
-static const char* g_last_prelude_ptr = nullptr;
-static size_t g_last_prelude_len = 0;
-static size_t g_last_prelude_idx = 0;
-static uint64_t g_last_prelude_w0 = 0;
-static uint64_t g_last_prelude_wm = 0;
-static uint64_t g_last_prelude_w1 = 0;
-
-static inline void fv_sample_3words(const char* p, size_t n, uint64_t& w0, uint64_t& wm, uint64_t& w1) {
-  memcpy(&w0, p, 8);
-  memcpy(&wm, p + (n >> 1), 8);
-  memcpy(&w1, p + n - 8, 8);
-}
-
 static Local<Script> fv_compile_cached_utf8(
     Isolate* iso, Local<Context> c, const char* src_utf8, size_t src_len,
     const std::string& origin_name, Local<String> origin_v8) {
-  if (origin_name.empty() && src_len >= 100000 && src_utf8 == g_last_prelude_ptr && src_len == g_last_prelude_len &&
-      g_last_prelude_idx < g_script_cache.size() && g_script_cache[g_last_prelude_idx].len == src_len &&
-      g_script_cache[g_last_prelude_idx].name.empty()) {
-    uint64_t w0, wm, w1;
-    fv_sample_3words(src_utf8, src_len, w0, wm, w1);
-    if (w0 == g_last_prelude_w0 && wm == g_last_prelude_wm && w1 == g_last_prelude_w1) {
-      return g_script_cache[g_last_prelude_idx].script.Get(iso)->BindToCurrentContext();
-    }
-  }
+  // (the whole source is hashed each time: a buffer at the same address with the same length may hold another script)
   uint64_t h1 = 0, h2 = 0;
   fv_hash_128(src_utf8, src_len, h1, h2);
   for (size_t i = 0; i < g_script_cache.size(); i++) {
     auto& e = g_script_cache[i];
     if (e.h1 == h1 && e.h2 == h2 && e.len == src_len && e.name == origin_name) {
-      if (origin_name.empty() && src_len >= 100000 && i < 4) {
-        g_last_prelude_ptr = src_utf8;
-        g_last_prelude_len = src_len;
-        g_last_prelude_idx = i;
-        fv_sample_3words(src_utf8, src_len, g_last_prelude_w0, g_last_prelude_wm, g_last_prelude_w1);
-      }
       return e.script.Get(iso)->BindToCurrentContext();
     }
   }
@@ -378,14 +351,7 @@ static Local<Script> fv_compile_cached_utf8(
   entry.len = src_len;
   entry.name = origin_name;
   entry.script.Reset(iso, unbound);
-  size_t idx = g_script_cache.size();
   g_script_cache.push_back(std::move(entry));
-  if (origin_name.empty() && src_len >= 100000 && idx < 4) {
-    g_last_prelude_ptr = src_utf8;
-    g_last_prelude_len = src_len;
-    g_last_prelude_idx = idx;
-    fv_sample_3words(src_utf8, src_len, g_last_prelude_w0, g_last_prelude_wm, g_last_prelude_w1);
-  }
   return unbound->BindToCurrentContext();
 }
 
@@ -1775,7 +1741,11 @@ extern "C" void fv_js_run_utf8(const char* src_utf8, int32_t src_len, fv_utf8_em
   Local<Script> script;
   Local<Value> out;
   bool compiled = false;
-  if (src_utf8 && src_len >= 4096) {
+  // (the host's own calls into the page carry data, such as a message: each is run once, and would push out the scripts
+  // worth keeping)
+  static const char host_call[] = "__fvH(";
+  bool once = src_utf8 && src_len >= 4096 && memcmp(src_utf8, host_call, sizeof host_call - 1) == 0;
+  if (src_utf8 && src_len >= 4096 && !once) {
     static const std::string empty_name;
     script = fv_compile_cached_utf8(isolate, c, src_utf8, (size_t)src_len, empty_name, String::Empty(isolate));
     compiled = !script.IsEmpty();
