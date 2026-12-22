@@ -31,7 +31,7 @@ def make_two_page_pdf():
     add_obj(b"<</Type/Catalog/Pages 2 0 R>>")
     add_obj(b"<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]>>")
     add_obj(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 5 0 R>>>>/Contents 6 0 R>>")
-    add_obj(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 5 0 R>>>>/Contents 7 0 R>>")
+    add_obj(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/CropBox[36 36 576 756]/Rotate 90/Resources<</Font<</F1 5 0 R>>>>/Contents 7 0 R>>")
     add_obj(b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>")
     add_obj(f"<</Length {len(c1)}>>\nstream\n".encode() + c1 + b"endstream")
     add_obj(f"<</Length {len(c2)}>>\nstream\n".encode() + c2 + b"endstream")
@@ -59,11 +59,6 @@ if command -v ffmpeg >/dev/null 2>&1; then
   HAS_FFMPEG=1
 else
   HAS_FFMPEG=0
-fi
-
-HAS_PDF_RASTER=0
-if [ "$(uname -s)" = "Darwin" ] || command -v pdftoppm >/dev/null 2>&1 || command -v mutool >/dev/null 2>&1 || command -v gs >/dev/null 2>&1; then
-  HAS_PDF_RASTER=1
 fi
 
 cat > "$O/www/iframe.html" <<'HTML'
@@ -107,10 +102,10 @@ FV_NO_FORK=1 FV_STATE_DIR="$O/state" FV_HOST_LOG="$O/host.log" FV_TAB_SIZE=1280x
 for _ in $(seq 100); do [ -s "$O/state/host.json" ] && break; sleep 0.1; done
 [ -s "$O/state/host.json" ] || fail "no host.json"
 
-python3 -I - "$port" "$web" "$AGENT" "$O" "$HAS_FFMPEG" "$HAS_PDF_RASTER" > "$O/check.out" 2>&1 <<'PY' || fail "$(tail -15 "$O/check.out")"
+python3 -I - "$port" "$web" "$AGENT" "$O" "$HAS_FFMPEG" > "$O/check.out" 2>&1 <<'PY' || fail "$(tail -15 "$O/check.out")"
 import hashlib, json, math, os, socket, struct, subprocess, sys, time
 port, web, agent, out_dir = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
-has_ff, has_pdf_raster = int(sys.argv[5]), int(sys.argv[6])
+has_ff = int(sys.argv[5])
 orig_pdf_sha = hashlib.sha256(open(os.path.join(out_dir, "www", "report.pdf"), "rb").read()).hexdigest()
 
 def run_agent(*cmds):
@@ -234,6 +229,7 @@ pdf_info = json.loads(eval_js("""JSON.stringify({
   title: document.title,
   text: document.body.textContent,
   imgs: [...document.querySelectorAll('img')].map(i => i.getAttribute('src')),
+  sizes: [...document.querySelectorAll('img')].map(i => [+i.getAttribute('width'), +i.getAttribute('height')]),
   hasBtn: !!document.getElementById('fv-pdf-dl')
 })"""))
 print("inline pdf:", {k: v for k, v in pdf_info.items() if k != "text"}, "text_sample:", pdf_info["text"][:80])
@@ -241,11 +237,12 @@ assert "%PDF-" not in pdf_info["text"], "raw PDF bytes leaked into page text!"
 assert "report.pdf" in pdf_info["text"], f"filename missing: {pdf_info['text']}"
 assert "2 页" in pdf_info["text"], f"page count missing: {pdf_info['text']}"
 assert pdf_info["hasBtn"], "download button missing"
-if has_pdf_raster:
-    assert len(pdf_assets) >= 2, f"expected >=2 fv-pdf:// JPEG assets, got {list(pdf_assets.keys())}"
-    for k, jpg in pdf_assets.items():
-        assert len(jpg) > 200 and jpg[0] == 0xFF and jpg[1] == 0xD8, f"invalid JPEG asset {k}"
-    print(f"inline pdf raster OK: {len(pdf_assets)} JPEG page assets")
+assert len(pdf_assets) >= 2, f"expected >=2 fv-pdf:// JPEG assets, got {list(pdf_assets.keys())}"
+for k, jpg in pdf_assets.items():
+    assert len(jpg) > 200 and jpg[0] == 0xFF and jpg[1] == 0xD8, f"invalid JPEG asset {k}"
+print(f"inline pdf raster OK: {len(pdf_assets)} JPEG page assets")
+
+assert pdf_info["sizes"] == [[1224, 1584], [1440, 1080]], f"unexpected PDF geometry {pdf_info['sizes']}"
 
 # 2. Click "下载 PDF" button -> verify downloaded file SHA-256 matches original 100%
 eval_js("document.getElementById('fv-pdf-dl').click(); 'ok'")

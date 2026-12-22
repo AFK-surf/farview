@@ -80,8 +80,9 @@ moonbit_bytes_t fv_pdf_render_page(moonbit_bytes_t pdf_bytes, int32_t page_1base
     CGPDFDocumentRelease(doc);
     return empty;
   }
-  CGRect box = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
-  if (box.size.width <= 0 || box.size.height <= 0) {
+  CGRect box = CGRectIntersection(CGPDFPageGetBoxRect(page, kCGPDFMediaBox),
+                                  CGPDFPageGetBoxRect(page, kCGPDFCropBox));
+  if (CGRectIsEmpty(box)) {
     CGPDFDocumentRelease(doc);
     return empty;
   }
@@ -119,7 +120,7 @@ moonbit_bytes_t fv_pdf_render_page(moonbit_bytes_t pdf_bytes, int32_t page_1base
   // dimensions (bw x bh) first, then let CoreGraphics handle origin offset and /Rotate cleanly.
   CGContextScaleCTM(ctx, (double)pw / bw, (double)ph / bh);
   CGAffineTransform xform = CGPDFPageGetDrawingTransform(
-      page, kCGPDFMediaBox, CGRectMake(0, 0, bw, bh), 0, true);
+      page, kCGPDFCropBox, CGRectMake(0, 0, bw, bh), 0, true);
   CGContextConcatCTM(ctx, xform);
   CGContextDrawPDFPage(ctx, page);
   CGImageRef img = CGBitmapContextCreateImage(ctx);
@@ -452,7 +453,7 @@ moonbit_bytes_t fv_pdf_render_page(moonbit_bytes_t pdf_bytes, int32_t page_1base
   moonbit_bytes_t res = moonbit_make_bytes(0, 0);
   if (win_pdf_resolve_bin("pdftoppm", bin, sizeof(bin))) {
     const char* argv[] = {
-      bin, "-jpeg", "-r", dpi_s, "-scale-to", "1600",
+      bin, "-jpeg", "-cropbox", "-r", dpi_s, "-scale-to", "1600",
       "-f", page_s, "-l", page_s, "-singlefile",
       file, out_prefix, NULL
     };
@@ -474,7 +475,7 @@ moonbit_bytes_t fv_pdf_render_page(moonbit_bytes_t pdf_bytes, int32_t page_1base
     snprintf(l_arg, sizeof(l_arg), "-dLastPage=%d", page_1based);
     snprintf(o_arg, sizeof(o_arg), "-sOutputFile=%s", out_jpg);
     const char* argv[] = {
-      bin, "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=jpeg", r_arg, f_arg, l_arg, o_arg, file, NULL
+      bin, "-q", "-dNOPAUSE", "-dBATCH", "-dUseCropBox", "-sDEVICE=jpeg", r_arg, f_arg, l_arg, o_arg, file, NULL
     };
     if (win_pdf_run_capture(bin, argv, NULL, 0) >= 0) {
       res = win_pdf_read_file_bytes(out_jpg);
@@ -699,7 +700,7 @@ moonbit_bytes_t fv_pdf_render_page(moonbit_bytes_t pdf_bytes, int32_t page_1base
   moonbit_bytes_t res = moonbit_make_bytes(0, 0);
   if (pdf_resolve_bin("pdftoppm", bin, sizeof(bin))) {
     char* argv[] = {
-      bin, "-jpeg", "-r", dpi_s, "-scale-to", "1600",
+      bin, "-jpeg", "-cropbox", "-r", dpi_s, "-scale-to", "1600",
       "-f", page_s, "-l", page_s, "-singlefile",
       file, out_prefix, NULL
     };
@@ -719,7 +720,7 @@ moonbit_bytes_t fv_pdf_render_page(moonbit_bytes_t pdf_bytes, int32_t page_1base
     snprintf(l_arg, sizeof(l_arg), "-dLastPage=%d", page_1based);
     snprintf(o_arg, sizeof(o_arg), "-sOutputFile=%s", out_jpg);
     char* argv[] = {
-      bin, "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=jpeg", r_arg, f_arg, l_arg, o_arg, file, NULL
+      bin, "-q", "-dNOPAUSE", "-dBATCH", "-dUseCropBox", "-sDEVICE=jpeg", r_arg, f_arg, l_arg, o_arg, file, NULL
     };
     if (pdf_run_capture(bin, argv, NULL, 0) >= 0) {
       res = read_file_bytes(out_jpg);

@@ -1,6 +1,8 @@
-///| Built-in inline PDF viewer: HTML generation + CoreGraphics PDF page rasterization (`src/page/pdf_stub.c`).
-///| 1:1 port of `src/page/pdf.mbt`.
+///| Built-in inline PDF viewer with Folio rendering and a native fallback.
 
+import "folio"
+import "folio_render"
+import "jpeg"
 import "page_aux"
 import "raster"
 import "strs"
@@ -30,7 +32,7 @@ fn take_pdf_mb(p : Ptr) -> Bytes {
   out
 }
 
-pub fn pdf_page_count(pdf : Bytes) -> Int {
+fn native_pdf_page_count(pdf : Bytes) -> Int {
   if pdf.length() == 0 {
     return 0
   }
@@ -44,11 +46,132 @@ pub fn pdf_title(pdf : Bytes) -> String {
   take_pdf_mb(c_pdf_title(bytes_data_ptr(pdf), pdf.length())).to_string().trim()
 }
 
-pub fn pdf_render_page(pdf : Bytes, page_1based : Int, dpi : Int) -> Bytes {
+fn native_pdf_render_page(pdf : Bytes, page_1based : Int, dpi : Int) -> Bytes {
   if pdf.length() == 0 {
     return Bytes::new(0)
   }
   take_pdf_mb(c_pdf_render_page(bytes_data_ptr(pdf), pdf.length(), page_1based, dpi))
+}
+
+let pdf_max_edge : Int = 1600
+
+enum PdfRasterSource {
+  Folio
+  Native
+  PartialFolio
+  Unavailable
+}
+
+struct PdfRaster {
+  bytes : Bytes
+  source : PdfRasterSource
+  unsupported : Array[folio_render::UnsupportedFeature]
+}
+
+fn open_pdf(pdf : Bytes) -> Option[folio::Document] {
+  match folio::open(pdf, None, folio::Limits::default()) {
+    Ok(doc) => Some(doc)
+    Err(_) => None
+  }
+}
+
+pub fn pdf_page_count(pdf : Bytes) -> Int {
+  match open_pdf(pdf) {
+    Some(doc) => folio::page_count(doc)
+    None => native_pdf_page_count(pdf)
+  }
+}
+
+fn render_folio_pdf_page(doc : folio::Document, page : Int, dpi : Int) -> Result[folio_render::Pixmap, folio::FolioError] {
+  let (width, height) = folio::render_size(doc, page)?
+  let w = width.to_double()
+  let h = height.to_double()
+  let longest = if w > h { w } else { h }
+  let requested = dpi.to_double() / 72.0
+  let cap = pdf_max_edge.to_double() / longest
+  let scale = if requested < cap { requested } else { cap }
+  folio::render(doc, page, folio_render::RenderOptions::{ x_scale: scale, y_scale: scale, background: 0xFFFFFFFFU })
+}
+
+fn pdf_jpeg(width : Int, height : Int, rgba : Bytes) -> Bytes {
+  match jpeg::encode_rgba(width, height, rgba, quality=85) {
+    Ok(bytes) => bytes
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn bounded_native_pdf_page(pdf : Bytes, page_1based : Int, dpi : Int) -> Bytes {
+  let original = native_pdf_render_page(pdf, page_1based, dpi)
+  match raster::image_size(original) {
+    Some((w, h)) if w > pdf_max_edge || h > pdf_max_edge => {
+      match raster::decode_image(original) {
+        Some((w, h, rgba)) => {
+          let longest = if w > h { w } else { h }
+          let scale = pdf_max_edge.to_double() / longest.to_double()
+          let w0 = (w.to_double() * scale).to_int()
+          let h0 = (h.to_double() * scale).to_int()
+          let dw = if w0 < 1 { 1 } else { w0 }
+          let dh = if h0 < 1 { 1 } else { h0 }
+          pdf_jpeg(dw, dh, raster::downscale_rgba(rgba, w, h, dw, dh))
+        }
+        None => Bytes::new(0)
+      }
+    }
+    Some(_) => original
+    None => Bytes::new(0)
+  }
+}
+
+///| Identify which renderer supplied a page and retain Folio's skipped-feature diagnostics.
+fn select_pdf_raster(pixmap : Option[folio_render::Pixmap], native : () -> Bytes) -> PdfRaster {
+  let empty = Bytes::new(0)
+  let unsupported = match pixmap {
+    Some(img) => img.unsupported
+    None => []
+  }
+  match pixmap {
+    Some(img) if unsupported.length() == 0 => {
+      let encoded = pdf_jpeg(img.width, img.height, img.data)
+      if encoded.length() > 0 {
+        return PdfRaster::{ bytes: encoded, source: PdfRasterSource::Folio, unsupported }
+      }
+    }
+    _ => ()
+  }
+  let fallback = native()
+  if fallback.length() > 0 {
+    return PdfRaster::{ bytes: fallback, source: PdfRasterSource::Native, unsupported }
+  }
+  match pixmap {
+    Some(img) if unsupported.length() > 0 => {
+      let encoded = pdf_jpeg(img.width, img.height, img.data)
+      if encoded.length() > 0 {
+        return PdfRaster::{ bytes: encoded, source: PdfRasterSource::PartialFolio, unsupported }
+      }
+    }
+    _ => ()
+  }
+  PdfRaster::{ bytes: empty, source: PdfRasterSource::Unavailable, unsupported }
+}
+
+fn pdf_raster_page(doc : Option[folio::Document], pdf : Bytes, page_1based : Int, dpi : Int) -> PdfRaster {
+  let resolution = if dpi > 0 { dpi } else { 144 }
+  let pixmap = match doc {
+    Some(opened) =>
+    match render_folio_pdf_page(opened, page_1based - 1, resolution) {
+      Ok(img) => Some(img)
+      Err(_) => None
+    }
+    None => None
+  }
+  select_pdf_raster(pixmap, fn() { bounded_native_pdf_page(pdf, page_1based, resolution) })
+}
+
+pub fn pdf_render_page(pdf : Bytes, page_1based : Int, dpi : Int) -> Bytes {
+  if page_1based < 1 {
+    return Bytes::new(0)
+  }
+  pdf_raster_page(open_pdf(pdf), pdf, page_1based, dpi).bytes
 }
 
 pub fn pdf_has_magic(body : Bytes) -> Bool {
@@ -187,7 +310,11 @@ pub fn PdfViewerState::render_viewer_html(
     self.url = u
     self.name = filename
   }
-  let count = pdf_page_count(body)
+  let document = open_pdf(body)
+  let count = match document {
+    Some(opened) => folio::page_count(opened)
+    None => native_pdf_page_count(body)
+  }
   let t = pdf_title(body)
   let doc_title = if t != "" { t } else { filename }
   let render_count = if count > pdf_max_render_pages {
@@ -203,7 +330,7 @@ pub fn PdfViewerState::render_viewer_html(
   let mut rendered = 0
   let mut p = 1
   while p <= render_count {
-    let jpg = pdf_render_page(body, p, 144)
+    let jpg = pdf_raster_page(document, body, p, 144).bytes
     if jpg.length() > 0 {
       rendered = rendered + 1
       let key = "fv-pdf://page/" + ver.to_string() + "/" + p.to_string()
