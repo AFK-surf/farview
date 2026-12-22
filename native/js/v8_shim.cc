@@ -972,8 +972,22 @@ static void digest_call(const FunctionCallbackInfo<Value>& a) {
   a.GetReturnValue().Set(buf);
 }
 
+struct InflateOutput {
+  Isolate* isolate;
+  Local<ArrayBuffer> buffer;
+};
+
+extern "C" void fv_js_inflate_output(void* context, const void* data, int32_t len) {
+  auto* out = static_cast<InflateOutput*>(context);
+  out->buffer = ArrayBuffer::New(out->isolate, static_cast<size_t>(len));
+  if (len > 0) memcpy(out->buffer->GetBackingStore()->Data(), data, len);
+}
+
+extern "C" int32_t fv_js_inflate_deflate(int32_t raw, const void* data, int32_t len,
+                                        int32_t max_out, void* context);
+
 // __fvZlib(mode, format, bytes): WHATWG CompressionStream (mode=0) / DecompressionStream (mode=1)
-// using linked zlib ("gzip", "deflate", "deflate-raw"). Returns ArrayBuffer or throws TypeError.
+// Returns ArrayBuffer or throws TypeError.
 static void zlib_call(const FunctionCallbackInfo<Value>& a) {
   Isolate* iso = a.GetIsolate();
   Local<Context> c = iso->GetCurrentContext();
@@ -1008,6 +1022,17 @@ static void zlib_call(const FunctionCallbackInfo<Value>& a) {
     return;
   }
   constexpr size_t kMaxOut = 64u * 1024u * 1024u;
+  if (mode != 0 && wbits != 31 && n <= INT32_MAX) {
+    InflateOutput out{iso, {}};
+    const int32_t status = fv_js_inflate_deflate(wbits < 0 ? 1 : 0, data,
+                                                static_cast<int32_t>(n), kMaxOut, &out);
+    if (status == 0) {
+      a.GetReturnValue().Set(out.buffer);
+    } else {
+      throw_type(status == 1 ? "Decompressed output exceeds limit" : "Invalid compressed data");
+    }
+    return;
+  }
   constexpr size_t kChunk = 65536u;
   std::vector<unsigned char> out;
   unsigned char tmp[kChunk];
