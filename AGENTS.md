@@ -13,7 +13,7 @@ Pages run on a **host**, and a **client** lays them out and draws them with `inv
     write all JSON through it), `stage` (draws a tab as `invar` UI nodes).
     Shared pure-Pion packages (`brotli`, `charset_sniff`, `cookie`, `crypto`, `csp`, `css_color`, `csv`, `dash`,
     `encoding`, `exif`, `flate`, `gif`, `glsl`, `hls`, `http_cache`, `icc`, `ico`, `idna`, `mime`, `mp4`, `netaddr`,
-    `opentype`, `pdf`, `png`, `psl`, `rtp`, `sdp`, `strs`, `structured_fields`, `stun`, `unicode_linebreak`,
+    `opentype`, `pdf`, `png`, `psl`, `rtp`, `sctp`, `sdp`, `strs`, `structured_fields`, `stun`, `unicode_linebreak`,
     `unicode_segment`, `webm`, `webp`, `webvtt`, `wgsl`, `woff2`) are fetched from
     `AFK-surf/pion-packages` into `deps/pion-packages/packages/`.
   - Host runtime packages: `page` / `page_js` / `page_mid` / `page_aux` (DOM, scripts, prelude), `js` (V8 bridge),
@@ -87,7 +87,8 @@ bash tools/package_pion.sh                      # self-contained macOS/Linux rel
 
 Checks (see each script's header for what it asserts):
 
-- Host E2E: `tools/{agent,boundary,bytes,canvas_anim,files,media,mse_hls,oauth,passkeys,pdf_audio,realtime,storage,tab}.sh`.
+- Host E2E: `tools/{agent,boundary,bytes,canvas_anim,files,media,mse_hls,oauth,passkeys,pdf_audio,realtime,storage,tab}.sh`;
+  `tools/webrtc_interop.sh` for data channels against Chrome.
 - Layout vs Chrome (33 sites): `./run.sh [failures] [sites]`, `tools/first.py`, `tools/compare.py`.
 - WPT: serve locally with `tools/wpt-serve.sh <dir>` and run `tools/wpt.py` against it (do not depend on wpt.live);
   a change must not regress any file.

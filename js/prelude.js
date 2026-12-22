@@ -13938,11 +13938,8 @@
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out.buffer;
   };
-  const _rtcFire = (target, name, ev) => {
-    const h = target["on" + name];
-    if (typeof h === "function") { try { h.call(target, ev); } catch (e) { report(e); } }
-    target.dispatchEvent(ev);
-  };
+  // (dispatchEvent calls the `on` handler too)
+  const _rtcFire = (target, name, ev) => { target.dispatchEvent(ev); };
 
   class RTCSessionDescription {
     constructor(init = {}) {
@@ -14020,21 +14017,32 @@
   }
 
   class RTCDataChannel extends EventTarget {
-    constructor(pc, id, label, init) {
+    constructor(pc, cid, label, init) {
       super();
       this._pc = pc;
-      this.id = id;
-      this.label = String(label || "");
-      this.ordered = init && init.ordered !== undefined ? !!init.ordered : true;
-      this.protocol = init && init.protocol ? String(init.protocol) : "";
+      this._cid = cid;
+      this._low = 0;
+      this.id = init.id;
+      this.label = label;
+      this.ordered = init.ordered;
+      this.maxPacketLifeTime = init.maxPacketLifeTime;
+      this.maxRetransmits = init.maxRetransmits;
+      this.protocol = init.protocol;
+      this.negotiated = init.negotiated;
       this.readyState = "connecting";
-      this.bufferedAmount = 0;
-      this.bufferedAmountLowThreshold = 0;
       this.binaryType = "arraybuffer";
       this.onopen = null;
       this.onmessage = null;
+      this.onbufferedamountlow = null;
+      this.onclosing = null;
       this.onclose = null;
       this.onerror = null;
+    }
+    get bufferedAmount() { return +raw(134, 15, this._pc._id, this._cid, ""); }
+    get bufferedAmountLowThreshold() { return this._low; }
+    set bufferedAmountLowThreshold(v) {
+      this._low = v >>> 0;
+      raw(134, 16, this._pc._id, this._cid + "\t" + Math.min(this._low, 0x7fffffff), "");
     }
     send(data) {
       if (this.readyState !== "open") throw new DOMException("RTCDataChannel.readyState is not 'open'", "InvalidStateError");
@@ -14050,12 +14058,18 @@
       } else {
         payload = String(data);
       }
-      const res = raw(134, 7, this._pc._id, this.id + "\t" + (isBin ? "1" : "0"), payload);
+      const res = raw(134, 7, this._pc._id, this._cid + "\t" + (isBin ? "1" : "0"), payload);
       if (res.startsWith("!error:")) throw new DOMException(res.slice(7), "OperationError");
     }
     close() {
+      if (this.readyState === "closing" || this.readyState === "closed") return;
+      this.readyState = "closing";
+      raw(134, 14, this._pc._id, this._cid, "");
+    }
+    _closed() {
       if (this.readyState === "closed") return;
       this.readyState = "closed";
+      this._pc._dcs.delete(this._cid);
       _rtcFire(this, "close", new Event("close"));
     }
   }
@@ -14197,12 +14211,25 @@
       if (r.startsWith("!error:")) return Promise.reject(new DOMException(r.slice(7), "OperationError"));
       return Promise.resolve();
     }
-    createDataChannel(label, init = {}) {
-      const r = raw(134, 6, this._id, String(label || ""), "");
-      if (r.startsWith("!error:")) throw new DOMException(r.slice(7), "InvalidStateError");
+    createDataChannel(label, init) {
+      if (this.connectionState === "closed") throw new DOMException("RTCPeerConnection is closed", "InvalidStateError");
+      label = String(label);
+      init = init || {};
+      const limit = v => v === undefined || v === null ? null : v & 0xffff;
+      const o = {
+        ordered: init.ordered === undefined ? true : !!init.ordered,
+        maxPacketLifeTime: limit(init.maxPacketLifeTime),
+        maxRetransmits: limit(init.maxRetransmits),
+        protocol: init.protocol === undefined ? "" : String(init.protocol),
+        negotiated: !!init.negotiated,
+        id: init.negotiated ? limit(init.id) : null,
+      };
+      if (o.maxPacketLifeTime !== null && o.maxRetransmits !== null) throw new TypeError("maxPacketLifeTime and maxRetransmits are both set");
+      if (o.negotiated && o.id === null) throw new TypeError("a negotiated data channel needs an id");
+      const r = raw(134, 6, this._id, label, [o.ordered ? 1 : 0, o.maxRetransmits ?? -1, o.maxPacketLifeTime ?? -1, o.id ?? -1, o.protocol].join("\t"));
+      if (r.startsWith("!error:")) throw new DOMException(r.slice(7), "OperationError");
       const cid = +r;
-      const dc = new RTCDataChannel(this, cid, label, init);
-      if (this.connectionState === "connected") dc.readyState = "open";
+      const dc = new RTCDataChannel(this, cid, label, o);
       this._dcs.set(cid, dc);
       return dc;
     }
@@ -14246,7 +14273,7 @@
       this.connectionState = "closed";
       this.iceConnectionState = "closed";
       this.signalingState = "closed";
-      for (const dc of this._dcs.values()) dc.close();
+      for (const dc of [...this._dcs.values()]) dc._closed();
     }
   }
 
@@ -14327,14 +14354,15 @@
         if (connChanged) _rtcFire(pc, "connectionstatechange", new Event("connectionstatechange"));
       } else if (item.ev === "dcopen") {
         const dc = pc._dcs.get(item.cid);
-        if (dc && dc.readyState !== "open") {
+        if (dc && dc.readyState === "connecting") {
+          dc.id = item.sid;
           dc.readyState = "open";
           _rtcFire(dc, "open", new Event("open"));
         }
       } else if (item.ev === "datachannel") {
         let dc = pc._dcs.get(item.cid);
         if (!dc) {
-          dc = new RTCDataChannel(pc, item.cid, item.label, {});
+          dc = new RTCDataChannel(pc, item.cid, item.label, item.init);
           dc.readyState = "open";
           pc._dcs.set(item.cid, dc);
           const ev = new Event("datachannel");
@@ -14343,11 +14371,17 @@
         }
       } else if (item.ev === "dcmsg") {
         const dc = pc._dcs.get(item.cid);
-        if (dc) {
+        if (dc && dc.readyState === "open") {
           const ev = new Event("message");
           ev.data = item.binary ? _rtcB64Decode(item.data) : item.data;
           _rtcFire(dc, "message", ev);
         }
+      } else if (item.ev === "dclow") {
+        const dc = pc._dcs.get(item.cid);
+        if (dc) _rtcFire(dc, "bufferedamountlow", new Event("bufferedamountlow"));
+      } else if (item.ev === "dcclose") {
+        const dc = pc._dcs.get(item.cid);
+        if (dc) dc._closed();
       }
     }
   };
