@@ -6,8 +6,8 @@ Instead of streaming video frames or opaque draw commands, the host synchronizes
 
 ## Architecture
 
-- **`pion/packages/`** — pure-Pion workspace packages (51 package manifests total including `pion/cmd/`, plus shared packages from `AFK-surf/pion-packages`):
-  - **Portable core** (shared by host and client, zero host V8/`fetch`/OS-only stubs): `html`, `css`, `layout`, `url`, `display`, `doc` (synced DOM), `proto` (wire protocol), `fvpaint` (`paint/`), `intmap`, `fvdmath` (`dmath/`), `stage` (draws a tab as `invar` UI nodes). Shared pure-Pion packages (`brotli`, `cookie`, `crypto`, `css_color`, `dash`, `encoding`, `exif`, `gif`, `glsl`, `hls`, `http_cache`, `idna`, `mime`, `mp4`, `opentype`, `pdf`, `rtp`, `sdp`, `structured_fields`, `stun`, `unicode_linebreak`, `unicode_segment`, `webm`, `webp`, `webvtt`, `wgsl`, `woff2`) are fetched from [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) into `deps/pion-packages/packages/`.
+- **`pion/packages/`** — pure-Pion workspace packages (49 package manifests total including `pion/cmd/`, plus shared packages from `AFK-surf/pion-packages`):
+  - **Portable core** (shared by host and client, zero host V8/`fetch`/OS-only stubs): `html`, `css`, `layout`, `url`, `display`, `doc` (synced DOM), `proto` (wire protocol), `fvpaint` (`paint/`), `intmap`, `fvjson` (`std/json` with browser leniency), `stage` (draws a tab as `invar` UI nodes). Shared pure-Pion packages (`brotli`, `charset_sniff`, `cookie`, `crypto`, `csp`, `css_color`, `csv`, `dash`, `encoding`, `exif`, `gif`, `glsl`, `hls`, `http_cache`, `icc`, `ico`, `idna`, `mime`, `mp4`, `netaddr`, `opentype`, `pdf`, `png`, `psl`, `rtp`, `sdp`, `strs`, `structured_fields`, `stun`, `unicode_linebreak`, `unicode_segment`, `webm`, `webp`, `webvtt`, `wgsl`, `woff2`) are fetched from [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) into `deps/pion-packages/packages/`.
   - **Host runtime**: `page` / `page_js` / `page_mid` / `page_aux` (DOM, scripts, prelude), `js` (V8 bridge via `libnode`), `fetch` and `net` (`curl-impersonate`), `hostfont` (host `FontBackend`), `raster` (`invar/skia` + `invar/pixels` + `invar/svg` + `invar/font`), `wire`, `media`, `webauthn`, `agent_cli`, `host_core`, `farview_core` (PDF export via shared `AFK-surf/pion-packages` `pdf`).
 - **`pion/cmd/`** — 10 native binaries: `host`, `agent`, `app` (Farview's `invar` desktop client), `wpt`, `layout`, `probe`, `docshot`, `html5lib`, `jsprobe`, `unpack`.
 - **`native/`** — C/C++ shims linked by host packages (`net`, `fetch`, `js`, `hostfont`, `page`).
@@ -36,7 +36,7 @@ for c in host wpt agent layout probe html5lib jsprobe unpack; do
   pionc check --json "pion/cmd/$c"
 done
 
-# 3. Full unit test suite across all workspace packages (1,577 tests)
+# 3. Full unit test suite across all workspace packages (1,488 tests)
 pionc test --deps --json pion/packages
 
 # 4. Build native binaries
