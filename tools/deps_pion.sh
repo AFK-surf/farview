@@ -35,6 +35,7 @@ sync_git_dep() {
 
 sync_git_dep https://github.com/AFK-surf/invar.git "$INVAR_REV" deps/invar invar
 sync_git_dep https://github.com/AFK-surf/pion-packages.git "$PION_PACKAGES_REV" deps/pion-packages pion-packages
+sync_git_dep https://github.com/AFK-surf/pion-native.git "$PION_NATIVE_REV" deps/pion-native pion-native
 
 sha256_verify() {
   expected="$1"

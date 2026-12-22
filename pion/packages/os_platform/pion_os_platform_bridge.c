@@ -71,22 +71,12 @@ int32_t pion_os_vault_open(const void *key32,
                        (uint8_t *)out_buf, out_cap);
 }
 
-int32_t pion_os_keychain_probe_os(void) {
-  return fv_keychain_probe_os();
+int32_t pion_os_vault_test_key(void *out_key32) {
+  return fv_vault_test_key((uint8_t *)out_key32);
 }
 
-int32_t pion_os_vault_get_or_create_master_key(const void *svc, int32_t svc_len,
-                                               const void *acc, int32_t acc_len,
-                                               void *out_key32) {
-  char *s = dup_cstr(svc, svc_len);
-  char *a = dup_cstr(acc, acc_len);
-  int32_t res = 0;
-  if (s && a && out_key32) {
-    res = fv_vault_get_or_create_master_key(s, a, (uint8_t *)out_key32);
-  }
-  free(s);
-  free(a);
-  return res;
+int32_t pion_os_vault_random_key(void *out_key32) {
+  return fv_vault_random_key((uint8_t *)out_key32);
 }
 
 int32_t pion_os_setenv(const void *name, int32_t name_len,

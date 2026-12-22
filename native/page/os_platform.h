@@ -46,8 +46,7 @@ int32_t fv_clipboard_read(const char *mime, void *out_buf, int32_t cap);
 int32_t fv_clipboard_types(char *out_buf, int32_t cap);
 
 /* ============================================================================
- * 2. Credential / Cookie Vault Encryption (AES-256-GCM via BoringSSL +
- *    macOS Keychain via dlopen Security.framework).
+ * 2. Credential / Cookie Vault Encryption (AES-256-GCM via BoringSSL).
  * ============================================================================ */
 
 /* AES-256-GCM seal: out = nonce(12B) || ciphertext(pt_len) || tag(16B).
@@ -64,24 +63,9 @@ int32_t fv_vault_open(const uint8_t *key32,
                       const uint8_t *aad, int32_t aad_len,
                       uint8_t *out_buf, int32_t out_cap);
 
-/* Read-only probe: returns 1 if macOS Security.framework Keychain symbols were
- * dynamically loaded via dlopen; 0 otherwise. */
-int32_t fv_keychain_probe_os(void);
-
-/* Keychain generic password helpers (macOS dlopen Security.framework).
- * Never invoked when FV_VAULT_TEST_KEY is set. */
-int32_t fv_keychain_write(const char *service, const char *account,
-                          const uint8_t *data, int32_t len);
-int32_t fv_keychain_read(const char *service, const char *account,
-                         uint8_t *out_buf, int32_t cap);
-int32_t fv_keychain_delete(const char *service, const char *account);
-
-/* Obtain or create a 32-byte master key.
- * If env FV_VAULT_TEST_KEY is set and non-empty, derives a deterministic 32-byte
- * key without touching macOS Keychain (for headless CI tests).
- * Returns 1 on success, 0 on failure. */
-int32_t fv_vault_get_or_create_master_key(const char *service, const char *account,
-                                          uint8_t out_key32[32]);
+/* Headless key override and CSPRNG for new vault keys. */
+int32_t fv_vault_test_key(uint8_t out_key32[32]);
+int32_t fv_vault_random_key(uint8_t out_key32[32]);
 
 /* Process environment helpers for deterministic testing. */
 int32_t fv_os_setenv(const char *name, const char *val);

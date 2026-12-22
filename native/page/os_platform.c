@@ -1,8 +1,7 @@
 // Farview OS-level platform integration layer:
 //   1. Rich multi-format clipboard (macOS NSPasteboard via dlopen AppKit + ObjC runtime;
 //      FV_CLIPBOARD_MEM=1 / Linux in-process fallback).
-//   2. Credential/cookie AES-256-GCM vault (BoringSSL from libcurl-impersonate) +
-//      macOS Keychain via dlopen Security.framework (with FV_VAULT_TEST_KEY headless mode).
+//   2. Credential/cookie AES-256-GCM vault (BoringSSL from libcurl-impersonate).
 // Pure C, zero .m sources, zero new hard-linked frameworks, 0 warnings under -Wall -Wextra.
 
 #if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
@@ -734,116 +733,8 @@ int32_t fv_clipboard_types(char *out_buf, int32_t cap) {
 }
 
 /* ============================================================================
- * Part 2: AES-256-GCM Credential Vault (BoringSSL) + macOS Keychain (dlopen)
+ * Part 2: AES-256-GCM Credential Vault (BoringSSL)
  * ============================================================================ */
-
-#ifdef __APPLE__
-
-typedef const void *FvCFTypeRef;
-typedef const void *FvCFStringRef;
-typedef const void *FvCFDictionaryRef;
-typedef const void *FvCFDataRef;
-typedef long FvCFIndex;
-
-#define FV_CF_STR_UTF8  0x08000100u
-
-typedef struct {
-  int initialized;
-  int cf_ok;
-  int sec_ok;
-  void *h_cf;
-  void *h_sec;
-
-  /* CoreFoundation */
-  FvCFStringRef (*CFStringCreateWithCString)(const void *alloc, const char *cStr, uint32_t encoding);
-  FvCFDictionaryRef (*CFDictionaryCreate)(const void *alloc, const void **keys, const void **values,
-                                          FvCFIndex numValues, const void *keyCallBacks, const void *valCallBacks);
-  FvCFDataRef (*CFDataCreate)(const void *alloc, const uint8_t *bytes, FvCFIndex length);
-  FvCFIndex (*CFDataGetLength)(FvCFDataRef data);
-  const uint8_t *(*CFDataGetBytePtr)(FvCFDataRef data);
-  unsigned long (*CFGetTypeID)(FvCFTypeRef cf);
-  unsigned long (*CFDataGetTypeID)(void);
-  void (*CFRelease)(FvCFTypeRef cf);
-  const void *kCFTypeDictionaryKeyCallBacks;
-  const void *kCFTypeDictionaryValueCallBacks;
-  FvCFTypeRef kCFBooleanTrue;
-
-  /* Security.framework Keychain */
-  int32_t (*SecItemCopyMatching)(FvCFDictionaryRef query, FvCFTypeRef *result);
-  int32_t (*SecItemAdd)(FvCFDictionaryRef attributes, FvCFTypeRef *result);
-  int32_t (*SecItemDelete)(FvCFDictionaryRef query);
-  FvCFTypeRef kSecClass;
-  FvCFTypeRef kSecClassGenericPassword;
-  FvCFTypeRef kSecAttrService;
-  FvCFTypeRef kSecAttrAccount;
-  FvCFTypeRef kSecValueData;
-  FvCFTypeRef kSecReturnData;
-  FvCFTypeRef kSecMatchLimit;
-  FvCFTypeRef kSecMatchLimitOne;
-} FvAppleSysAPI;
-
-static FvAppleSysAPI g_sys = {0};
-static pthread_mutex_t g_sys_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static FvCFTypeRef dlsym_cf_const(void *h, const char *name) {
-  const void *const *p = (const void *const *)dlsym(h, name);
-  return p ? *p : NULL;
-}
-
-static void load_apple_sys_api(void) {
-  pthread_mutex_lock(&g_sys_mu);
-  if (g_sys.initialized) {
-    pthread_mutex_unlock(&g_sys_mu);
-    return;
-  }
-  g_sys.initialized = 1;
-  g_sys.h_cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
-  if (g_sys.h_cf) {
-    g_sys.CFStringCreateWithCString =
-        (FvCFStringRef (*)(const void *, const char *, uint32_t))dlsym(g_sys.h_cf, "CFStringCreateWithCString");
-    g_sys.CFDictionaryCreate =
-        (FvCFDictionaryRef (*)(const void *, const void **, const void **, FvCFIndex, const void *, const void *))
-            dlsym(g_sys.h_cf, "CFDictionaryCreate");
-    g_sys.CFDataCreate = (FvCFDataRef (*)(const void *, const uint8_t *, FvCFIndex))dlsym(g_sys.h_cf, "CFDataCreate");
-    g_sys.CFDataGetLength = (FvCFIndex (*)(FvCFDataRef))dlsym(g_sys.h_cf, "CFDataGetLength");
-    g_sys.CFDataGetBytePtr = (const uint8_t *(*)(FvCFDataRef))dlsym(g_sys.h_cf, "CFDataGetBytePtr");
-    g_sys.CFGetTypeID = (unsigned long (*)(FvCFTypeRef))dlsym(g_sys.h_cf, "CFGetTypeID");
-    g_sys.CFDataGetTypeID = (unsigned long (*)(void))dlsym(g_sys.h_cf, "CFDataGetTypeID");
-    g_sys.CFRelease = (void (*)(FvCFTypeRef))dlsym(g_sys.h_cf, "CFRelease");
-    g_sys.kCFTypeDictionaryKeyCallBacks = dlsym(g_sys.h_cf, "kCFTypeDictionaryKeyCallBacks");
-    g_sys.kCFTypeDictionaryValueCallBacks = dlsym(g_sys.h_cf, "kCFTypeDictionaryValueCallBacks");
-    g_sys.kCFBooleanTrue = dlsym_cf_const(g_sys.h_cf, "kCFBooleanTrue");
-
-    if (g_sys.CFStringCreateWithCString && g_sys.CFGetTypeID && g_sys.CFRelease) {
-      g_sys.cf_ok = 1;
-    }
-  }
-
-  g_sys.h_sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY | RTLD_LOCAL);
-  if (g_sys.cf_ok && g_sys.h_sec && g_sys.CFDictionaryCreate && g_sys.CFDataCreate &&
-      g_sys.CFDataGetLength && g_sys.CFDataGetBytePtr && g_sys.CFDataGetTypeID && g_sys.kCFBooleanTrue) {
-    g_sys.SecItemCopyMatching =
-        (int32_t (*)(FvCFDictionaryRef, FvCFTypeRef *))dlsym(g_sys.h_sec, "SecItemCopyMatching");
-    g_sys.SecItemAdd = (int32_t (*)(FvCFDictionaryRef, FvCFTypeRef *))dlsym(g_sys.h_sec, "SecItemAdd");
-    g_sys.SecItemDelete = (int32_t (*)(FvCFDictionaryRef))dlsym(g_sys.h_sec, "SecItemDelete");
-    g_sys.kSecClass = dlsym_cf_const(g_sys.h_sec, "kSecClass");
-    g_sys.kSecClassGenericPassword = dlsym_cf_const(g_sys.h_sec, "kSecClassGenericPassword");
-    g_sys.kSecAttrService = dlsym_cf_const(g_sys.h_sec, "kSecAttrService");
-    g_sys.kSecAttrAccount = dlsym_cf_const(g_sys.h_sec, "kSecAttrAccount");
-    g_sys.kSecValueData = dlsym_cf_const(g_sys.h_sec, "kSecValueData");
-    g_sys.kSecReturnData = dlsym_cf_const(g_sys.h_sec, "kSecReturnData");
-    g_sys.kSecMatchLimit = dlsym_cf_const(g_sys.h_sec, "kSecMatchLimit");
-    g_sys.kSecMatchLimitOne = dlsym_cf_const(g_sys.h_sec, "kSecMatchLimitOne");
-    if (g_sys.SecItemCopyMatching && g_sys.SecItemAdd && g_sys.SecItemDelete &&
-        g_sys.kSecClass && g_sys.kSecClassGenericPassword && g_sys.kSecAttrService &&
-        g_sys.kSecAttrAccount && g_sys.kSecValueData && g_sys.kSecReturnData &&
-        g_sys.kSecMatchLimit && g_sys.kSecMatchLimitOne) {
-      g_sys.sec_ok = 1;
-    }
-  }
-  pthread_mutex_unlock(&g_sys_mu);
-}
-#endif /* __APPLE__ */
 
 typedef struct evp_aead_st EVP_AEAD;
 typedef struct evp_aead_ctx_st EVP_AEAD_CTX;
@@ -943,239 +834,6 @@ int32_t fv_vault_open(const uint8_t *key32,
   return (int32_t)pt_len;
 }
 
-#ifdef _WIN32
-
-#define FV_CRED_TYPE_GENERIC          1u
-#define FV_CRED_PERSIST_LOCAL_MACHINE 2u
-
-typedef struct {
-  DWORD Flags;
-  DWORD Type;
-  LPWSTR TargetName;
-  LPWSTR Comment;
-  FILETIME LastWritten;
-  DWORD CredentialBlobSize;
-  LPBYTE CredentialBlob;
-  DWORD Persist;
-  DWORD AttributeCount;
-  void *Attributes;
-  LPWSTR TargetAlias;
-  LPWSTR UserName;
-} FvWinCredentialW;
-
-typedef struct {
-  int initialized;
-  int ok;
-  void *h_advapi;
-  BOOL (WINAPI *CredReadW)(LPCWSTR TargetName, DWORD Type, DWORD Flags, FvWinCredentialW **Credential);
-  BOOL (WINAPI *CredWriteW)(FvWinCredentialW *Credential, DWORD Flags);
-  BOOL (WINAPI *CredDeleteW)(LPCWSTR TargetName, DWORD Type, DWORD Flags);
-  void (WINAPI *CredFree)(PVOID Buffer);
-} FvWinCredAPI;
-
-static FvWinCredAPI g_wincred = {0};
-static pthread_mutex_t g_wincred_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static int load_wincred_api(void) {
-  pthread_mutex_lock(&g_wincred_mu);
-  if (g_wincred.initialized) {
-    int ok = g_wincred.ok;
-    pthread_mutex_unlock(&g_wincred_mu);
-    return ok;
-  }
-  g_wincred.initialized = 1;
-  g_wincred.h_advapi = dlopen("advapi32.dll", RTLD_LAZY | RTLD_LOCAL);
-  if (g_wincred.h_advapi) {
-    g_wincred.CredReadW = (BOOL (WINAPI *)(LPCWSTR, DWORD, DWORD, FvWinCredentialW **))dlsym(g_wincred.h_advapi, "CredReadW");
-    g_wincred.CredWriteW = (BOOL (WINAPI *)(FvWinCredentialW *, DWORD))dlsym(g_wincred.h_advapi, "CredWriteW");
-    g_wincred.CredDeleteW = (BOOL (WINAPI *)(LPCWSTR, DWORD, DWORD))dlsym(g_wincred.h_advapi, "CredDeleteW");
-    g_wincred.CredFree = (void (WINAPI *)(PVOID))dlsym(g_wincred.h_advapi, "CredFree");
-    if (g_wincred.CredReadW && g_wincred.CredWriteW && g_wincred.CredDeleteW && g_wincred.CredFree) {
-      g_wincred.ok = 1;
-    }
-  }
-  int ok = g_wincred.ok;
-  pthread_mutex_unlock(&g_wincred_mu);
-  return ok;
-}
-
-static int wincred_make_target(const char *service, const char *account, WCHAR *out_w, int cap_w) {
-  char target_u8[512];
-  int n = snprintf(target_u8, sizeof(target_u8), "%s/%s", service, account);
-  if (n <= 0 || n >= (int)sizeof(target_u8)) return 0;
-  int wn = MultiByteToWideChar(CP_UTF8, 0, target_u8, -1, out_w, cap_w);
-  return wn > 0 ? 1 : 0;
-}
-
-#endif /* _WIN32 */
-
-int32_t fv_keychain_probe_os(void) {
-#ifdef __APPLE__
-  load_apple_sys_api();
-  return g_sys.sec_ok ? 1 : 0;
-#elif defined(_WIN32)
-  return load_wincred_api() ? 1 : 0;
-#else
-  return 0;
-#endif
-}
-
-int32_t fv_keychain_delete(const char *service, const char *account) {
-#ifdef __APPLE__
-  if (!service || !account) return 0;
-  load_apple_sys_api();
-  if (!g_sys.sec_ok) return 0;
-  FvCFStringRef s_svc = g_sys.CFStringCreateWithCString(NULL, service, FV_CF_STR_UTF8);
-  FvCFStringRef s_acc = g_sys.CFStringCreateWithCString(NULL, account, FV_CF_STR_UTF8);
-  if (!s_svc || !s_acc) {
-    if (s_svc) g_sys.CFRelease(s_svc);
-    if (s_acc) g_sys.CFRelease(s_acc);
-    return 0;
-  }
-  const void *keys[3] = { g_sys.kSecClass, g_sys.kSecAttrService, g_sys.kSecAttrAccount };
-  const void *vals[3] = { g_sys.kSecClassGenericPassword, s_svc, s_acc };
-  FvCFDictionaryRef q = g_sys.CFDictionaryCreate(
-      NULL, keys, vals, 3, g_sys.kCFTypeDictionaryKeyCallBacks, g_sys.kCFTypeDictionaryValueCallBacks);
-  g_sys.CFRelease(s_svc);
-  g_sys.CFRelease(s_acc);
-  if (!q) return 0;
-  int32_t status = g_sys.SecItemDelete(q);
-  g_sys.CFRelease(q);
-  /* errSecSuccess (0) or errSecItemNotFound (-25300) */
-  return (status == 0 || status == -25300) ? 1 : 0;
-#elif defined(_WIN32)
-  if (!service || !account || !load_wincred_api()) return 0;
-  WCHAR target[512];
-  if (!wincred_make_target(service, account, target, 512)) return 0;
-  if (g_wincred.CredDeleteW(target, FV_CRED_TYPE_GENERIC, 0)) return 1;
-  return (GetLastError() == ERROR_NOT_FOUND) ? 1 : 0;
-#else
-  (void)service;
-  (void)account;
-  return 0;
-#endif
-}
-
-int32_t fv_keychain_write(const char *service, const char *account,
-                          const uint8_t *data, int32_t len) {
-#ifdef __APPLE__
-  if (!service || !account || !data || len <= 0) return 0;
-  load_apple_sys_api();
-  if (!g_sys.sec_ok) return 0;
-  (void)fv_keychain_delete(service, account);
-
-  FvCFStringRef s_svc = g_sys.CFStringCreateWithCString(NULL, service, FV_CF_STR_UTF8);
-  FvCFStringRef s_acc = g_sys.CFStringCreateWithCString(NULL, account, FV_CF_STR_UTF8);
-  FvCFDataRef d_val = g_sys.CFDataCreate(NULL, data, (FvCFIndex)len);
-  if (!s_svc || !s_acc || !d_val) {
-    if (s_svc) g_sys.CFRelease(s_svc);
-    if (s_acc) g_sys.CFRelease(s_acc);
-    if (d_val) g_sys.CFRelease(d_val);
-    return 0;
-  }
-  const void *keys[4] = { g_sys.kSecClass, g_sys.kSecAttrService, g_sys.kSecAttrAccount, g_sys.kSecValueData };
-  const void *vals[4] = { g_sys.kSecClassGenericPassword, s_svc, s_acc, d_val };
-  FvCFDictionaryRef attrs = g_sys.CFDictionaryCreate(
-      NULL, keys, vals, 4, g_sys.kCFTypeDictionaryKeyCallBacks, g_sys.kCFTypeDictionaryValueCallBacks);
-  g_sys.CFRelease(s_svc);
-  g_sys.CFRelease(s_acc);
-  g_sys.CFRelease(d_val);
-  if (!attrs) return 0;
-  int32_t status = g_sys.SecItemAdd(attrs, NULL);
-  g_sys.CFRelease(attrs);
-  return (status == 0) ? 1 : 0;
-#elif defined(_WIN32)
-  if (!service || !account || !data || len <= 0 || !load_wincred_api()) return 0;
-  WCHAR target[512];
-  WCHAR user[256];
-  if (!wincred_make_target(service, account, target, 512)) return 0;
-  if (MultiByteToWideChar(CP_UTF8, 0, account, -1, user, 256) <= 0) return 0;
-  FvWinCredentialW cred;
-  memset(&cred, 0, sizeof(cred));
-  cred.Type = FV_CRED_TYPE_GENERIC;
-  cred.TargetName = target;
-  cred.CredentialBlobSize = (DWORD)len;
-  cred.CredentialBlob = (LPBYTE)data;
-  cred.Persist = FV_CRED_PERSIST_LOCAL_MACHINE;
-  cred.UserName = user;
-  return g_wincred.CredWriteW(&cred, 0) ? 1 : 0;
-#else
-  (void)service;
-  (void)account;
-  (void)data;
-  (void)len;
-  return 0;
-#endif
-}
-
-int32_t fv_keychain_read(const char *service, const char *account,
-                         uint8_t *out_buf, int32_t cap) {
-#ifdef __APPLE__
-  if (!service || !account || !out_buf || cap <= 0) return -1;
-  load_apple_sys_api();
-  if (!g_sys.sec_ok) return -1;
-
-  FvCFStringRef s_svc = g_sys.CFStringCreateWithCString(NULL, service, FV_CF_STR_UTF8);
-  FvCFStringRef s_acc = g_sys.CFStringCreateWithCString(NULL, account, FV_CF_STR_UTF8);
-  if (!s_svc || !s_acc) {
-    if (s_svc) g_sys.CFRelease(s_svc);
-    if (s_acc) g_sys.CFRelease(s_acc);
-    return -1;
-  }
-  const void *keys[5] = {
-    g_sys.kSecClass, g_sys.kSecAttrService, g_sys.kSecAttrAccount,
-    g_sys.kSecReturnData, g_sys.kSecMatchLimit
-  };
-  const void *vals[5] = {
-    g_sys.kSecClassGenericPassword, s_svc, s_acc,
-    g_sys.kCFBooleanTrue, g_sys.kSecMatchLimitOne
-  };
-  FvCFDictionaryRef q = g_sys.CFDictionaryCreate(
-      NULL, keys, vals, 5, g_sys.kCFTypeDictionaryKeyCallBacks, g_sys.kCFTypeDictionaryValueCallBacks);
-  g_sys.CFRelease(s_svc);
-  g_sys.CFRelease(s_acc);
-  if (!q) return -1;
-
-  FvCFTypeRef result = NULL;
-  int32_t status = g_sys.SecItemCopyMatching(q, &result);
-  g_sys.CFRelease(q);
-  if (status != 0 || !result) return -1;
-
-  int32_t copied = -1;
-  if (g_sys.CFGetTypeID(result) == g_sys.CFDataGetTypeID()) {
-    FvCFIndex n = g_sys.CFDataGetLength(result);
-    const uint8_t *ptr = g_sys.CFDataGetBytePtr(result);
-    if (n >= 0 && ptr) {
-      int32_t to_copy = (n > (FvCFIndex)cap) ? cap : (int32_t)n;
-      memcpy(out_buf, ptr, (size_t)to_copy);
-      copied = to_copy;
-    }
-  }
-  g_sys.CFRelease(result);
-  return copied;
-#elif defined(_WIN32)
-  if (!service || !account || !out_buf || cap <= 0 || !load_wincred_api()) return -1;
-  WCHAR target[512];
-  if (!wincred_make_target(service, account, target, 512)) return -1;
-  FvWinCredentialW *cred = NULL;
-  if (!g_wincred.CredReadW(target, FV_CRED_TYPE_GENERIC, 0, &cred) || !cred) return -1;
-  int32_t copied = -1;
-  if (cred->CredentialBlob && cred->CredentialBlobSize > 0) {
-    int32_t to_copy = (cred->CredentialBlobSize > (DWORD)cap) ? cap : (int32_t)cred->CredentialBlobSize;
-    memcpy(out_buf, cred->CredentialBlob, (size_t)to_copy);
-    copied = to_copy;
-  }
-  g_wincred.CredFree(cred);
-  return copied;
-#else
-  (void)service;
-  (void)account;
-  (void)out_buf;
-  (void)cap;
-  return -1;
-#endif
-}
-
 static int hex_nibble(int c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -1183,10 +841,7 @@ static int hex_nibble(int c) {
   return -1;
 }
 
-int32_t fv_vault_get_or_create_master_key(const char *service, const char *account,
-                                          uint8_t out_key32[32]) {
-  if (!out_key32) return 0;
-
+int32_t fv_vault_test_key(uint8_t out_key32[32]) {
   /* Deterministic headless CI override — never triggers OS Keychain / Credential Manager */
   const char *test_key = getenv("FV_VAULT_TEST_KEY");
   if (test_key && test_key[0]) {
@@ -1209,19 +864,11 @@ int32_t fv_vault_get_or_create_master_key(const char *service, const char *accou
     return 1;
   }
 
-  if (!service || !service[0] || !account || !account[0]) return 0;
-
-#if defined(__APPLE__) || defined(_WIN32)
-  int32_t got = fv_keychain_read(service, account, out_key32, 32);
-  if (got == 32) return 1;
-  uint8_t fresh[32];
-  if (RAND_bytes(fresh, 32) != 1) return 0;
-  if (fv_keychain_write(service, account, fresh, 32)) {
-    memcpy(out_key32, fresh, 32);
-    return 1;
-  }
-#endif
   return 0;
+}
+
+int32_t fv_vault_random_key(uint8_t out_key32[32]) {
+  return RAND_bytes(out_key32, 32) == 1;
 }
 
 int32_t fv_os_setenv(const char *name, const char *val) {
