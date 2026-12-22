@@ -76,7 +76,7 @@ vars; this file holds only what you must not get wrong.
 sh tools/deps_pion.sh                           # fetches pinned deps/invar + deps/curl-impersonate
 pionc fmt --check --json pion/packages pion/cmd # formatting check
 pionc check --json pion/packages                # fast typecheck across 38 library + 11 cmd = 49 manifests
-pionc test --deps --json pion/packages          # full workspace unit test suite (1,488 tests)
+pionc test --deps --json pion/packages          # full workspace unit test suite (1,487 tests)
 pionc build pion/cmd/host -o out/pion-host      # build native binary (host/agent/app/wpt/layout/...)
 bash tools/package_pion.sh                      # self-contained macOS/Linux release tarball in dist/
 ```
