@@ -9,6 +9,9 @@
 #   7. listing fails / hangs                   -> exit 0, next prefix still pruned; a hang is cut at the call cap
 #   8. a DELETE fails                          -> exit 0, the other deletes still sent
 #   9. keep 0, a too-short prefix, bad args    -> exit 0, nothing deleted
+#  10. keep 1 across deps/libnode families     -> keeps newest 1 per prefix, no cross-family bleed (v2/v3, OS)
+#  11. keep 1 boundary (0 and 1 entry)         -> no DELETE, exit 0
+#  12. keep 1 dry-run (PR and PRUNE_DRY_RUN=1) -> lists "would delete", sends no DELETE
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -135,4 +138,73 @@ run "soon" 1 "$P"
 run "$later" 1
 [ "$(deletes)" = 0 ] || fail "guards: $(deletes) deletes"
 
-echo "ci_prune_caches_test: 9 cases passed"
+run "$later" 1
+[ "$(deletes)" = 0 ] || fail "guards: $(deletes) deletes"
+
+# Case 10: keep 1 across active and legacy deps/libnode families with strict prefix isolation.
+reset
+D2L=pion-deps-v2-linux-x64-
+D3L=pion-deps-v3-linux-x64-
+L1L=pion-libnode-v1-linux-x64-
+L1M=pion-libnode-v1-macos-arm64-
+W2=win-deps-v2-
+W3=win-deps-v3-
+WL1=win-libnode-v1-
+SD2=pion-shots-deps-v2-
+SD3=pion-shots-deps-v3-
+cat > "$work/list-$D2L" <<EOF
+2026-12-22T01:00:00Z 101 150000000 ${D2L}old1
+2026-12-22T05:00:00Z 103 155000000 ${D2L}new
+2026-12-22T03:00:00Z 102 152000000 ${D2L}old2
+EOF
+cat > "$work/list-$D3L" <<EOF
+2026-12-22T06:00:00Z 104 80000000 ${D3L}old
+2026-12-22T07:00:00Z 105 81000000 ${D3L}new
+EOF
+cat > "$work/list-$L1L" <<EOF
+2026-12-20T01:00:00Z 106 70000000 ${L1L}old
+2026-12-21T01:00:00Z 107 71000000 ${L1L}new
+2026-12-19T01:00:00Z 199 71000000 ${L1M}other-os
+EOF
+cat > "$work/list-$W2" <<EOF
+2026-12-22T02:00:00Z 201 140000000 ${W2}old
+2026-12-22T08:00:00Z 202 145000000 ${W2}new
+2026-12-21T00:00:00Z 299 90000000 ${W3}do-not-touch
+EOF
+cat > "$work/list-$W3" <<EOF
+2026-12-22T09:00:00Z 203 90000000 ${W3}old
+2026-12-22T10:00:00Z 204 91000000 ${W3}new
+EOF
+cat > "$work/list-$WL1" <<EOF
+2026-12-22T04:00:00Z 205 50000000 ${WL1}old
+2026-12-22T11:00:00Z 206 51000000 ${WL1}new
+EOF
+cat > "$work/list-$SD2" <<EOF
+2026-12-22T01:00:00Z 301 84000000 ${SD2}old
+2026-12-22T02:00:00Z 302 85000000 ${SD2}new
+EOF
+cat > "$work/list-$SD3" <<EOF
+2026-12-22T03:00:00Z 303 84000000 ${SD3}old
+2026-12-22T04:00:00Z 304 85000000 ${SD3}new
+EOF
+run "$later" 1 "$D2L" "$D3L" "$L1L" "$W2" "$W3" "$WL1" "$SD2" "$SD3"
+[ "$(deleted_ids)" = "101 102 104 106 201 203 205 301 303 " ] || fail "deps/libnode keep-1: deleted '$(deleted_ids)'"
+
+# Case 11: keep 1 boundaries (0 entries and 1 entry) -> zero deletes.
+reset
+printf '%s\n' "2026-12-22T11:00:00Z 206 51000000 ${WL1}only" > "$work/list-$WL1"
+run "$later" 1 "$D3L" "$WL1"
+[ "$(deletes)" = 0 ] || fail "keep-1 boundary: $(deletes) deletes"
+
+# Case 12: keep 1 dry-run on PR and PRUNE_DRY_RUN=1 on main.
+for mode in pr dispatch; do
+  reset
+  printf '%s\n' "2026-12-22T10:00:00Z 204 91000000 ${W3}new" "2026-12-22T09:00:00Z 203 90000000 ${W3}old" > "$work/list-$W3"
+  if [ "$mode" = pr ]; then GITHUB_REF=refs/pull/42/merge; else PRUNE_DRY_RUN=1; fi
+  run "$later" 1 "$W3"
+  [ "$(deletes)" = 0 ] || fail "keep-1 dry-run ($mode): $(deletes) deletes"
+  grep -q "would delete 203 " "$work/out" || fail "keep-1 dry-run ($mode): missing 'would delete 203'"
+  ! grep -q "would delete 204 " "$work/out" || fail "keep-1 dry-run ($mode): would delete newest 204"
+done
+
+echo "ci_prune_caches_test: 12 cases passed"

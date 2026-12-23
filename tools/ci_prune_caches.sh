@@ -1,11 +1,12 @@
 #!/bin/sh
-# Best-effort pruning of the rolling main-branch pionc CAS Actions caches: for every key prefix, keep the newest
-# <keep> entries saved on refs/heads/main and delete the older ones.
+# Best-effort pruning of rolling main-branch Actions caches: for every key prefix, keep the newest <keep>
+# entries saved on refs/heads/main and delete the older ones.
 #
-# Every main push that changes sources saves a fresh CAS key per platform (200-500 MB each) and nothing deleted
-# the superseded ones, so the repository's 10 GB Actions cache filled up within a few pushes and started evicting
-# the toolchain and deps caches every run needs. Restores only read the newest entry of a prefix (the second one
-# kept is a fallback for a run that restored it just before this delete).
+# Used for both rolling pionc CAS caches (typically keep 2: newest plus a fallback for an in-flight run) and
+# pinned dependency / libnode cache families (typically keep 1 per family, including superseded legacy prefixes
+# such as pion-deps-v2-*, pion-shots-deps-v2-*, win-deps-v1-*, win-deps-v2-*, win-deps-release-v2-* alongside
+# active pion-deps-v3-*, pion-shots-deps-v3-*, win-deps-v3-*, pion-libnode-v1-*, win-libnode-v1-*). Without
+# pruning, the repository's 10 GB Actions cache fills up and starts evicting the caches every run needs.
 #
 #   tools/ci_prune_caches.sh <deadline-epoch> <keep> <prefix>...
 #
@@ -101,7 +102,7 @@ for prefix in "$@"; do
     n=$(( n + 1 ))
     [ "$n" -gt "$keep" ] && echo "$id $size $created $key" >> "$tmp/old"
   done < "$tmp/sorted"
-  old=$(grep -c . "$tmp/old")
+  old=$(grep -c . "$tmp/old" || true)
   echo "${prefix}: ${n} on ${ref}, ${old} beyond the newest ${keep}"
   while read -r id size created key; do
     mb=$(( size / 1048576 ))
