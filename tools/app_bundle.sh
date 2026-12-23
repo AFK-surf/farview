@@ -440,10 +440,21 @@ EOF
     . "$(dirname "$0")/hdiutil_retry.sh"
     STAGE=$(mktemp -d)
     trap 'rm -rf "$STAGE"' EXIT
-    ditto "$A" "$STAGE/Farview.app"
-    ln -s /Applications "$STAGE/Applications"
+    mkdir "$STAGE/root"
+    ditto "$A" "$STAGE/root/Farview.app"
+    ln -s /Applications "$STAGE/root/Applications"
     rm -f "$DMG"
-    hdiutil_retry create -volname "Farview" -srcfolder "$STAGE" -ov -format UDZO -imagekey zlib-level=9 "$DMG" > /dev/null
+    if [ "$FV_SIGN_IDENTITY" = "-" ]; then
+      # APFS records per-build UUIDs and transactions. Stage a read-only
+      # HFS+ volume instead so we can normalize it before UDZO compression.
+      raw="$STAGE/volume.dmg"
+      hdiutil_retry makehybrid -hfs -hfs-volume-name Farview -o "$raw" "$STAGE/root" > /dev/null
+      python3 tools/normalize_dmg.py hfs "$raw"
+      hdiutil_retry convert "$raw" -ov -format UDZO -imagekey zlib-level=9 -o "$DMG" > /dev/null
+      python3 tools/normalize_dmg.py udif "$DMG"
+    else
+      hdiutil_retry create -volname "Farview" -srcfolder "$STAGE/root" -ov -format UDZO -imagekey zlib-level=9 "$DMG" > /dev/null
+    fi
     hdiutil_retry verify "$DMG" > /dev/null
     rm -rf "$STAGE"
     trap - EXIT
