@@ -6819,12 +6819,14 @@
     const idbRoot = rootSameOriginGlobal();
     const idbState = idbRoot ? (idbRoot[IDB_SYM] || (idbRoot[IDB_SYM] = { dbs: new Map(), loadedOrigin: null })) : (global[IDB_SYM] || (global[IDB_SYM] = { dbs: new Map(), loadedOrigin: null }));
     const dbs = idbState.dbs;
+    // throws when what is kept could not be read: taken for empty, the next save would write over all of it
     const idbEnsureLoaded = () => {
       const orig = location.origin;
       if (!orig || orig === "null" || idbState.loadedOrigin === orig) return;
+      const txt = raw(121, 0, 0, orig, "");
+      if (txt === "!read-failed") throw new DOMException("the stored databases could not be read", "UnknownError");
       idbState.loadedOrigin = orig;
       try {
-        const txt = raw(121, 0, 0, orig, "");
         if (!txt) return;
         const parsed = JSON.parse(txt);
         if (!Array.isArray(parsed)) return;
@@ -6848,7 +6850,7 @@
     };
     const idbSave = () => {
       const orig = location.origin;
-      if (!orig || orig === "null") return;
+      if (!orig || orig === "null" || idbState.loadedOrigin !== orig) return;
       try {
         const dump = [];
         for (const d of dbs.values()) {
@@ -6997,12 +6999,13 @@
       close() { this._closed = true; const set = this._d.open; if (set) set.delete(this); }
     }
     const versionOf = v => { if (v === undefined) return undefined; v = Number(v); if (!isFinite(v) || v < 1 || v > Number.MAX_SAFE_INTEGER) throw new TypeError("version"); return Math.floor(v); };
+    const loadedFor = r => { try { idbEnsureLoaded(); return true; } catch (e) { r._state = "done"; r._error = e; r.dispatchEvent(new Event("error", { bubbles: true, cancelable: true })); return false; } };
     class IDBFactory {
       open(name, version) {
         if (arguments.length < 1) throw new TypeError("open needs a name"); name = String(name); version = versionOf(version);
         const r = new IDBOpenDBRequest();
         later(() => {
-          idbEnsureLoaded();
+          if (!loadedFor(r)) return;
           let d = dbs.get(name); if (!d) { d = { name, version: 0, stores: new Map(), open: new Set() }; dbs.set(name, d); }
           const old = d.version, v = version === undefined ? Math.max(old, 1) : version;
           if (v < old) { r._state = "done"; r._error = new DOMException("the database is newer", "VersionError"); r.dispatchEvent(new Event("error", { cancelable: true })); return; }
@@ -7022,8 +7025,8 @@
         });
         return r;
       }
-      deleteDatabase(name) { const r = new IDBOpenDBRequest(); name = String(name); later(() => { idbEnsureLoaded(); const d = dbs.get(name); const old = d ? d.version : 0; if (d) for (const o of d.open) o.dispatchEvent(new IDBVersionChangeEvent("versionchange", { oldVersion: old, newVersion: null })); dbs.delete(name); idbSave(); r._state = "done"; r._result = undefined; r.dispatchEvent(new IDBVersionChangeEvent("success", { oldVersion: old, newVersion: null })); }); return r; }
-      databases() { idbEnsureLoaded(); return Promise.resolve([...dbs.values()].filter(d => d.version > 0).map(d => ({ name: d.name, version: d.version }))); }
+      deleteDatabase(name) { const r = new IDBOpenDBRequest(); name = String(name); later(() => { if (!loadedFor(r)) return; const d = dbs.get(name); const old = d ? d.version : 0; if (d) for (const o of d.open) o.dispatchEvent(new IDBVersionChangeEvent("versionchange", { oldVersion: old, newVersion: null })); dbs.delete(name); idbSave(); r._state = "done"; r._result = undefined; r.dispatchEvent(new IDBVersionChangeEvent("success", { oldVersion: old, newVersion: null })); }); return r; }
+      databases() { try { idbEnsureLoaded(); } catch (e) { return Promise.reject(e); } return Promise.resolve([...dbs.values()].filter(d => d.version > 0).map(d => ({ name: d.name, version: d.version }))); }
       cmp(a, b) { if (arguments.length < 2) throw new TypeError("cmp needs two keys"); return cmp(checkedKey(a), checkedKey(b)); }
     }
     for (const C of [IDBFactory, IDBRequest, IDBOpenDBRequest, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBVersionChangeEvent]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
