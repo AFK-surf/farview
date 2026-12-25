@@ -20,29 +20,8 @@ int32_t fv_webrtc_udp_active_count(void);
 /* Block until either socket (0 = none) is readable or timeout_ms passes; > 0 when one is readable. */
 int32_t fv_webrtc_udp_wait(int32_t handle_a, int32_t handle_b, int32_t timeout_ms);
 int64_t fv_webrtc_now_ms(void); /* monotonic */
+int64_t fv_webrtc_unix_s(void); /* wall-clock Unix epoch seconds */
 int32_t fv_webrtc_local_ips(char *out_buf, int32_t max_len);
-
-/* --- Real RFC 5764 BoringSSL DTLS 1.2 + SRTP keying material export --- */
-
-#define FV_SRTP_PROFILE_AES128_CM_SHA1_80 1
-#define FV_SRTP_PROFILE_AEAD_AES_128_GCM  7
-
-int32_t fv_dtls_new(int32_t is_server);
-int32_t fv_dtls_set_role(int32_t handle, int32_t is_server);
-void fv_dtls_close(int32_t handle);
-int32_t fv_dtls_active_count(void);
-int32_t fv_dtls_local_fingerprint(int32_t handle, char *out_buf, int32_t cap);
-int32_t fv_dtls_feed(int32_t handle, const uint8_t *pkt, int32_t len);
-int32_t fv_dtls_step(int32_t handle);
-int32_t fv_dtls_poll_out(int32_t handle, uint8_t *out_buf, int32_t cap);
-int32_t fv_dtls_is_connected(int32_t handle);
-int32_t fv_dtls_peer_fingerprint(int32_t handle, char *out_buf, int32_t cap);
-int32_t fv_dtls_verify_peer_fingerprint(int32_t handle, const char *expected_fp,
-                                        int32_t expected_len);
-int32_t fv_dtls_export_srtp(int32_t handle, uint8_t *out_buf, int32_t cap,
-                            int32_t *out_profile_id);
-int32_t fv_dtls_app_write(int32_t handle, const uint8_t *data, int32_t len);
-int32_t fv_dtls_app_read(int32_t handle, uint8_t *out_buf, int32_t cap);
 
 /* --- OS audio/video/display capture device enumeration & frame pipeline --- */
 
@@ -64,7 +43,7 @@ int32_t fv_webrtc_audio_out_open(int32_t sample_rate, int32_t channels, int32_t 
 int32_t fv_webrtc_audio_out_write(int32_t handle, const uint8_t *pcm, int32_t len);
 void fv_webrtc_audio_out_close(int32_t handle);
 
-/* --- Cryptographic random bytes (BoringSSL RAND_bytes) --- */
+/* --- Cryptographic random bytes (OS CSPRNG) --- */
 int32_t fv_webrtc_random_bytes(uint8_t *out_buf, int32_t len);
 
 #ifdef __cplusplus
