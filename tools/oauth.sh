@@ -6,6 +6,8 @@
 # and closes; the opener's page gets the message (its data, the popup's origin, the handle as its source) and sees its
 # handle closed; the popup's tab says it closed ({"closeTab":true}, host.json). Fails on the first thing that is not so.
 set -u
+# (a profile is encrypted with a key of its own here: never the person's keychain, which would ask on screen)
+export FV_VAULT_TEST_KEY=${FV_VAULT_TEST_KEY:-farview-e2e-vault-key}
 B=${FV_BIN_DIR:-$PWD/out}
 O=$PWD/probe-out/oauth
 rm -rf $O && mkdir -p $O/profile $O/state1 $O/state2 $O/www

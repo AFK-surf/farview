@@ -6,6 +6,8 @@
 # second tab of the same profile (FV_PROFILE_DIR), its count going on from the first tab's; passkeys:get and :clear.
 # Fails on the first thing that is not so.
 set -u
+# (a profile is encrypted with a key of its own here: never the person's keychain, which would ask on screen)
+export FV_VAULT_TEST_KEY=${FV_VAULT_TEST_KEY:-farview-e2e-vault-key}
 B=${FV_BIN_DIR:-$PWD/out}
 O=$PWD/probe-out/passkeys
 rm -rf $O && mkdir -p $O/profile $O/state1 $O/state2 $O/www

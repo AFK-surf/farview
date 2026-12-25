@@ -4,6 +4,8 @@
 # 2. Cross-tab BroadcastChannel: same-origin delivery across two host --tab processes, cross-origin isolation.
 # 3. Sub-<iframe> window.open + window.opener.postMessage cross-tab OAuth flow.
 set -u
+# (a profile is encrypted with a key of its own here: never the person's keychain, which would ask on screen)
+export FV_VAULT_TEST_KEY=${FV_VAULT_TEST_KEY:-farview-e2e-vault-key}
 B=${FV_BIN_DIR:-$PWD/out}
 O=$PWD/probe-out/storage
 rm -rf "$O" && mkdir -p "$O/profile" "$O/state1" "$O/state2" "$O/state3" "$O/www"
