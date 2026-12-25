@@ -1,6 +1,6 @@
 ///| Farview Wave R1: Pure-Pion WebRTC RTCPeerConnection Engine
 ///| Integrates JSEP SDP (sdp), RFC 8489/8445 STUN/ICE (stun),
-///| RFC 7983 single-port demux, real BoringSSL DTLS 1.2 + SRTP key export,
+///| RFC 7983 single-port demux, Pion DTLS 1.2 + SRTP key export (`dtls` / `crypto_accel`),
 ///| pure-Pion RFC 7714 AEAD-AES-128-GCM / RFC 3711 AES128-CM-SHA1-80 SRTP (rtp),
 ///| and RTCDataChannel over SCTP + DCEP inside DTLS (RFC 8831, RFC 8832, RFC 8841; `sctp`).
 
@@ -96,7 +96,7 @@ pub struct PeerConnection {
   pub loopback_only : Bool
   pub mut udp_handle : Int
   pub local_port : Int
-  pub mut dtls_handle : Int
+  dtls : DtlsTransport
   pub local_ufrag : String
   pub local_pwd : String
   pub local_fingerprint : String
@@ -237,14 +237,19 @@ pub fn PeerConnection::new(loopback_only : Bool) -> Result[PeerConnection, Strin
     unsafe { udp_close(udp_h) }
     return Err("failed to query bound UDP port")
   }
-  let dtls_h = unsafe { dtls_new(0) }
-  if dtls_h <= 0 {
-    unsafe { udp_close(udp_h) }
-    return Err("failed to initialize BoringSSL DTLS context (rc=" + dtls_h.to_string() + ")")
+  let transport = match DtlsTransport::new() {
+    Ok(t) => t
+    Err(e) => {
+      unsafe { udp_close(udp_h) }
+      return Err("failed to create the DTLS certificate: " + e)
+    }
   }
-  let fp = dtls_local_fingerprint(dtls_h)
+  let fp = transport.local_fingerprint()
   if fp.length() != 95 {
-    unsafe { dtls_close(dtls_h) }
+    transport.identity.wipe()
+    if g_active_dtls.count > 0 {
+      g_active_dtls.count = g_active_dtls.count - 1
+    }
     unsafe { udp_close(udp_h) }
     return Err("failed to compute local ECDSA X.509 SHA-256 fingerprint")
   }
@@ -255,7 +260,7 @@ pub fn PeerConnection::new(loopback_only : Bool) -> Result[PeerConnection, Strin
     loopback_only: loopback_only,
     udp_handle: udp_h,
     local_port: port,
-    dtls_handle: dtls_h,
+    dtls: transport,
     local_ufrag: random_alnum(8),
     local_pwd: random_alnum(24),
     local_fingerprint: fp,
@@ -329,14 +334,12 @@ pub fn PeerConnection::close(self : PeerConnection) -> Unit {
     flush_sctp(self, dcs, unsafe { monotonic_ms() })
     self.sctp = None
   }
+  release_dtls(self)
   self.closed = true
+  self.dtls_verified = false
   if self.udp_handle > 0 {
     unsafe { udp_close(self.udp_handle) }
     self.udp_handle = 0
-  }
-  if self.dtls_handle > 0 {
-    unsafe { dtls_close(self.dtls_handle) }
-    self.dtls_handle = 0
   }
   self.srtp_tx = None
   self.srtp_rx = None
@@ -623,7 +626,6 @@ pub fn PeerConnection::set_remote_description(
       } else {
         !(remote_setup is Some(sdp::DtlsSetup::Passive))
       }
-      let _ = unsafe { dtls_set_role(self.dtls_handle, if self.is_dtls_server { 1 } else { 0 }) }
     }
 
     match sdp::ice_candidates(desc.media[0]) {
@@ -664,22 +666,6 @@ pub fn PeerConnection::add_ice_candidate(
   }
 }
 
-fn flush_dtls_out(self : PeerConnection) -> Unit {
-  if self.closed || self.selected_ip == "" || self.selected_port <= 0 {
-    return
-  }
-  let mut steps = 0
-  while steps < 16 {
-    match dtls_poll_out(self.dtls_handle) {
-      Some(pkt) => {
-        let _ = udp_send(self.udp_handle, self.selected_ip, self.selected_port, pkt)
-        steps = steps + 1
-      }
-      None => break
-    }
-  }
-}
-
 ///| Start SCTP over the finished DTLS connection. The DTLS client sends the INIT and opens even streams, the server
 ///| odd ones (RFC 8832 §6), so channels created on both sides at once never share a stream.
 fn start_sctp(self : PeerConnection) -> Unit {
@@ -690,6 +676,7 @@ fn start_sctp(self : PeerConnection) -> Unit {
     ..sctp::SctpConfig::default(),
     local_port: sctp_local_port,
     remote_port: self.remote_sctp_port,
+    mtu: dtls_max_payload(self),
     max_message_size: self.remote_max_message,
     max_receive_message_size: sctp_max_message,
     send_buffer: sctp_send_buffer,
@@ -754,10 +741,7 @@ fn close_channel(self : PeerConnection, dc : DataChannelInfo) -> Unit {
 fn flush_sctp(self : PeerConnection, dcs : sctp::DataChannels, now : Int64) -> Unit {
   while true {
     match dcs.poll_transmit(now) {
-      Some(packet) => {
-        let _ = dtls_app_write(self.dtls_handle, packet)
-        flush_dtls_out(self)
-      }
+      Some(packet) => send_dtls_app(self, packet)
       None => break
     }
   }
@@ -865,108 +849,6 @@ fn find_channel(self : PeerConnection, channel_id : Int) -> Option[DataChannelIn
   None
 }
 
-fn complete_dtls_and_export_srtp(self : PeerConnection) -> Unit {
-  if self.dtls_verified || self.dtls_failed || self.closed {
-    return
-  }
-  if (unsafe { dtls_is_connected(self.dtls_handle) }) != 1 {
-    return
-  }
-  // Fail-closed constant-time SHA-256 peer certificate fingerprint verification against SDP
-  if self.remote_fingerprint == "" ||
-  !dtls_verify_peer_fingerprint(self.dtls_handle, self.remote_fingerprint) {
-    self.dtls_failed = true
-    self.connection_state = "failed"
-    self.ice_connection_state = "failed"
-    unsafe { dtls_close(self.dtls_handle) }
-    self.dtls_handle = 0
-    return
-  }
-
-  let exp = match dtls_export_srtp(self.dtls_handle) {
-    Some(e) => e
-    None => {
-      self.dtls_failed = true
-      self.connection_state = "failed"
-      return
-    }
-  }
-
-  let (profile, cipher_name, salt_len) = if exp.profile_id == 7 {
-    (rtp::ProtectionProfile::AeadAes128Gcm, "AEAD_AES_128_GCM", 12)
-  } else if exp.profile_id == 1 {
-    (rtp::ProtectionProfile::Aes128CmHmacSha1_80, "AES128_CM_SHA1_80", 14)
-  } else {
-    self.dtls_failed = true
-    self.connection_state = "failed"
-    return
-  }
-
-  if exp.material.length() < 32 + salt_len * 2 {
-    self.dtls_failed = true
-    self.connection_state = "failed"
-    return
-  }
-  let client_key = bytes_slice(exp.material, 0, 16)
-  let server_key = bytes_slice(exp.material, 16, 32)
-  let client_salt = bytes_slice(exp.material, 32, 32 + salt_len)
-  let server_salt = bytes_slice(exp.material, 32 + salt_len, 32 + salt_len * 2)
-
-  let (tx_key, tx_salt, rx_key, rx_salt) = if self.is_dtls_server {
-    (server_key, server_salt, client_key, client_salt)
-  } else {
-    (client_key, client_salt, server_key, server_salt)
-  }
-
-  let tx_ctx = match rtp::SrtpContext::new(profile, tx_key, tx_salt) {
-    Ok(c) => c
-    Err(_) => {
-      self.dtls_failed = true
-      self.connection_state = "failed"
-      return
-    }
-  }
-  let rx_ctx = match rtp::SrtpContext::new(profile, rx_key, rx_salt) {
-    Ok(c) => c
-    Err(_) => {
-      self.dtls_failed = true
-      self.connection_state = "failed"
-      return
-    }
-  }
-
-  self.srtp_tx = Some(tx_ctx)
-  self.srtp_rx = Some(rx_ctx)
-  self.srtp_cipher = cipher_name
-  self.dtls_verified = true
-  self.connection_state = "connected"
-
-  start_sctp(self)
-  flush_dtls_out(self)
-}
-
-///| Hand decrypted records to SCTP.
-fn drain_dtls_app(self : PeerConnection) -> Unit {
-  if !self.dtls_verified || self.closed || self.dtls_handle <= 0 {
-    return
-  }
-  let now = unsafe { monotonic_ms() }
-  let mut steps = 0
-  while steps < 32 {
-    match dtls_app_read(self.dtls_handle) {
-      Some(packet) => {
-        if self.sctp is Some(dcs) {
-          // Answer each packet: a sender grows its window, and sends its next few packets, by the SACKs it gets
-          dcs.handle_packet(now, packet)
-          answer_sctp(self, dcs, now)
-        }
-        steps = steps + 1
-      }
-      None => break
-    }
-  }
-}
-
 fn send_stun_checks(self : PeerConnection) -> Unit {
   if self.remote_ufrag == "" || self.remote_pwd == "" || self.remote_candidates.length() == 0 {
     return
@@ -1069,7 +951,7 @@ fn handle_stun_packet(self : PeerConnection, pkt : UdpPacket) -> Unit {
 }
 
 ///| Drive one non-blocking transport iteration: ICE/STUN checks, RFC 7983 UDP demux,
-///| BoringSSL DTLS handshake & fingerprint verification, SRTP/SRTCP decrypt, and SCTP: its handshake, data channels,
+///| Pion DTLS handshake & fingerprint verification, SRTP/SRTCP decrypt, and SCTP: its handshake, data channels,
 ///| acknowledgements and retransmission timers.
 pub fn PeerConnection::pump(self : PeerConnection) -> Unit {
   if self.closed || self.dtls_failed {
@@ -1101,19 +983,9 @@ pub fn PeerConnection::pump(self : PeerConnection) -> Unit {
             self.selected_ip = pkt.ip
             self.selected_port = pkt.port
           }
-          if self.dtls_handle > 0 {
-            let _ = dtls_feed(self.dtls_handle, pkt.data)
-            let st = unsafe { dtls_step(self.dtls_handle) }
-            flush_dtls_out(self)
-            if st < 0 {
-              self.dtls_failed = true
-              self.connection_state = "failed"
-              return
-            }
-            if (unsafe { dtls_is_connected(self.dtls_handle) }) == 1 {
-              complete_dtls_and_export_srtp(self)
-              drain_dtls_app(self)
-            }
+          receive_dtls(self, pkt.data)
+          if self.dtls_failed {
+            return
           }
         } else if b0 >= 128 && b0 <= 191 {
           // SRTP / SRTCP packet (RFC 7983 §7)
@@ -1152,25 +1024,16 @@ pub fn PeerConnection::pump(self : PeerConnection) -> Unit {
     }
   }
 
-  // 3. Kick DTLS handshake once ICE is connected
-  if self.ice_connected && !self.dtls_verified && !self.dtls_failed && self.dtls_handle > 0 {
-    let st = unsafe { dtls_step(self.dtls_handle) }
-    flush_dtls_out(self)
-    if st < 0 {
-      self.dtls_failed = true
-      self.connection_state = "failed"
+  // 3. Kick DTLS handshake and retransmission timers once ICE is connected
+  if self.ice_connected && !self.dtls_verified && !self.dtls_failed {
+    drive_dtls(self)
+    if self.dtls_failed {
       return
-    }
-    if (unsafe { dtls_is_connected(self.dtls_handle) }) == 1 {
-      complete_dtls_and_export_srtp(self)
     }
   }
 
-  // 4. Read records left over from a multi-record datagram, and send what reading produced
-  //    (BoringSSL answers a peer's retransmitted Finished by resending our last flight)
+  // 4. Service SCTP timers and pending events once DTLS is verified
   if self.dtls_verified {
-    drain_dtls_app(self)
-    flush_dtls_out(self)
     // (a renegotiation may have added the data channel section)
     start_sctp(self)
     service_sctp(self)
@@ -1238,7 +1101,7 @@ pub fn PeerConnection::send_data_channel(
   is_binary : Bool,
   payload : Bytes,
 ) -> Result[Int, String] {
-  if self.closed || !self.dtls_verified || self.dtls_handle <= 0 {
+  if self.closed || !self.dtls_verified {
     return Err("DTLS transport is not connected")
   }
   let dcs = match self.sctp {
