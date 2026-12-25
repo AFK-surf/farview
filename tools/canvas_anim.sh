@@ -2,8 +2,10 @@
 # Stage 11A host integration check:
 # 1. Continuous <canvas> 2D rAF/timer updates over DocClient wire: every frame arrives promptly with O(1) host
 #    picture map (no layout storms, no memory growth).
-# 2. Large download (> 4 MiB DOWNLOAD_SINGLE_MOST) streams via DownloadStart (110) / DownloadChunk (111) /
-#    DownloadEnd (112) and reassembles byte-for-byte with identical SHA-256.
+# 2. A large download the host holds in memory (a page's blob: > 4 MiB DOWNLOAD_SINGLE_MOST) streams via DownloadStart
+#    (110) / DownloadChunk (111) / DownloadEnd (112) and reassembles byte-for-byte with identical SHA-256.
+# 3. A large file from a server goes straight to the host's disk: the client hears of it without its bytes (Downloaded,
+#    108, empty) and the file in the host's downloads is whole.
 set -u
 B=${FV_BIN_DIR:-$PWD/out}
 O=$PWD/probe-out/canvas_anim
@@ -28,12 +30,19 @@ canvas {{ display: block; width: 240px; height: 120px; }}
 .c {{ width: 90px; height: 24px; background: #eee; }}
 </style></head><body>
 <a id="dl" href="/big5m.bin" download="big5m.bin">Download 5MiB</a>
+<a id="dlblob" download="blob5m.bin">Download 5MiB made by the page</a>
 <canvas id="cv" width="240" height="120"></canvas>
 <div class="grid">{cards}</div>
 <script>
 var c = document.getElementById('cv');
 var ctx = c.getContext('2d');
 var n = 0;
+window.makeBlob = function() {{
+  return fetch('/big5m.bin').then(function(r) {{ return r.blob(); }}).then(function(b) {{
+    document.getElementById('dlblob').href = URL.createObjectURL(b);
+    return b.size;
+  }});
+}};
 window.runFrames = function(total) {{
   n = 0;
   function step() {{
@@ -59,9 +68,9 @@ FV_NO_FORK=1 FV_STATE_DIR="$O/state" FV_HOST_LOG="$O/host.log" \
 for _ in $(seq 100); do [ -s "$O/state/host.json" ] && break; sleep 0.1; done
 [ -s "$O/state/host.json" ] || fail "no host.json"
 
-python3 -I - "$port" "$AGENT" "$O/www/big5m.bin" > "$O/check.out" 2>&1 <<'PY' || fail "$(tail -5 "$O/check.out")"
+python3 -I - "$port" "$AGENT" "$O/www/big5m.bin" "$O/state/downloads/big5m.bin" > "$O/check.out" 2>&1 <<'PY' || fail "$(tail -5 "$O/check.out")"
 import hashlib, socket, struct, subprocess, sys, time
-port, agent, big_path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+port, agent, big_path, saved_path = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 expected_bytes = open(big_path, "rb").read()
 expected_sha = hashlib.sha256(expected_bytes).hexdigest()
 
@@ -117,8 +126,9 @@ while time.monotonic() - t1 < 10.0 and len(canvas_keys) < 20:
 assert len(canvas_keys) >= 20, f"expected >=20 canvas frames, got {len(canvas_keys)}"
 print(f"canvas_anim: received {len(canvas_keys)} continuous canvas frames ({canvas_keys[0]} .. {canvas_keys[-1]})")
 
-# Part 2: trigger 5 MiB download and verify chunked protocol (110/111/112) + SHA-256
-subprocess.run([agent, "127.0.0.1", str(port + 1), "click:#dl"], check=True, capture_output=True)
+# Part 2: download a 5 MiB blob of the page and verify chunked protocol (110/111/112) + SHA-256
+# (not waited for before reading: the host answers the agent only once this client has taken the bytes)
+step = subprocess.Popen([agent, "127.0.0.1", str(port + 1), "eval:window.makeBlob()", "click:#dlblob"], stdout=subprocess.DEVNULL)
 dl_meta = {}
 dl_bufs = {}
 dl_done = None
@@ -146,14 +156,38 @@ while time.monotonic() - t2 < 15.0 and dl_done is None:
             did = r.int()
             dl_done = (dl_meta[did], bytes(dl_bufs[did]))
             break
-sock.close()
+assert step.wait(timeout=15) == 0, "the agent's click failed"
 assert dl_done is not None, "did not receive chunked download End (112)"
 assert chunks_seen >= 3, f"expected >=3 chunks for 5MiB file, got {chunks_seen}"
 meta, got_bytes = dl_done
-assert meta[0] == "big5m.bin" and meta[3] == len(expected_bytes), f"bad meta: {meta}"
+assert meta[0] == "blob5m.bin" and meta[3] == len(expected_bytes), f"bad meta: {meta}"
 got_sha = hashlib.sha256(got_bytes).hexdigest()
 assert got_sha == expected_sha, f"sha mismatch: {got_sha} != {expected_sha}"
 print(f"canvas_anim: chunked download OK ({len(got_bytes)} bytes in {chunks_seen} chunks, sha256={got_sha[:16]})")
+
+# Part 3: the same file from the server: on the host's disk, its bytes not sent
+subprocess.run([agent, "127.0.0.1", str(port + 1), "click:#dl"], check=True, capture_output=True)
+told = None
+t3 = time.monotonic()
+while time.monotonic() - t3 < 15.0 and told is None:
+    try: buf += sock.recv(1 << 20)
+    except socket.timeout: pass
+    while len(buf) >= 4:
+        n = struct.unpack(">I", buf[:4])[0]
+        if len(buf) < 4 + n: break
+        body, buf = buf[4:4 + n], buf[4 + n:]
+        r = R(body)
+        kind = r.int()
+        assert kind != 110, "a file streamed to the host's disk was also sent in chunks"
+        if kind == 108:
+            told = (r.string(), r.string(), r.string(), r.bytes())
+            break
+sock.close()
+assert told is not None, "did not hear of the streamed download (108)"
+assert told[0] == "big5m.bin" and len(told[3]) == 0, f"bad streamed download: {told[0]}, {len(told[3])} bytes"
+saved = open(saved_path, "rb").read()
+assert hashlib.sha256(saved).hexdigest() == expected_sha, f"the host's file is not whole ({len(saved)} bytes)"
+print(f"canvas_anim: streamed download OK (kept on the host, {len(saved)} bytes)")
 PY
 
 cat "$O/check.out"
