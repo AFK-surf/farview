@@ -1,0 +1,269 @@
+///| Sans-IO DTLS 1.2 transport over `pion-packages/dtls` (backed by `crypto_accel`).
+///| Handles ephemeral P-256 self-signed identity generation, peer SHA-256 fingerprint
+///| verification (fail-closed), SRTP key export, and encrypted SCTP application records.
+
+import "dtls"
+import "rtp"
+
+///| First DTLS flight retransmit delay (doubles per attempt up to `dtls_max_rto_ms`,
+///| 12 retransmits ≈ 222.35 s total budget, matching the previous BoringSSL ~222 s timeout).
+let dtls_initial_rto_ms : Int64 = 50L
+let dtls_max_rto_ms : Int64 = 60000L
+let dtls_max_retransmits : Int = 12
+
+fn wipe_bytes(b : Bytes) -> Unit {
+  let mut i = 0
+  while i < b.length() {
+    b[i] = 0.to_byte()
+    i = i + 1
+  }
+}
+
+struct DtlsActiveCounter {
+  mut count : Int
+}
+
+let g_active_dtls : DtlsActiveCounter = DtlsActiveCounter::{ count: 0 }
+
+pub fn dtls_active_count() -> Int {
+  g_active_dtls.count
+}
+
+struct DtlsTransport {
+  identity : dtls::Identity
+  mut conn : Option[dtls::DtlsConn]
+  mut live : Bool
+}
+
+fn DtlsTransport::new() -> Result[DtlsTransport, String] {
+  let now = unsafe { c_unix_s() }
+  let secret = random_bytes(32)
+  let serial = random_bytes(16)
+  let made = dtls::Identity::self_signed_p256(
+    secret,
+    serial,
+    "Farview-WebRTC",
+    now - 86400L,
+    now + 30L * 86400L,
+  )
+  wipe_bytes(secret)
+  match made {
+    Ok(identity) => {
+      g_active_dtls.count = g_active_dtls.count + 1
+      Ok(DtlsTransport::{ identity, conn: None, live: true })
+    }
+    Err(e) => Err(e.to_string())
+  }
+}
+
+fn DtlsTransport::local_fingerprint(self : DtlsTransport) -> String {
+  let full = self.identity.fingerprint().to_string()
+  if full.starts_with("sha-256 ") {
+    full.slice(8, full.length())
+  } else {
+    full
+  }
+}
+
+fn release_dtls(self : PeerConnection) -> Unit {
+  if self.dtls.conn is Some(conn) {
+    for o in conn.close() {
+      if o is dtls::Output::Send(pkt) {
+        send_datagram(self, pkt)
+      }
+    }
+    self.dtls.conn = None
+  }
+  if self.dtls.live {
+    self.dtls.identity.wipe()
+    self.dtls.live = false
+    if g_active_dtls.count > 0 {
+      g_active_dtls.count = g_active_dtls.count - 1
+    }
+  }
+}
+
+fn fail_dtls(self : PeerConnection) -> Unit {
+  self.dtls_failed = true
+  self.dtls_verified = false
+  self.srtp_tx = None
+  self.srtp_rx = None
+  self.sctp = None
+  self.connection_state = "failed"
+  self.ice_connection_state = "failed"
+  release_dtls(self)
+}
+
+fn dtls_conn(self : PeerConnection) -> Option[dtls::DtlsConn] {
+  if self.closed || self.dtls_failed || !self.dtls.live || self.remote_sdp == "" {
+    return None
+  }
+  if self.dtls.conn is Some(conn) {
+    return Some(conn)
+  }
+  let fp = match dtls::Fingerprint::parse("sha-256 " + self.remote_fingerprint) {
+    Ok(f) => f
+    Err(_) => {
+      fail_dtls(self)
+      return None
+    }
+  }
+  let role = if self.is_dtls_server { dtls::Role::Server } else { dtls::Role::Client }
+  let cfg = dtls::DtlsConfig::{
+    ..dtls::DtlsConfig::new(role, self.dtls.identity, dtls::PeerAuth::Fingerprints([fp])),
+    initial_rto_ms: dtls_initial_rto_ms,
+    max_rto_ms: dtls_max_rto_ms,
+    max_retransmits: dtls_max_retransmits,
+  }
+  let ecdhe_secret = random_bytes(32)
+  let entropy = dtls::DtlsEntropy::{
+    random: random_bytes(32),
+    ecdhe_secret: ecdhe_secret,
+  }
+  let created = dtls::DtlsConn::new(cfg, entropy)
+  wipe_bytes(ecdhe_secret)
+  match created {
+    Ok(conn) => {
+      self.dtls.conn = Some(conn)
+      Some(conn)
+    }
+    Err(_) => {
+      fail_dtls(self)
+      None
+    }
+  }
+}
+
+fn dtls_max_payload(self : PeerConnection) -> Int {
+  match self.dtls.conn {
+    Some(conn) => conn.max_payload()
+    None => 1163
+  }
+}
+
+fn send_datagram(self : PeerConnection, data : Bytes) -> Unit {
+  if !self.closed && self.udp_handle > 0 && self.selected_ip != "" && self.selected_port > 0 {
+    let _ = udp_send(self.udp_handle, self.selected_ip, self.selected_port, data)
+  }
+}
+
+///| Take in one datagram. Before the remote description there is no association; the peer repeats what came too early.
+fn receive_dtls(self : PeerConnection, data : Bytes) -> Unit {
+  if dtls_conn(self) is Some(conn) {
+    handle_dtls(self, conn.handle_datagram(unsafe { monotonic_ms() }, data))
+  }
+}
+
+///| Kick off the client flight or fire an overdue retransmission timer.
+fn drive_dtls(self : PeerConnection) -> Unit {
+  match dtls_conn(self) {
+    Some(conn) => {
+      let now = unsafe { monotonic_ms() }
+      handle_dtls(self, conn.start(now))
+      handle_dtls(self, conn.handle_timeout(now))
+    }
+    None => ()
+  }
+}
+
+fn send_dtls_app(self : PeerConnection, data : Bytes) -> Unit {
+  if self.closed || !self.dtls_verified {
+    return
+  }
+  if self.dtls.conn is Some(conn) {
+    if conn.send(data) is Ok(pkt) {
+      send_datagram(self, pkt)
+    }
+  }
+}
+
+fn handle_dtls(self : PeerConnection, outputs : Array[dtls::Output]) -> Unit {
+  for o in outputs {
+    if self.closed || self.dtls_failed {
+      return
+    }
+    match o {
+      dtls::Output::Send(pkt) => send_datagram(self, pkt)
+      dtls::Output::Connected(info) => finish_dtls(self, info)
+      dtls::Output::AppData(packet) => {
+        if self.dtls_verified && self.sctp is Some(dcs) {
+          // Answer each packet: a sender grows its window, and sends its next few packets, by the SACKs it gets
+          let now = unsafe { monotonic_ms() }
+          dcs.handle_packet(now, packet)
+          answer_sctp(self, dcs, now)
+        }
+      }
+      dtls::Output::PeerClosed => {
+        if !self.closed && !self.dtls_failed {
+          self.dtls_verified = false
+          self.srtp_tx = None
+          self.srtp_rx = None
+          self.sctp = None
+          self.connection_state = "disconnected"
+          release_dtls(self)
+          return
+        }
+      }
+      dtls::Output::Failed(_) => {
+        fail_dtls(self)
+        return
+      }
+    }
+  }
+}
+
+fn finish_dtls(self : PeerConnection, info : dtls::HandshakeInfo) -> Unit {
+  if self.dtls_verified || self.dtls_failed || self.closed {
+    return
+  }
+  if !info.peer_verified {
+    fail_dtls(self)
+    return
+  }
+  let conn = match self.dtls.conn {
+    Some(c) => c
+    None => {
+      fail_dtls(self)
+      return
+    }
+  }
+  let keys = match conn.srtp_keys() {
+    Ok(k) => k
+    Err(_) => {
+      fail_dtls(self)
+      return
+    }
+  }
+  let (profile, cipher_name) = match keys.profile {
+    dtls::SrtpProfile::AeadAes128Gcm => (rtp::ProtectionProfile::AeadAes128Gcm, "AEAD_AES_128_GCM")
+    dtls::SrtpProfile::Aes128CmHmacSha1_80 => (rtp::ProtectionProfile::Aes128CmHmacSha1_80, "AES128_CM_SHA1_80")
+  }
+  let tx_ctx = match rtp::SrtpContext::new(profile, keys.local_key, keys.local_salt) {
+    Ok(c) => c
+    Err(_) => {
+      keys.wipe()
+      fail_dtls(self)
+      return
+    }
+  }
+  let rx_ctx = match rtp::SrtpContext::new(profile, keys.remote_key, keys.remote_salt) {
+    Ok(c) => c
+    Err(_) => {
+      keys.wipe()
+      fail_dtls(self)
+      return
+    }
+  }
+  keys.wipe()
+
+  self.srtp_tx = Some(tx_ctx)
+  self.srtp_rx = Some(rx_ctx)
+  self.srtp_cipher = cipher_name
+  self.dtls_verified = true
+  self.connection_state = "connected"
+
+  start_sctp(self)
+  if self.sctp is Some(dcs) {
+    flush_sctp(self, dcs, unsafe { monotonic_ms() })
+  }
+}
