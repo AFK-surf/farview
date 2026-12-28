@@ -67,7 +67,7 @@ bash tools/package_pion.sh
 - **Downloads**: `download` links (`data:`, `blob:`, HTTP/HTTPS) and `Content-Disposition: attachment` responses are saved into `FV_DOWNLOAD_DIR` (default `$FV_STATE_DIR/downloads`). Verified by `tools/files.sh`.
 - **Frame port** (newline-delimited JSON in both directions):
   - **To host**: `{"size":{"width":W,"height":H,"scale":S}}`, `{"frame":{"format":"jpeg"|"png"|"rgba","quality":70}}`, `{"pointer":{"type":"down"|"move"|"up","x","y","button","buttons"}}`, `{"wheel":{"x","y","dx","dy"}}`, `{"key":{"type":"down"|"up","key","code","mods"}}` (CDP modifier bitmask: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift), `{"text":"..."}`.
-  - **From host**: `{"changed":seq}`, `{"size":...}`, `{"page":{"url","title"}}`, `{"taken":"agent"|"person"}`, `{"openTab":...}` (with `FV_NEW_TABS`), `{"closeTab":true}`.
+  - **From host**: `{"changed":seq}`, `{"size":...}`, `{"page":{"url","title"}}`, `{"taken":"agent"|"person"}`, `{"openTab":...}` (with `FV_NEW_TABS`), `{"closeTab":true}`, or `{"error":"frame too large or client busy"}` when a requested frame exceeds the single-frame cap or the client write queue is busy (no binary frame body follows; callers may retry later or lower `scale`).
 - **Multi-window profiles** (`FV_NEW_TABS` + `FV_PROFILE_DIR`): `window.open` / `window.opener` / `postMessage` / `window.close()` communicate across tab processes via `ipc/<tab_id>/` (`FV_TAB_ID`, `FV_OPENER_ID`, `FV_OPENER_ORIGIN`). Verified by `tools/oauth.sh`.
 
 ## Additional Checks

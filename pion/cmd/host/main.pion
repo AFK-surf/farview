@@ -25,10 +25,90 @@ struct Sent {
   mut hovers : Bool
 }
 
+let viewer_backpressure_skip_bytes : Int = 2 * 1024 * 1024
+let viewer_backpressure_skip_frames : Int = 128
+let viewer_staged_pump_max_bytes : Int = 12 * 1024 * 1024
+let viewer_staged_ctrl_max_bytes : Int = 32 * 1024 * 1024
+let viewer_staged_ctrl_max_frames : Int = 2048
+let viewer_flush_budget_bytes : Int = 4 * 1024 * 1024
+let viewer_download_chunk_bytes : Int = 262144
+let viewer_download_budget_bytes : Int = 512 * 1024
+let viewer_download_budget_frames : Int = 32
+let viewer_default_write_timeout_ms : Int64 = 15000L
+let agent_closing_drain_timeout_ms : Int64 = 2000L
+
+fn client_write_timeout_ms() -> Int64 {
+  match page::env_var("FV_CLIENT_WRITE_TIMEOUT_MS") {
+    Some(raw) => {
+      let parsed = css::parse_double(raw.trim()).to_int64()
+      if parsed > 0L { parsed } else { viewer_default_write_timeout_ms }
+    }
+    None => viewer_default_write_timeout_ms
+  }
+}
+
+fn now_ms_f64() -> Double {
+  now_ms64().to_double()
+}
+
+///| Shared non-blocking flush step for Viewer, FrameClient, and AgentConn.
+///| Returns `(next_blocked_since_ms, dead)`.
+fn conn_flush_step(
+  conn : net::ConnIo,
+  blocked_since_ms : Int64,
+  timeout_ms : Int64,
+  label : String,
+) -> (Int64, Bool) {
+  let before = conn.pending_bytes()
+  if before == 0 {
+    return (0L, false)
+  }
+  match conn.flush_write(max_bytes=viewer_flush_budget_bytes) {
+    net::FlushResult::Flushed => (0L, false)
+    net::FlushResult::WouldBlock | net::FlushResult::BudgetReached => {
+      let after = conn.pending_bytes()
+      let now = now_ms64()
+      if after == 0 {
+        (0L, false)
+      } else if blocked_since_ms == 0L || after < before {
+        (now, false)
+      } else if now - blocked_since_ms >= timeout_ms {
+        note("slow \{label} timed out with \{after} pending bytes")
+        (blocked_since_ms, true)
+      } else {
+        (blocked_since_ms, false)
+      }
+    }
+    net::FlushResult::Err => (blocked_since_ms, true)
+  }
+}
+
+struct PendingDownload {
+  id : Int
+  name : String
+  url : String
+  mime : String
+  body : Bytes
+  mut offset : Int
+  mut started : Bool
+}
+
 struct Viewer {
   sock : Int
   ///| this viewer's own number, never another's (its socket's number can be another's once it is gone)
   id : Int
+  conn : net::ConnIo
+  mut dead : Bool
+  mut blocked_since_ms : Int64
+  mut frame_skipped : Bool
+  mut pending_scroll : Option[(Int, Double)]
+  mut pending_copied : Option[String]
+  staged_msgs : Array[(Bytes, Bool)]
+  mut staged_head : Int
+  mut staged_bytes : Int
+  mut staged_ctrl_bytes : Int
+  mut staged_ctrl_frames : Int
+  pending_downloads : Array[PendingDownload]
   framer : wire::Framer
   sent : Sent
   mut doc : Option[DocClient]
@@ -38,9 +118,28 @@ let viewer_ids : page::Ref[Int] = page::Ref::{ v: 0 }
 
 fn Viewer::new(sock : Int) -> Viewer {
   viewer_ids.v += 1
+  let conn = net::ConnIo::new(
+    recv_buf_size=65536,
+    max_frames=512,
+    max_bytes=16 * 1024 * 1024,
+    max_single_frame_bytes=67108864,
+  )
+  let ok = conn.attach(sock)
   Viewer::{
     sock: sock,
     id: viewer_ids.v,
+    conn: conn,
+    dead: !ok,
+    blocked_since_ms: 0L,
+    frame_skipped: false,
+    pending_scroll: None,
+    pending_copied: None,
+    staged_msgs: [],
+    staged_head: 0,
+    staged_bytes: 0,
+    staged_ctrl_bytes: 0,
+    staged_ctrl_frames: 0,
+    pending_downloads: [],
     framer: wire::Framer::new(),
     sent: Sent::{
       glyphs: Map::new(),
@@ -51,6 +150,451 @@ fn Viewer::new(sock : Int) -> Viewer {
       hovers: false,
     },
     doc: None,
+  }
+}
+
+fn viewer_has_staged(v : Viewer) -> Bool {
+  v.staged_head < v.staged_msgs.length()
+}
+
+fn viewer_clear_staged(v : Viewer) -> Unit {
+  v.staged_msgs.clear()
+  v.staged_head = 0
+  v.staged_bytes = 0
+  v.staged_ctrl_bytes = 0
+  v.staged_ctrl_frames = 0
+}
+
+fn viewer_stage_push(v : Viewer, data : Bytes, is_ctrl : Bool) -> Unit {
+  if v.dead || data.length() == 0 {
+    return
+  }
+  v.staged_msgs.push((data, is_ctrl))
+  v.staged_bytes += data.length()
+  if is_ctrl {
+    v.staged_ctrl_bytes += data.length()
+    v.staged_ctrl_frames += 1
+  }
+}
+
+fn viewer_send_staged(v : Viewer, data : Bytes) -> Unit {
+  viewer_stage_push(v, data, false)
+}
+
+fn viewer_pump_staged(v : Viewer) -> Unit {
+  while !v.dead && viewer_has_staged(v) {
+    let (msg, is_ctrl) = v.staged_msgs[v.staged_head]
+    let pending = v.conn.pending_bytes()
+    if pending > 0 && (viewer_under_backpressure(v) || pending + msg.length() > viewer_staged_pump_max_bytes) {
+      break
+    }
+    match v.conn.enqueue(msg) {
+      net::EnqueueResult::Ok => {
+        v.staged_head += 1
+        v.staged_bytes -= msg.length()
+        if v.staged_bytes < 0 {
+          v.staged_bytes = 0
+        }
+        if is_ctrl {
+          v.staged_ctrl_bytes -= msg.length()
+          if v.staged_ctrl_bytes < 0 {
+            v.staged_ctrl_bytes = 0
+          }
+          v.staged_ctrl_frames -= 1
+          if v.staged_ctrl_frames < 0 {
+            v.staged_ctrl_frames = 0
+          }
+        }
+        let (next_blocked, is_dead) = conn_flush_step(
+          v.conn,
+          v.blocked_since_ms,
+          client_write_timeout_ms(),
+          "viewer \{v.id}",
+        )
+        v.blocked_since_ms = next_blocked
+        if is_dead {
+          v.dead = true
+          break
+        }
+      }
+      net::EnqueueResult::QueueFull | net::EnqueueResult::TooLarge | net::EnqueueResult::NotConnected => {
+        note("viewer \{v.id} staged queue overflow/closed (pending=\{v.conn.pending_bytes()}, frame=\{msg.length()})")
+        v.dead = true
+        break
+      }
+    }
+  }
+  if !viewer_has_staged(v) {
+    viewer_clear_staged(v)
+  }
+}
+
+///| Drain non-blocking reads from `conn` into `framer` and invoke `on_msg` for every complete frame
+///| before reporting `peer_eof`, so commands delivered alongside `Eof(n > 0)` are never dropped.
+fn pump_framed_messages(
+  conn : net::ConnIo,
+  framer : wire::Framer,
+  on_msg : (Bytes) -> Unit,
+) -> (Int, Bool) {
+  let mut got_bytes = 0
+  let mut peer_eof = false
+  match conn.pump_read(262144, 5.0, now_ms_f64, fn(ch) { framer.push(ch) }) {
+    net::ReadResult::Eof(n) | net::ReadResult::Err(n) => {
+      got_bytes = n
+      peer_eof = true
+    }
+    net::ReadResult::WouldBlock(n) | net::ReadResult::BudgetReached(n) => got_bytes = n
+  }
+  if got_bytes > 0 {
+    while framer.next() is Some(body) {
+      on_msg(body)
+    }
+  }
+  (got_bytes, peer_eof)
+}
+
+fn viewer_under_backpressure(v : Viewer) -> Bool {
+  v.conn.pending_bytes() > viewer_backpressure_skip_bytes ||
+  v.conn.pending_frames() > viewer_backpressure_skip_frames
+}
+
+fn viewer_ready_for_resync(v : Viewer) -> Bool {
+  v.conn.pending_bytes() <= viewer_backpressure_skip_bytes / 2 &&
+  v.conn.pending_frames() <= viewer_backpressure_skip_frames / 2
+}
+
+fn viewer_effective_scroll(v : Viewer, scrolled : Option[Double]) -> Option[Double] {
+  match scrolled {
+    Some(y) => Some(y)
+    None => match v.pending_scroll {
+      Some((uid, y)) if uid == page::doc_state().root.uid => Some(y)
+      _ => None
+    }
+  }
+}
+
+fn viewer_defer_frame(v : Viewer, scrolled : Option[Double], copied : Option[String]) -> Unit {
+  v.frame_skipped = true
+  if scrolled is Some(y) {
+    v.pending_scroll = Some((page::doc_state().root.uid, y))
+  }
+  if copied is Some(t) {
+    v.pending_copied = Some(t)
+  }
+}
+
+fn viewer_pump_one_download_chunk(v : Viewer) -> Unit {
+  if v.dead || viewer_has_staged(v) || v.pending_downloads.length() == 0 {
+    return
+  }
+  let dl = v.pending_downloads[0]
+  if !dl.started {
+    dl.started = true
+    viewer_send(v, proto::encode_host(proto::HostMsg::DownloadStart(dl.id, dl.name, dl.url, dl.mime, dl.body.length())))
+    if v.dead {
+      return
+    }
+  }
+  if dl.offset < dl.body.length() {
+    let end_i = page::imin(dl.offset + viewer_download_chunk_bytes, dl.body.length())
+    let chunk = dl.body.slice(dl.offset, end_i)
+    dl.offset = end_i
+    viewer_send(v, proto::encode_host(proto::HostMsg::DownloadChunk(dl.id, chunk)))
+    if v.dead {
+      return
+    }
+    if dl.offset >= dl.body.length() {
+      viewer_send(v, proto::encode_host(proto::HostMsg::DownloadEnd(dl.id)))
+      let _ = page::arr_remove_at(v.pending_downloads, 0)
+    }
+  } else {
+    viewer_send(v, proto::encode_host(proto::HostMsg::DownloadEnd(dl.id)))
+    let _ = page::arr_remove_at(v.pending_downloads, 0)
+  }
+}
+
+fn viewer_pump_downloads(v : Viewer) -> Unit {
+  while !v.dead && !viewer_has_staged(v) && v.pending_downloads.length() > 0 {
+    if v.conn.pending_bytes() > viewer_download_budget_bytes ||
+    v.conn.pending_frames() > viewer_download_budget_frames {
+      break
+    }
+    viewer_pump_one_download_chunk(v)
+  }
+}
+
+fn viewer_enqueue_download(
+  v : Viewer,
+  id : Int,
+  name : String,
+  url : String,
+  mime : String,
+  body : Bytes,
+) -> Unit {
+  if v.dead {
+    return
+  }
+  v.pending_downloads.push(PendingDownload::{ id, name, url, mime, body, offset: 0, started: false })
+  viewer_pump_downloads(v)
+}
+
+fn viewer_flush_socket(v : Viewer) -> Unit {
+  if v.dead {
+    return
+  }
+  let (next_blocked, is_dead) = conn_flush_step(
+    v.conn,
+    v.blocked_since_ms,
+    client_write_timeout_ms(),
+    "viewer \{v.id}",
+  )
+  v.blocked_since_ms = next_blocked
+  if is_dead {
+    v.dead = true
+  }
+}
+
+fn viewer_flush(v : Viewer) -> Unit {
+  viewer_flush_socket(v)
+  if !v.dead && viewer_has_staged(v) {
+    viewer_pump_staged(v)
+  }
+  if !v.dead && !viewer_has_staged(v) && v.pending_downloads.length() > 0 {
+    viewer_pump_downloads(v)
+  }
+}
+
+fn viewer_send(v : Viewer, data : Bytes) -> Unit {
+  if v.dead || data.length() == 0 {
+    return
+  }
+  if viewer_has_staged(v) {
+    if v.staged_ctrl_bytes + data.length() > viewer_staged_ctrl_max_bytes ||
+    v.staged_ctrl_frames >= viewer_staged_ctrl_max_frames {
+      note("viewer \{v.id} staged control backlog exceeded (ctrl_bytes=\{v.staged_ctrl_bytes}, ctrl_frames=\{v.staged_ctrl_frames})")
+      v.dead = true
+      return
+    }
+    viewer_stage_push(v, data, true)
+    viewer_pump_staged(v)
+    return
+  }
+  match v.conn.enqueue(data) {
+    net::EnqueueResult::Ok => {
+      let (next_blocked, is_dead) = conn_flush_step(
+        v.conn,
+        v.blocked_since_ms,
+        client_write_timeout_ms(),
+        "viewer \{v.id}",
+      )
+      v.blocked_since_ms = next_blocked
+      if is_dead {
+        v.dead = true
+      }
+    }
+    net::EnqueueResult::QueueFull | net::EnqueueResult::TooLarge | net::EnqueueResult::NotConnected => {
+      note("viewer \{v.id} send queue overflow/closed (pending=\{v.conn.pending_bytes()}, frame=\{data.length()})")
+      v.dead = true
+    }
+  }
+}
+
+fn viewer_send_sock(sock : Int, data : Bytes) -> Unit {
+  if sock < 0 || data.length() == 0 {
+    return
+  }
+  for v in viewers {
+    if v.sock == sock {
+      viewer_send(v, data)
+      return
+    }
+  }
+  note("viewer_send_sock: unknown socket \{sock}, dropping \{data.length()} bytes")
+}
+
+///| Flush all live viewers and return true if any viewer that skipped a frame under backpressure
+///| has now drained its staged frame and socket queue enough to receive a catch-up frame.
+///| Because downloads cap at 512 KiB / 32 frames (below the 1 MiB / 64-frame resync threshold and
+///| 2 MiB / 128-frame skip threshold) and yield to staged frames, page resync and downloads make
+///| concurrent forward progress.
+fn flush_all_viewers() -> Bool {
+  let mut need_resync = false
+  for v in viewers {
+    if v.dead {
+      continue
+    }
+    viewer_flush_socket(v)
+    if !v.dead && viewer_has_staged(v) {
+      viewer_pump_staged(v)
+    }
+    if !v.dead && !viewer_has_staged(v) && v.frame_skipped && viewer_ready_for_resync(v) {
+      v.frame_skipped = false
+      need_resync = true
+    }
+    if !v.dead && !viewer_has_staged(v) && v.pending_downloads.length() > 0 {
+      viewer_pump_downloads(v)
+    }
+  }
+  need_resync
+}
+
+fn reap_dead_viewers(capture : Bool) -> Unit {
+  let mut i = 0
+  let mut removed = false
+  while i < viewers.length() {
+    let v = viewers[i]
+    if v.dead {
+      let fd = v.conn.detach()
+      if fd >= 0 {
+        unsafe { net::close(fd) }
+      }
+      viewer_clear_staged(v)
+      v.pending_downloads.clear()
+      fav_viewer_off(v.sock)
+      let _ = page::arr_remove_at(viewers, i)
+      removed = true
+      note("client off (\{viewers.length()})")
+      continue
+    }
+    i += 1
+  }
+  if removed {
+    sync_audio_clients_flag()
+    if viewers.length() == 0 {
+      host_trace_flush()
+      if capture {
+        host_capture_discard()
+      }
+    }
+  }
+}
+
+struct AgentConn {
+  mut sock : Int
+  conn : net::ConnIo
+  mut dead : Bool
+  mut closing : Bool
+  mut closing_since_ms : Int64
+  mut blocked_since_ms : Int64
+  framer : wire::Framer
+}
+
+fn AgentConn::new() -> AgentConn {
+  AgentConn::{
+    sock: -1,
+    conn: net::ConnIo::new(
+      recv_buf_size=65536,
+      max_frames=256,
+      max_bytes=16 * 1024 * 1024,
+      max_single_frame_bytes=67108864,
+    ),
+    dead: false,
+    closing: false,
+    closing_since_ms: 0L,
+    blocked_since_ms: 0L,
+    framer: wire::Framer::new(),
+  }
+}
+
+fn AgentConn::is_open(self : AgentConn) -> Bool {
+  self.sock >= 0 && !self.dead && !self.closing
+}
+
+fn AgentConn::has_fd(self : AgentConn) -> Bool {
+  self.sock >= 0
+}
+
+fn AgentConn::attach(self : AgentConn, sock : Int) -> Bool {
+  if !self.conn.attach(sock) {
+    self.sock = -1
+    self.dead = false
+    self.closing = false
+    self.closing_since_ms = 0L
+    self.blocked_since_ms = 0L
+    return false
+  }
+  self.sock = sock
+  self.dead = false
+  self.closing = false
+  self.closing_since_ms = 0L
+  self.blocked_since_ms = 0L
+  self.framer.clear()
+  true
+}
+
+fn AgentConn::flush(self : AgentConn) -> Unit {
+  if self.sock < 0 || self.dead {
+    return
+  }
+  let timeout_ms = if self.closing {
+    let t = client_write_timeout_ms()
+    if t < agent_closing_drain_timeout_ms { t } else { agent_closing_drain_timeout_ms }
+  } else {
+    client_write_timeout_ms()
+  }
+  let (next_blocked, is_dead) = conn_flush_step(self.conn, self.blocked_since_ms, timeout_ms, "agent")
+  self.blocked_since_ms = next_blocked
+  if is_dead {
+    self.dead = true
+  }
+  if self.closing {
+    if self.dead || self.conn.pending_bytes() == 0 || now_ms64() - self.closing_since_ms >= agent_closing_drain_timeout_ms {
+      self.close_quiet()
+    }
+  }
+}
+
+fn AgentConn::send(self : AgentConn, data : Bytes) -> Unit {
+  if self.sock < 0 || self.dead || self.closing || data.length() == 0 {
+    return
+  }
+  match self.conn.enqueue(data) {
+    net::EnqueueResult::Ok => self.flush()
+    net::EnqueueResult::QueueFull | net::EnqueueResult::TooLarge | net::EnqueueResult::NotConnected => {
+      note("agent send queue overflow/closed")
+      self.dead = true
+    }
+  }
+}
+
+fn AgentConn::close_with_taken(self : AgentConn) -> Unit {
+  if self.sock < 0 {
+    return
+  }
+  if self.dead {
+    self.close_quiet()
+    return
+  }
+  if !self.closing {
+    let _ = self.conn.enqueue(wire::encode(wire::Message::Taken))
+    self.closing = true
+    self.closing_since_ms = now_ms64()
+    self.framer.clear()
+  }
+  let (next_blocked, is_dead) = conn_flush_step(
+    self.conn,
+    self.blocked_since_ms,
+    agent_closing_drain_timeout_ms,
+    "agent",
+  )
+  self.blocked_since_ms = next_blocked
+  if is_dead || self.conn.pending_bytes() == 0 {
+    self.close_quiet()
+  }
+}
+
+fn AgentConn::close_quiet(self : AgentConn) -> Unit {
+  if self.sock >= 0 {
+    let fd = self.conn.detach()
+    if fd >= 0 {
+      unsafe { net::close(fd) }
+    }
+    self.sock = -1
+    self.dead = false
+    self.closing = false
+    self.closing_since_ms = 0L
+    self.blocked_since_ms = 0L
+    self.framer.clear()
   }
 }
 
@@ -79,14 +623,14 @@ fn viewer_sock_of(id : Int) -> Int {
 fn broadcast(msg : Bytes) -> Unit {
   for v in viewers {
     if v.doc is None {
-      let _ = net::send(v.sock, msg)
+      viewer_send(v, msg)
     }
   }
 }
 
 fn broadcast_all(msg : Bytes) -> Unit {
   for v in viewers {
-    let _ = net::send(v.sock, msg)
+    viewer_send(v, msg)
   }
 }
 
@@ -104,14 +648,14 @@ fn agent_said(v : Viewer, on : Bool) -> Unit {
     Some(_) => proto::encode_host(proto::HostMsg::AgentOn(on))
     None => wire::encode(wire::Message::AgentOn(on))
   }
-  let _ = net::send(v.sock, msg)
+  viewer_send(v, msg)
 }
 
 fn agent_told(on : Bool) -> Unit {
   broadcast(wire::encode(wire::Message::AgentOn(on)))
   for v in viewers {
     if v.doc is Some(_) {
-      let _ = net::send(v.sock, proto::encode_host(proto::HostMsg::AgentOn(on)))
+      viewer_send(v, proto::encode_host(proto::HostMsg::AgentOn(on)))
     }
   }
 }
@@ -152,6 +696,8 @@ fn send_frame_inner(w : Double) -> Unit {
       drawn_ones.push(v)
     }
   }
+  let mut drawn_scrolled : Option[Double] = None
+  let mut drawn_copied : Option[String] = None
   if drawn_ones.length() < viewers.length() {
     let all_bgra = drawn_ones.length() == 0 && all_doc_viewers_bgra()
     if drawn_ones.length() > 0 || page::doc_needs_layout() {
@@ -173,6 +719,8 @@ fn send_frame_inner(w : Double) -> Unit {
     }
     let scrolled = page::take_scroll()
     let copied = page::take_copied()
+    drawn_scrolled = scrolled
+    drawn_copied = copied
     for v in viewers {
       match v.doc {
         Some(d) => {
@@ -185,17 +733,6 @@ fn send_frame_inner(w : Double) -> Unit {
       Some(y) => {
         news.v += 1
         (on_scrolled.v)(y)
-        for v in drawn_ones {
-          let _ = net::send(v.sock, wire::encode(wire::Message::ScrollTo(y)))
-        }
-      }
-      None => ()
-    }
-    match copied {
-      Some(t) => {
-        for v in drawn_ones {
-          let _ = net::send(v.sock, wire::encode(wire::Message::Copied(t)))
-        }
       }
       None => ()
     }
@@ -205,6 +742,16 @@ fn send_frame_inner(w : Double) -> Unit {
       (on_drawn.v)()
       return
     }
+  }
+  if drawn_scrolled is None {
+    drawn_scrolled = page::take_scroll()
+    if drawn_scrolled is Some(y) {
+      news.v += 1
+      (on_scrolled.v)(y)
+    }
+  }
+  if drawn_copied is None {
+    drawn_copied = page::take_copied()
   }
   let (ops, _, height) = page::frame()
   let t_drawn = now_ms64()
@@ -227,24 +774,12 @@ fn send_frame_inner(w : Double) -> Unit {
   let areas = wire::encode(wire::Message::DragAreas(page::drag_areas()))
   let mut size = 0
   for v in drawn_ones {
-    size = page::imax(size, send_frame_to(v, w, height, ops, fixed, drawn, overlay, areas))
+    size = page::imax(
+      size,
+      send_frame_to(v, w, height, ops, fixed, drawn, overlay, areas, drawn_scrolled, drawn_copied),
+    )
   }
   let t_sent = now_ms64()
-  match page::take_scroll() {
-    Some(y) => {
-      news.v += 1
-      broadcast(wire::encode(wire::Message::ScrollTo(y)))
-      (on_scrolled.v)(y)
-    }
-    None => ()
-  }
-  match page::take_copied() {
-    Some(t) => {
-      news.v += 1
-      broadcast(wire::encode(wire::Message::Copied(t)))
-    }
-    None => ()
-  }
   (on_drawn.v)()
   if page::env_has("FV_HOST_LOG") {
     note("frame \{size} bytes, \{fixed.length()} ops over it; drawn in \{t_drawn - t0} ms, sent \{t_sent - t0} ms")
@@ -271,18 +806,37 @@ fn send_frame_to(
   _drawn : Map[String, Double],
   overlay : Bytes,
   areas : Bytes,
+  scrolled : Option[Double],
+  copied : Option[String],
 ) -> Int {
-  let sock = v.sock
+  if v.dead {
+    return 0
+  }
+  let eff_scrolled = viewer_effective_scroll(v, scrolled)
+  let eff_copied = match copied {
+    Some(t) => Some(t)
+    None => v.pending_copied
+  }
+  if viewer_has_staged(v) || viewer_under_backpressure(v) {
+    viewer_defer_frame(v, eff_scrolled, eff_copied)
+    return 0
+  }
+  if v.pending_downloads.length() > 0 {
+    viewer_pump_one_download_chunk(v)
+    if v.dead {
+      return 0
+    }
+  }
   let sent = v.sent
-  send_outlines(sock, ops, sent.glyphs)
-  send_outlines(sock, fixed, sent.glyphs)
+  send_outlines(v, ops, sent.glyphs)
+  send_outlines(v, fixed, sent.glyphs)
   let pics = page::pictures()
   for u in pics.keys() {
     if !sent.pictures.contains(u) {
       sent.pictures.set(u, true)
       match pics.get(u) {
         Some(d) => {
-          let _ = net::send(sock, wire::encode(wire::Message::Picture(u, d)))
+          viewer_send_staged(v, wire::encode(wire::Message::Picture(u, d)))
         }
         None => ()
       }
@@ -299,18 +853,34 @@ fn send_frame_to(
   }
   if msg.length() > 0 {
     news.v += 1
-    let _ = net::send(sock, msg)
+    viewer_send_staged(v, msg)
   }
   if !bytes_eq(send_overlay, sent.overlay) {
     sent.overlay = send_overlay
     news.v += 1
-    let _ = net::send(sock, send_overlay)
+    viewer_send_staged(v, send_overlay)
   }
   if !bytes_eq(areas, sent.areas) {
     sent.areas = areas
     news.v += 1
-    let _ = net::send(sock, areas)
+    viewer_send_staged(v, areas)
   }
+  match eff_scrolled {
+    Some(y) => {
+      v.pending_scroll = None
+      viewer_send_staged(v, wire::encode(wire::Message::ScrollTo(y)))
+    }
+    None => ()
+  }
+  match eff_copied {
+    Some(t) => {
+      v.pending_copied = None
+      news.v += 1
+      viewer_send_staged(v, wire::encode(wire::Message::Copied(t)))
+    }
+    None => ()
+  }
+  viewer_pump_staged(v)
   msg.length()
 }
 
@@ -328,7 +898,7 @@ fn map_layout_cmds(cmds : Array[layout::PathCmd]) -> Array[wire::PathCmd] {
   out
 }
 
-fn send_outlines(sock : Int, ops : Array[wire::Op], sent : Map[String, Bool]) -> Unit {
+fn send_outlines(v : Viewer, ops : Array[wire::Op], sent : Map[String, Bool]) -> Unit {
   let fonts = page::fonts()
   let todo : intmap::IntMap[Array[(Int, Array[wire::PathCmd])]] = intmap::IntMap::new()
   for op in ops {
@@ -358,7 +928,7 @@ fn send_outlines(sock : Int, ops : Array[wire::Op], sent : Map[String, Bool]) ->
   for f in todo.keys() {
     match intmap::get(todo, f) {
       Some(list) => {
-        let _ = net::send(sock, wire::encode(wire::Message::Outlines(f, fonts.units_per_em(f), list)))
+        viewer_send_staged(v, wire::encode(wire::Message::Outlines(f, fonts.units_per_em(f), list)))
       }
       None => ()
     }
@@ -740,7 +1310,7 @@ fn Tab::take(self : Tab, m : wire::Message, agent : Bool, reply_sock~ : Int = -1
       }
       let frame = wire::encode(wire::Message::OmniboxResults(payload))
       if reply_sock >= 0 {
-        let _ = net::send(reply_sock, frame)
+        viewer_send_sock(reply_sock, frame)
       } else if !agent {
         broadcast_all(frame)
       }
@@ -831,150 +1401,187 @@ fn serve(sock : Int, start : String, agent_port : Int) -> Unit {
     init_host_workspace(page::url(), page::title())
   }
   let agents = if agent_port > 0 { unsafe { net::listen(agent_port) } } else { -1 }
-  let agent : page::Ref[Int] = page::Ref::{ v: -1 }
-  let agent_framer = wire::Framer::new()
+  let agent = AgentConn::new()
   let end_agent = fn(why : String) -> Unit {
-    if agent.v >= 0 {
+    if agent.is_open() {
       note("agent off: " + why)
-      let _ = net::send(agent.v, wire::encode(wire::Message::Taken))
-      unsafe { net::close(agent.v) }
-      agent.v = -1
+      agent.close_with_taken()
       agent_said(viewer, false)
+    } else if agent.has_fd() && agent.dead {
+      agent.close_quiet()
     }
   }
-  let mut open = true
+  let mut open = !viewer.dead
   let mut started = false
   let mut last_tick_ms = now_ms64()
   while open {
-    let poll_ms = if agent.v >= 0 || (started && (page::network_busy() || page::has_active_media() || page::has_active_webrtc() || page::has_active_gif_animations() || (viewer.doc.is_some() && page::has_active_raf()))) { 10 } else { 50 }
-    match net::recv(sock, poll_ms) {
-      None => open = false
-      Some(chunk) => {
-        framer.push(chunk)
-        let mut seq = -1
-        while framer.next() is Some(body) {
-          if proto::is_doc_wire(body) {
-            guard proto::decode_client(body) is Some(cm) else { continue }
-            match cm {
-              proto::ClientMsg::Hello(ver, caps) => {
-                viewer.doc = Some(DocClient::new(caps.contains("png"), hello_ver=ver, bgra=(caps.contains("raw") || caps.contains("bgra"))))
-                sync_audio_clients_flag()
-                continue
-              }
-              _ => ()
-            }
-            guard viewer.doc is Some(d) else { continue }
-            match cm {
-              proto::ClientMsg::Nav(6, _) => {
-                end_agent("the person took the tab back")
-                continue
-              }
-              _ => ()
-            }
-            if tab.doc_take(sock, d, cm) {
-              end_agent("the person took the tab back")
-            }
-            match cm {
-              proto::ClientMsg::Viewport(_, _, _) if !started => {
-                started = true
-                start_tab_initial()
-              }
-              _ => ()
-            }
-            if started {
-              let skip_sync = match cm {
-                proto::ClientMsg::ScrollSync(_, _, _) => !page::changed() && !page::has_scroll_wanted()
-                _ => false
-              }
-              if !skip_sync {
-                send_frame(tab.w)
-              }
-            }
-            continue
+    let poll_ms = if agent.is_open() || (started && (page::network_busy() || page::has_active_media() || page::has_active_webrtc() || page::has_active_gif_animations() || (viewer.doc.is_some() && page::has_active_raf()))) { 10 } else { 50 }
+    let read_fds : Array[Int] = [viewer.sock]
+    if agents >= 0 && !agent.has_fd() && started {
+      read_fds.push(agents)
+    }
+    if agent.is_open() {
+      read_fds.push(agent.sock)
+    }
+    let write_fds : Array[Int] = []
+    if !viewer.dead && (viewer.conn.pending_bytes() > 0 || viewer_has_staged(viewer) || viewer.pending_downloads.length() > 0) {
+      write_fds.push(viewer.sock)
+    }
+    if agent.has_fd() && agent.conn.pending_bytes() > 0 {
+      write_fds.push(agent.sock)
+    }
+    let _ = net::poll_rw(read_fds, write_fds, poll_ms)
+    viewer_flush_socket(viewer)
+    if !viewer.dead && viewer_has_staged(viewer) {
+      viewer_pump_staged(viewer)
+    }
+    if !viewer.dead && !viewer_has_staged(viewer) && viewer.frame_skipped && viewer_ready_for_resync(viewer) && started {
+      viewer.frame_skipped = false
+      send_frame(tab.w)
+    }
+    if !viewer.dead && !viewer_has_staged(viewer) && viewer.pending_downloads.length() > 0 {
+      viewer_pump_downloads(viewer)
+    }
+    if agent.has_fd() {
+      agent.flush()
+      if agent.dead {
+        end_agent("write stalled/closed")
+      }
+    }
+    let seq : page::Ref[Int] = page::Ref::{ v: -1 }
+    let (got_bytes, peer_eof) = pump_framed_messages(viewer.conn, framer, fn(body) {
+      if proto::is_doc_wire(body) {
+        guard proto::decode_client(body) is Some(cm) else { return }
+        match cm {
+          proto::ClientMsg::Hello(ver, caps) => {
+            viewer.doc = Some(DocClient::new(caps.contains("png"), hello_ver=ver, bgra=(caps.contains("raw") || caps.contains("bgra"))))
+            sync_audio_clients_flag()
+            return
           }
-          guard wire::decode(body) is Some(m) else { continue }
-          if takes_back(m) {
+          _ => ()
+        }
+        guard viewer.doc is Some(d) else { return }
+        match cm {
+          proto::ClientMsg::Nav(6, _) => {
+            end_agent("the person took the tab back")
+            return
+          }
+          _ => ()
+        }
+        if tab.doc_take(sock, d, cm) {
+          end_agent("the person took the tab back")
+        }
+        match cm {
+          proto::ClientMsg::Viewport(_, _, _) if !started => {
+            started = true
+            start_tab_initial()
+          }
+          _ => ()
+        }
+        if started {
+          let skip_sync = match cm {
+            proto::ClientMsg::ScrollSync(_, _, _) => !page::changed() && !page::has_scroll_wanted()
+            _ => false
+          }
+          if !skip_sync {
+            send_frame(tab.w)
+          }
+        }
+        return
+      }
+      guard wire::decode(body) is Some(m) else { return }
+      if takes_back(m) {
+        end_agent("the person took the tab back")
+      }
+      match m {
+        wire::Message::Person(json) => {
+          if caps_said(viewer, json) && started {
+            send_frame(tab.w)
+          }
+          if tab.person_said(sock, json) {
             end_agent("the person took the tab back")
           }
-          match m {
-            wire::Message::Person(json) => {
-              if caps_said(viewer, json) && started {
-                send_frame(tab.w)
-              }
-              if tab.person_said(sock, json) {
-                end_agent("the person took the tab back")
-              }
-            }
-            wire::Message::BoxScroll(id, x, y) => box_scrolled(id, x, y)
-            wire::Message::Seq(n) => seq = n
-            _ => tab.take(m, false, reply_sock=sock)
-          }
-          save_storage()
-          if takes_back(m) {
-            if page::changed() {
-              send_frame(tab.w)
-            }
-          }
-          match m {
-            wire::Message::Hello(_, _, _) if !started => {
-              started = true
-              start_tab_initial()
-              send_frame(tab.w)
-            }
-            _ => ()
-          }
         }
-        if started && page::changed() {
+        wire::Message::BoxScroll(id, x, y) => box_scrolled(id, x, y)
+        wire::Message::Seq(n) => seq.v = n
+        _ => tab.take(m, false, reply_sock=sock)
+      }
+      save_storage()
+      if takes_back(m) {
+        if page::changed() {
           send_frame(tab.w)
         }
-        if started && viewer.doc is None {
-          tell_marks(fn(b) { let _ = net::send(sock, b) })
-          tell_box_scrolls(fn(b) { let _ = net::send(sock, b) })
+      }
+      match m {
+        wire::Message::Hello(_, _, _) if !started => {
+          started = true
+          start_tab_initial()
+          send_frame(tab.w)
         }
-        if seq >= 0 {
-          let _ = net::send(sock, wire::encode(wire::Message::Acked(seq)))
-        }
+        _ => ()
+      }
+    })
+    if got_bytes > 0 {
+      if started && page::changed() {
+        send_frame(tab.w)
+      }
+      if started && viewer.doc is None {
+        tell_marks(fn(b) { viewer_send(viewer, b) })
+        tell_box_scrolls(fn(b) { viewer_send(viewer, b) })
+      }
+      if seq.v >= 0 {
+        viewer_send(viewer, wire::encode(wire::Message::Acked(seq.v)))
       }
     }
-    if agents >= 0 && agent.v < 0 && started {
+    if peer_eof || viewer.dead {
+      open = false
+    }
+    if agents >= 0 && !agent.has_fd() && started {
       let a = unsafe { net::accept_now(agents) }
       if a >= 0 {
-        agent.v = a
-        agent_framer.clear()
-        note("agent on")
-        agent_said(viewer, true)
+        if agent.attach(a) {
+          note("agent on")
+          agent_said(viewer, true)
+        }
       }
     }
-    if agent.v >= 0 {
-      match net::recv(agent.v, 0) {
-        None => end_agent("it left")
-        Some(chunk) => {
-          agent_framer.push(chunk)
-          while agent.v >= 0 && agent_framer.next() is Some(body) {
-            if wire::decode(body) is Some(m) {
-              let _ = net::send(agent.v, wire::encode(tab.agent_asks(m)))
+    if agent.is_open() {
+      let (_, ag_eof) = pump_framed_messages(agent.conn, agent.framer, fn(body) {
+        if agent.is_open() {
+          if wire::decode(body) is Some(m) {
+            agent.send(wire::encode(tab.agent_asks(m)))
+            if agent.dead {
+              end_agent("write stalled/closed")
             }
           }
         }
+      })
+      if ag_eof && agent.is_open() {
+        end_agent("it left")
       }
+    }
+    if viewer.dead {
+      open = false
     }
     if (unsafe { net::parent_gone() }) && !page::env_has("FV_NO_FORK") {
       open = false
     }
-    if started {
+    if open && started {
       let now_t = now_ms64()
       let dt_t = (now_t - last_tick_ms).to_int()
       let min_step = if page::network_busy() || page::has_active_media() || page::has_active_webrtc() || page::has_active_gif_animations() || page::has_active_raf() { 10 } else { 16 }
       if dt_t >= min_step {
         last_tick_ms = now_t
         tab.run_on(ms=page::imin(50, dt_t))
+        if viewer.dead {
+          open = false
+        }
       }
     }
   }
   peek_reset_on_disconnect()
-  if agent.v >= 0 {
-    unsafe { net::close(agent.v) }
-  }
+  let _ = viewer.conn.detach()
+  agent.close_quiet()
   if agents >= 0 {
     unsafe { net::close(agents) }
   }
@@ -2206,6 +2813,11 @@ test "host: search suggestions are not asked for an address or with the setting 
   debug_assert(cli >= 0 && net::poll([srv], 1000) >= 1, "connect")
   let acc = unsafe { net::accept_now(srv) }
   debug_assert(acc >= 0 && net::set_nonblock(cli, true), "accept")
+  let prev_viewers : Array[Viewer] = []
+  for v in viewers { prev_viewers.push(v) }
+  viewers.clear()
+  let v_acc = Viewer::new(acc)
+  viewers.push(v_acc)
   let tab = Tab::{
     w: 1280.0,
     h: 800.0,
@@ -2242,6 +2854,9 @@ test "host: search suggestions are not asked for an address or with the setting 
   }
   debug_assert(page::host_fetches_out() == out_before, "nothing was fetched")
   settings_current.v = prev
+  let _ = v_acc.conn.detach()
+  viewers.clear()
+  for v in prev_viewers { viewers.push(v) }
   unsafe { net::close(cli) }
   unsafe { net::close(acc) }
   unsafe { net::close(srv) }

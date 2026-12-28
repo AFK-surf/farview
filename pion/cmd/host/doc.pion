@@ -98,16 +98,21 @@ fn sel_eq(a : (Int, Int, Int, Int, Int), b : (Int, Int, Int, Int, Int)) -> Bool 
 fn tell_nav_start() -> Unit {
   let (can_back, can_forward) = tab_ways()
   for v in viewers {
+    if v.dead {
+      continue
+    }
+    // Clear any deferred scroll from the previous page; preserve pending_copied.
+    v.pending_scroll = None
     match v.doc {
       Some(d) => {
         if d.navigating != 1 {
           d.navigating = 1
-          let _ = net::send(v.sock, proto::encode_host(proto::HostMsg::Navigating(true)))
+          viewer_send(v, proto::encode_host(proto::HostMsg::Navigating(true)))
         }
         let meta = (page::url(), page::title(), true, can_back, can_forward)
         if !meta_eq(meta, d.meta) {
           d.meta = meta
-          let _ = net::send(v.sock, proto::encode_host(proto::HostMsg::Meta(meta.0, meta.1, meta.2, meta.3, meta.4)))
+          viewer_send(v, proto::encode_host(proto::HostMsg::Meta(meta.0, meta.1, meta.2, meta.3, meta.4)))
         }
       }
       None => ()
@@ -116,6 +121,24 @@ fn tell_nav_start() -> Unit {
 }
 
 fn send_doc(v : Viewer, d : DocClient, scrolled : Option[Double], copied : Option[String]) -> Int {
+  if v.dead {
+    return 0
+  }
+  let eff_scrolled = viewer_effective_scroll(v, scrolled)
+  let eff_copied = match copied {
+    Some(t) => Some(t)
+    None => v.pending_copied
+  }
+  if viewer_has_staged(v) || viewer_under_backpressure(v) {
+    viewer_defer_frame(v, eff_scrolled, eff_copied)
+    return 0
+  }
+  if v.pending_downloads.length() > 0 {
+    viewer_pump_one_download_chunk(v)
+    if v.dead {
+      return 0
+    }
+  }
   // Adaptive Viz-style canvas pacing: medium MBRAWPRE canvases run at full speed with zero PNG decode;
   // heavy multi-megabyte PNG canvases pace to avoid flooding TCP + client ImageIO (and yield extra headroom during active scrolling).
   let use_bgra = d.bgra && (viewers.length() == 0 || all_doc_viewers_bgra())
@@ -154,11 +177,10 @@ fn send_doc(v : Viewer, d : DocClient, scrolled : Option[Double], copied : Optio
       }
     }
   }
-  let sock = v.sock
   let size : page::Ref[Int] = page::Ref::{ v: 0 }
   let send = fn(b : Bytes) -> Unit {
     size.v += b.length()
-    let _ = net::send(sock, b)
+    viewer_send_staged(v, b)
   }
   let (can_back, can_forward) = tab_ways()
   let ep_t0 = if trace_doc { unsafe { fetch::now_us() }.to_double() / 1000.0 } else { 0.0 }
@@ -190,6 +212,9 @@ fn send_doc(v : Viewer, d : DocClient, scrolled : Option[Double], copied : Optio
     }
     let pics = page::pictures()
     for u in pics.keys() {
+      if v.dead {
+        return size.v
+      }
       if !d.pictures.contains(u) {
         d.pictures.set(u, true)
         let data = match pics.get(u) {
@@ -270,7 +295,9 @@ fn send_doc(v : Viewer, d : DocClient, scrolled : Option[Double], copied : Optio
           }
         }
         match entry {
-          Some((w, h, px)) => send(proto::encode_host(proto::HostMsg::Asset(u, 0, w, h, px)))
+          Some((w, h, px)) => {
+            send(proto::encode_host(proto::HostMsg::Asset(u, 0, w, h, px)))
+          }
           None => note("a picture no client decodes: " + u)
         }
       }
@@ -280,6 +307,9 @@ fn send_doc(v : Viewer, d : DocClient, scrolled : Option[Double], copied : Optio
   if d.font_ver != fver {
     d.font_ver = fver
     for f in page::web_font_files() {
+      if v.dead {
+        return size.v
+      }
       if !d.fonts.contains(f.0) {
         d.fonts.set(f.0, true)
         send(proto::encode_host(proto::HostMsg::Asset(f.0, 1, 0.0, 0.0, f.1)))
@@ -332,8 +362,9 @@ fn send_doc(v : Viewer, d : DocClient, scrolled : Option[Double], copied : Optio
         ops.push(proto::PatchOp::Validation(d.validation.0, d.validation.1))
       }
       // (where the new document is to be shown from, after the Reset that shows it from its top: an entry Back/Forward
-      // went to, as it was scrolled; an address's #fragment; a script's scroll)
-      match scrolled {
+      // went to, as it was scrolled; an address's #fragment; a script's scroll. `tell_nav_start()` clears any stale
+      // pending_scroll from the previous page, so `eff_scrolled` here preserves scrolls belonging to this new page.)
+      match eff_scrolled {
         Some(y) => ops.push(proto::PatchOp::ScrollTo(0, 0.0, y))
         None => ()
       }
@@ -362,7 +393,7 @@ fn send_doc(v : Viewer, d : DocClient, scrolled : Option[Double], copied : Optio
         d.validation = val_tip
         ops.push(proto::PatchOp::Validation(val_tip.0, val_tip.1))
       }
-      match scrolled {
+      match eff_scrolled {
         Some(y) => ops.push(proto::PatchOp::ScrollTo(0, 0.0, y))
         None => ()
       }
@@ -373,10 +404,13 @@ fn send_doc(v : Viewer, d : DocClient, scrolled : Option[Double], copied : Optio
       }
     }
   }
-  match copied {
+  v.pending_scroll = None
+  match eff_copied {
     Some(t) => send(proto::encode_host(proto::HostMsg::Copied(t)))
     None => ()
   }
+  v.pending_copied = None
+  viewer_pump_staged(v)
   size.v
 }
 
@@ -402,7 +436,7 @@ fn Tab::doc_take(self : Tab, sock : Int, d : DocClient, m : proto::ClientMsg) ->
   let at = PersonAt::{
     scale: 1.0,
     top: 0.0,
-    copied: fn(t) { let _ = net::send(sock, proto::encode_host(proto::HostMsg::Copied(t))) },
+    copied: fn(t) { viewer_send_sock(sock, proto::encode_host(proto::HostMsg::Copied(t))) },
     scrolls: false,
   }
   match m {
@@ -596,15 +630,11 @@ fn tell_opened() -> Unit {
     } else {
       download_seq.v += 1
       let id = download_seq.v
-      send_docs(proto::encode_host(proto::HostMsg::DownloadStart(id, d.0, d.1, d.2, body.length())))
-      let mut off = 0
-      let chunk_sz = 262144
-      while off < body.length() {
-        let end_i = page::imin(off + chunk_sz, body.length())
-        send_docs(proto::encode_host(proto::HostMsg::DownloadChunk(id, body.slice(off, end_i))))
-        off = end_i
+      for v in viewers {
+        if v.doc is Some(_) && !v.dead {
+          viewer_enqueue_download(v, id, d.0, d.1, d.2, body)
+        }
       }
-      send_docs(proto::encode_host(proto::HostMsg::DownloadEnd(id)))
     }
   }
   if new_dls.length() > 0 {
@@ -636,7 +666,7 @@ fn send_audio_events() -> Unit {
     let bytes = proto::encode_host(m)
     for v in viewers {
       if v.doc is Some(d) && d.hello_ver >= 1 {
-        let _ = net::send(v.sock, bytes)
+        viewer_send(v, bytes)
       }
     }
   }
@@ -645,7 +675,7 @@ fn send_audio_events() -> Unit {
 fn send_docs(b : Bytes) -> Unit {
   for v in viewers {
     if v.doc is Some(_) {
-      let _ = net::send(v.sock, b)
+      viewer_send(v, b)
     }
   }
 }
