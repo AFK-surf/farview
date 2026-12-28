@@ -427,21 +427,88 @@ fn load_cookies() -> Unit {
 
 struct FrameClient {
   sock : Int
+  conn : net::ConnIo
+  mut dead : Bool
+  mut blocked_since_ms : Int64
   mut pending : Bytes
   mut scale : Double
+}
+
+fn FrameClient::new(sock : Int) -> FrameClient {
+  let conn = net::ConnIo::new(
+    recv_buf_size=65536,
+    max_frames=256,
+    max_bytes=16 * 1024 * 1024,
+    max_single_frame_bytes=67108864,
+  )
+  let ok = conn.attach(sock)
+  FrameClient::{
+    sock: sock,
+    conn: conn,
+    dead: !ok,
+    blocked_since_ms: 0L,
+    pending: Bytes::new(0),
+    scale: 1.0,
+  }
 }
 
 let frame_clients : Array[FrameClient] = []
 let frame_seq : page::Ref[Int] = page::Ref::{ v: 0 }
 let told_page : page::Ref[String] = page::Ref::{ v: "" }
 
-fn frame_send(c : FrameClient, line : String) -> Unit {
-  let _ = net::send(c.sock, (line + "\n").to_bytes())
+fn frame_flush(c : FrameClient) -> Unit {
+  if c.dead {
+    return
+  }
+  let (next_blocked, is_dead) = conn_flush_step(
+    c.conn,
+    c.blocked_since_ms,
+    client_write_timeout_ms(),
+    "frame client",
+  )
+  c.blocked_since_ms = next_blocked
+  if is_dead {
+    c.dead = true
+  }
 }
 
-fn frame_broadcast(line : String) -> Unit {
+fn frame_send_bytes(c : FrameClient, data : Bytes, coalescable~ : Bool = false) -> Unit {
+  if c.dead || data.length() == 0 {
+    return
+  }
+  match c.conn.enqueue(data, coalescable=coalescable) {
+    net::EnqueueResult::Ok => frame_flush(c)
+    net::EnqueueResult::QueueFull | net::EnqueueResult::TooLarge | net::EnqueueResult::NotConnected => {
+      note("frame client send queue overflow/closed")
+      c.dead = true
+    }
+  }
+}
+
+fn frame_send(c : FrameClient, line : String, coalescable~ : Bool = false) -> Unit {
+  frame_send_bytes(c, (line + "\n").to_bytes(), coalescable=coalescable)
+}
+
+fn reap_dead_frame_clients() -> Unit {
+  let mut j = 0
+  while j < frame_clients.length() {
+    let c = frame_clients[j]
+    if c.dead {
+      let fd = c.conn.detach()
+      if fd >= 0 {
+        unsafe { net::close(fd) }
+      }
+      let _ = page::arr_remove_at(frame_clients, j)
+      note("frame client off (\{frame_clients.length()})")
+      continue
+    }
+    j += 1
+  }
+}
+
+fn frame_broadcast(line : String, coalescable~ : Bool = false) -> Unit {
   for c in frame_clients {
-    frame_send(c, line)
+    frame_send(c, line, coalescable=coalescable)
   }
 }
 
@@ -455,7 +522,7 @@ fn frame_drawn() -> Unit {
     told_page.v = p
     frame_broadcast(p)
   }
-  frame_broadcast("{\"changed\":\{frame_seq.v}}")
+  frame_broadcast("{\"changed\":\{frame_seq.v}}", coalescable=true)
 }
 
 let press : page::Ref[Option[(Double, Double, Bool)]] = page::Ref::{ v: None }
@@ -536,11 +603,19 @@ fn Tab::frame_line(self : Tab, c : FrameClient, line : String) -> Bool {
         }
       }
       let format = if fmt == "rgba" { "rgba" } else if jpeg { "jpeg" } else { "png" }
-      frame_send(
-        c,
-        "{\"frame\":{\"seq\":\{frame_seq.v},\"width\":\{pw},\"height\":\{ph},\"format\":\"\{format}\",\"bytes\":\{data.length()}}}",
-      )
-      let _ = net::send(c.sock, data)
+      let header = ("{\"frame\":{\"seq\":\{frame_seq.v},\"width\":\{pw},\"height\":\{ph},\"format\":\"\{format}\",\"bytes\":\{data.length()}}}\n").to_bytes()
+      let max_single = 67108864
+      let max_q = 16 * 1024 * 1024
+      let too_big = data.length() > max_single || header.length() > max_single
+      let busy_q = (data.length() > max_q && c.conn.pending_bytes() > 0) ||
+      (data.length() <= max_q && c.conn.pending_bytes() + header.length() + data.length() > max_q) ||
+      c.conn.pending_frames() + 2 > 256
+      if too_big || busy_q {
+        frame_send(c, "{\"error\":\"frame too large or client busy\"}")
+      } else {
+        frame_send_bytes(c, header)
+        frame_send_bytes(c, data)
+      }
     } else if kind == "pointer" || kind == "wheel" || kind == "key" {
       let at = PersonAt::{
         scale: c.scale,
@@ -844,6 +919,36 @@ fn tab_main(w_world : World, port : Int, url : String) -> Unit {
   unsafe { net::exit(0) }
 }
 
+///| Drain non-blocking reads from a FrameClient and dispatch every complete newline-delimited
+///| JSON line before reporting `peer_eof`, so commands delivered alongside `Eof(n > 0)` run cleanly.
+fn pump_frame_lines(c : FrameClient, on_line : (String) -> Unit) -> (Bool, Bool) {
+  let rx_chunks : Array[Bytes] = []
+  let mut peer_eof = false
+  match c.conn.pump_read(262144, 5.0, now_ms_f64, fn(ch) { rx_chunks.push(ch) }) {
+    net::ReadResult::Eof(_) | net::ReadResult::Err(_) => peer_eof = true
+    net::ReadResult::WouldBlock(_) | net::ReadResult::BudgetReached(_) => ()
+  }
+  let got_any = rx_chunks.length() > 0
+  if got_any {
+    let mut all = c.pending
+    for ch in rx_chunks {
+      all = concat_bytes(all, ch)
+    }
+    let mut from = 0
+    let mut k = 0
+    while k < all.length() {
+      if all[k] == 0x0A.to_byte() {
+        let line = all.slice(from, k).to_string()
+        from = k + 1
+        on_line(line)
+      }
+      k += 1
+    }
+    c.pending = all.slice(from, all.length())
+  }
+  (got_any, peer_eof)
+}
+
 fn accept_tab_viewers(
   server : Int, stop : Int, ready : Int, token : Option[String], connections : Channel[Int],
 ) -> Unit {
@@ -887,41 +992,66 @@ fn run_tab(
     }
   }
   init_host_workspace(page::url(), page::title())
-  let agent : page::Ref[Int] = page::Ref::{ v: -1 }
-  let agent_framer = wire::Framer::new()
+  let agent = AgentConn::new()
   let end_agent = fn(why : String) -> Unit {
-    if agent.v >= 0 {
+    if agent.is_open() {
       note("agent off: " + why)
-      let _ = net::send(agent.v, wire::encode(wire::Message::Taken))
-      unsafe { net::close(agent.v) }
-      agent.v = -1
+      agent.close_with_taken()
       agent_told(false)
       frame_broadcast("{\"taken\":\"person\"}")
+    } else if agent.has_fd() && agent.dead {
+      agent.close_quiet()
     }
   }
   let mut last_tick = now_ms64()
   let mut last_saved = now_ms64()
   let mut was_busy = false
   while !(unsafe { net::term_asked() }) && (!capture || host_capture_reply.v is Some(_)) {
-    let socks : Array[Int] = if capture { [ready] } else { [ready, agents, frames] }
+    let read_fds : Array[Int] = if capture { [ready] } else { [ready, agents, frames] }
+    let write_fds : Array[Int] = []
     for v in viewers {
-      socks.push(v.sock)
+      if !v.dead {
+        read_fds.push(v.sock)
+        if v.conn.pending_bytes() > 0 || viewer_has_staged(v) || v.pending_downloads.length() > 0 {
+          write_fds.push(v.sock)
+        }
+      }
     }
     for c in frame_clients {
-      socks.push(c.sock)
+      if !c.dead {
+        read_fds.push(c.sock)
+        if c.conn.pending_bytes() > 0 {
+          write_fds.push(c.sock)
+        }
+      }
     }
-    if agent.v >= 0 {
-      socks.push(agent.v)
+    if agent.is_open() {
+      read_fds.push(agent.sock)
+    }
+    if agent.has_fd() && agent.conn.pending_bytes() > 0 {
+      write_fds.push(agent.sock)
     }
     for ws_fd in fetch::ws_fds() {
-      socks.push(ws_fd)
+      read_fds.push(ws_fd)
     }
-    let has_observer = viewers.length() > 0 || agent.v >= 0
+    let has_observer = viewers.length() > 0 || agent.is_open()
     let active = page::has_live_realtime() || page::network_busy() || page::has_active_canvases() || page::has_active_media() || page::has_active_gif_animations() || (has_observer && page::has_active_raf()) || was_busy
     let tick_ms : Int64 = if active { 16L } else { 50L }
     let wait = page::imax((tick_ms - (now_ms64() - last_tick)).to_int(), 0)
     let mut busy = false
-    let _ = net::poll(socks, wait)
+    let _ = net::poll_rw(read_fds, write_fds, wait)
+    if flush_all_viewers() {
+      send_frame(tab.w)
+    }
+    for c in frame_clients {
+      frame_flush(c)
+    }
+    if agent.has_fd() {
+      agent.flush()
+      if agent.dead {
+        end_agent("write stalled/closed")
+      }
+    }
     if page::has_live_realtime() {
       page::deliver_realtime()
       ws_poll_media_state()
@@ -934,206 +1064,187 @@ fn run_tab(
       let v = Viewer::new(s)
       viewers.push(v)
       note("client on (\{viewers.length()})")
-      let _ = net::send(s, wire::encode(wire::Message::Page(page::url())))
-      let _ = net::send(s, wire::encode(wire::Message::Title(page::title())))
+      viewer_send(v, wire::encode(wire::Message::Page(page::url())))
+      viewer_send(v, wire::encode(wire::Message::Title(page::title())))
       send_frame(tab.w)
-      let _ = net::send(s, wire::encode(wire::Message::Loaded))
-      let _ = net::send(s, wire::encode(wire::Message::AgentOn(agent.v >= 0)))
-      let _ = net::send(s, wire::encode(wire::Message::WorkspaceState(ws_snapshot_json())))
-      let _ = net::send(s, wire::encode(wire::Message::DownloadsState(dl_current_json())))
-      let _ = net::send(s, wire::encode(wire::Message::HistoryState(ws_history_json(""))))
-      let _ = net::send(s, wire::encode(wire::Message::BookmarksState(bm_current_json())))
-      let _ = net::send(s, wire::encode(wire::Message::Act("memory_saver_state", ms_broadcast_payload(), "")))
+      viewer_send(v, wire::encode(wire::Message::Loaded))
+      viewer_send(v, wire::encode(wire::Message::AgentOn(agent.is_open())))
+      viewer_send(v, wire::encode(wire::Message::WorkspaceState(ws_snapshot_json())))
+      viewer_send(v, wire::encode(wire::Message::DownloadsState(dl_current_json())))
+      viewer_send(v, wire::encode(wire::Message::HistoryState(ws_history_json(""))))
+      viewer_send(v, wire::encode(wire::Message::BookmarksState(bm_current_json())))
+      viewer_send(v, wire::encode(wire::Message::Act("memory_saver_state", ms_broadcast_payload(), "")))
       fav_viewer_on(s)
     }
     let f = if capture { -1 } else { unsafe { net::accept_now(frames) } }
     if f >= 0 {
-      let c = FrameClient::{ sock: f, pending: Bytes::new(0), scale: 1.0 }
+      let c = FrameClient::new(f)
       frame_clients.push(c)
       note("frame client on (\{frame_clients.length()})")
       frame_send(c, "{\"size\":{\"width\":\{tab.w},\"height\":\{tab.h}}}")
       frame_send(c, "{\"page\":{\"url\":" + fvjson::quote(page::url()) + ",\"title\":" + fvjson::quote(page::title()) + "}}")
-      frame_send(c, "{\"taken\":\"" + (if agent.v >= 0 { "agent" } else { "person" }) + "\"}")
-      frame_send(c, "{\"changed\":\{frame_seq.v}}")
+      frame_send(c, "{\"taken\":\"" + (if agent.is_open() { "agent" } else { "person" }) + "\"}")
+      frame_send(c, "{\"changed\":\{frame_seq.v}}", coalescable=true)
       if tab_closed.v {
         frame_send(c, "{\"closeTab\":true}")
       }
     }
-    if !capture && agent.v < 0 {
+    if !capture && !agent.has_fd() {
       let a = unsafe { net::accept_now(agents) }
       if a >= 0 {
-        agent.v = a
-        agent_framer.clear()
-        note("agent on")
-        agent_told(true)
-        frame_broadcast("{\"taken\":\"agent\"}")
+        if agent.attach(a) {
+          note("agent on")
+          agent_told(true)
+          frame_broadcast("{\"taken\":\"agent\"}")
+        }
       }
     }
     let mut i = 0
     while i < viewers.length() {
       let v = viewers[i]
-      match net::recv_small(v.sock, 0) {
-        None => {
-          unsafe { net::close(v.sock) }
-          fav_viewer_off(v.sock)
-          let _ = page::arr_remove_at(viewers, i)
-          sync_audio_clients_flag()
-          note("client off (\{viewers.length()})")
-          if viewers.length() == 0 {
-            host_trace_flush()
-            if capture { host_capture_discard() }
+      if !v.conn.is_open() {
+        i += 1
+        continue
+      }
+      let seq : page::Ref[Int] = page::Ref::{ v: -1 }
+      let size_said : page::Ref[Option[(Double, Double, Bool)]] = page::Ref::{ v: None }
+      let only_passive_doc : page::Ref[Bool] = page::Ref::{ v: v.doc is Some(_) }
+      let (got_bytes, peer_eof) = pump_framed_messages(v.conn, v.framer, fn(body) {
+        if proto::is_doc_wire(body) {
+          guard proto::decode_client(body) is Some(cm) else { return }
+          match cm {
+            proto::ClientMsg::ScrollSync(_, _, _) => ()
+            proto::ClientMsg::Visibility(_) => ()
+            proto::ClientMsg::Pointer(k, _, _, _, _, _, _, _, _) if k == proto::POINTER_MOVE => ()
+            _ => only_passive_doc.v = false
           }
-          continue
-        }
-        Some(chunk) if chunk.length() > 0 => {
-          v.framer.push(chunk)
-          let mut seq = -1
-          let mut size_said : Option[(Double, Double, Bool)] = None
-          let mut only_passive_doc = v.doc is Some(_)
-          while v.framer.next() is Some(body) {
-            if proto::is_doc_wire(body) {
-              guard proto::decode_client(body) is Some(cm) else { continue }
-              match cm {
-                proto::ClientMsg::ScrollSync(_, _, _) => ()
-                proto::ClientMsg::Visibility(_) => ()
-                proto::ClientMsg::Pointer(k, _, _, _, _, _, _, _, _) if k == proto::POINTER_MOVE => ()
-                _ => only_passive_doc = false
+          match cm {
+            proto::ClientMsg::Hello(ver, caps) => {
+              v.doc = Some(DocClient::new(caps.contains("png"), hello_ver=ver, bgra=(caps.contains("raw") || caps.contains("bgra"))))
+              sync_audio_clients_flag()
+              if ws_media_muted.v {
+                page::set_audio_clients_active(false)
+                viewer_send(v, proto::encode_host(proto::HostMsg::AudioCtl(0.0, true)))
               }
-              match cm {
-                proto::ClientMsg::Hello(ver, caps) => {
-                  v.doc = Some(DocClient::new(caps.contains("png"), hello_ver=ver, bgra=(caps.contains("raw") || caps.contains("bgra"))))
-                  sync_audio_clients_flag()
-                  if ws_media_muted.v {
-                    page::set_audio_clients_active(false)
-                    let _ = net::send(v.sock, proto::encode_host(proto::HostMsg::AudioCtl(0.0, true)))
-                  }
-                  let _ = net::send(v.sock, proto::encode_host(proto::HostMsg::AgentOn(agent.v >= 0)))
-                  let _ = net::send(v.sock, wire::encode(wire::Message::WorkspaceState(ws_snapshot_json())))
-                  let _ = net::send(v.sock, wire::encode(wire::Message::DownloadsState(dl_current_json())))
-                  let _ = net::send(v.sock, wire::encode(wire::Message::HistoryState(ws_history_json(""))))
-                  let _ = net::send(v.sock, wire::encode(wire::Message::BookmarksState(bm_current_json())))
-                  let _ = net::send(v.sock, wire::encode(wire::Message::Act("memory_saver_state", ms_broadcast_payload(), "")))
-                  fav_viewer_on(v.sock)
-                  send_frame(tab.w)
-                  if tab_closed.v {
-                    let _ = net::send(v.sock, proto::encode_host(proto::HostMsg::CloseTab))
-                  }
-                  continue
-                }
-                _ => ()
+              viewer_send(v, proto::encode_host(proto::HostMsg::AgentOn(agent.is_open())))
+              viewer_send(v, wire::encode(wire::Message::WorkspaceState(ws_snapshot_json())))
+              viewer_send(v, wire::encode(wire::Message::DownloadsState(dl_current_json())))
+              viewer_send(v, wire::encode(wire::Message::HistoryState(ws_history_json(""))))
+              viewer_send(v, wire::encode(wire::Message::BookmarksState(bm_current_json())))
+              viewer_send(v, wire::encode(wire::Message::Act("memory_saver_state", ms_broadcast_payload(), "")))
+              fav_viewer_on(v.sock)
+              send_frame(tab.w)
+              if tab_closed.v {
+                viewer_send(v, proto::encode_host(proto::HostMsg::CloseTab))
               }
-              guard v.doc is Some(d) else { continue }
-              match cm {
-                proto::ClientMsg::Nav(6, _) => {
-                  end_agent("the person took the tab back")
-                  continue
-                }
-                proto::ClientMsg::Viewport(cw, ch, dpr) => {
-                  size_said = Some((cw, ch, true))
-                  page::set_media_prefs(css::media_prefers_dark(), dpr)
-                }
-                _ =>
-                if tab.doc_take(v.sock, d, cm) {
-                  end_agent("the person took the tab back")
-                }
-              }
-              continue
+              return
             }
-            guard wire::decode(body) is Some(m) else { continue }
-            only_passive_doc = false
-            if takes_back(m) {
+            _ => ()
+          }
+          guard v.doc is Some(d) else { return }
+          match cm {
+            proto::ClientMsg::Nav(6, _) => {
+              end_agent("the person took the tab back")
+              return
+            }
+            proto::ClientMsg::Viewport(cw, ch, dpr) => {
+              size_said.v = Some((cw, ch, true))
+              page::set_media_prefs(css::media_prefers_dark(), dpr)
+            }
+            _ =>
+            if tab.doc_take(v.sock, d, cm) {
               end_agent("the person took the tab back")
             }
-            match m {
-              wire::Message::Hello(cw, ch, _) => size_said = Some((cw, ch, false))
-              wire::Message::Person(json) => {
-                if caps_said(v, json) {
-                  send_frame(tab.w)
-                }
-                if tab.person_said(v.sock, json) {
-                  end_agent("the person took the tab back")
-                }
-              }
-              wire::Message::BoxScroll(id, x, y) => box_scrolled(id, x, y)
-              wire::Message::Seq(n) => seq = n
-              _ => tab.take(m, false, reply_sock=v.sock)
-            }
           }
-          if size_said is Some((cw, ch, is_doc)) {
-            if is_doc {
-              let (lw, lh) = tab.vp.on_doc_viewport(cw, ch)
-              tab.resize(lw, lh)
-            } else {
-              let (lw, lh) = tab.vp.on_wire_hello(cw, ch)
-              tab.resize(lw, lh)
-            }
-          }
-          let need_frame = !only_passive_doc || size_said.is_some() || page::changed() || page::has_scroll_wanted()
-          if need_frame {
-            busy = true
-            if page::changed() || v.doc is Some(_) {
+          return
+        }
+        guard wire::decode(body) is Some(m) else { return }
+        only_passive_doc.v = false
+        if takes_back(m) {
+          end_agent("the person took the tab back")
+        }
+        match m {
+          wire::Message::Hello(cw, ch, _) => size_said.v = Some((cw, ch, false))
+          wire::Message::Person(json) => {
+            if caps_said(v, json) {
               send_frame(tab.w)
             }
-          }
-          tell_marks(broadcast)
-          tell_box_scrolls(broadcast)
-          if seq >= 0 {
-            let _ = net::send(v.sock, wire::encode(wire::Message::Acked(seq)))
-          }
-        }
-        _ => ()
-      }
-      i += 1
-    }
-    let mut j = 0
-    while j < frame_clients.length() {
-      let c = frame_clients[j]
-      match net::recv_small(c.sock, 0) {
-        None => {
-          unsafe { net::close(c.sock) }
-          let _ = page::arr_remove_at(frame_clients, j)
-          note("frame client off (\{frame_clients.length()})")
-          continue
-        }
-        Some(chunk) if chunk.length() > 0 => {
-          let all = concat_bytes(c.pending, chunk)
-          let mut from = 0
-          let mut k = 0
-          while k < all.length() {
-            if all[k] == 0x0A.to_byte() {
-              let line = all.slice(from, k).to_string()
-              from = k + 1
-              if tab.frame_line(c, line) {
-                end_agent("the person took the tab back")
-              }
+            if tab.person_said(v.sock, json) {
+              end_agent("the person took the tab back")
             }
-            k += 1
           }
-          c.pending = all.slice(from, all.length())
-          if page::changed() {
+          wire::Message::BoxScroll(id, x, y) => box_scrolled(id, x, y)
+          wire::Message::Seq(n) => seq.v = n
+          _ => tab.take(m, false, reply_sock=v.sock)
+        }
+      })
+      if got_bytes > 0 {
+        if size_said.v is Some((cw, ch, is_doc)) {
+          if is_doc {
+            let (lw, lh) = tab.vp.on_doc_viewport(cw, ch)
+            tab.resize(lw, lh)
+          } else {
+            let (lw, lh) = tab.vp.on_wire_hello(cw, ch)
+            tab.resize(lw, lh)
+          }
+        }
+        let need_frame = !only_passive_doc.v || size_said.v.is_some() || page::changed() || page::has_scroll_wanted()
+        if need_frame {
+          busy = true
+          if page::changed() || v.doc is Some(_) {
             send_frame(tab.w)
           }
         }
-        _ => ()
+        tell_marks(broadcast)
+        tell_box_scrolls(broadcast)
+        if seq.v >= 0 {
+          viewer_send(v, wire::encode(wire::Message::Acked(seq.v)))
+        }
+      }
+      if peer_eof {
+        v.dead = true
+      }
+      i += 1
+    }
+    reap_dead_viewers(capture)
+    let mut j = 0
+    while j < frame_clients.length() {
+      let c = frame_clients[j]
+      if !c.conn.is_open() {
+        j += 1
+        continue
+      }
+      let (got_any, peer_eof) = pump_frame_lines(c, fn(line) {
+        if tab.frame_line(c, line) {
+          end_agent("the person took the tab back")
+        }
+      })
+      if got_any && page::changed() {
+        send_frame(tab.w)
+      }
+      if peer_eof {
+        c.dead = true
       }
       j += 1
     }
-    if agent.v >= 0 {
-      match net::recv_small(agent.v, 0) {
-        None => end_agent("it left")
-        Some(chunk) if chunk.length() > 0 => {
-          agent_framer.push(chunk)
-          while agent.v >= 0 && agent_framer.next() is Some(body) {
-            if wire::decode(body) is Some(m) {
-              let _ = net::send(agent.v, wire::encode(tab.agent_asks(m)))
+    reap_dead_frame_clients()
+    if agent.is_open() {
+      let (_, ag_eof) = pump_framed_messages(agent.conn, agent.framer, fn(body) {
+        if agent.is_open() {
+          if wire::decode(body) is Some(m) {
+            agent.send(wire::encode(tab.agent_asks(m)))
+            if agent.dead {
+              end_agent("write stalled/closed")
             }
           }
         }
-        _ => ()
+      })
+      if ag_eof && agent.is_open() {
+        end_agent("it left")
       }
     }
     was_busy = busy
-    let active_now = page::has_live_realtime() || page::network_busy() || page::has_active_canvases() || page::has_active_media() || page::has_active_gif_animations() || ((viewers.length() > 0 || agent.v >= 0) && page::has_active_raf()) || busy
+    let active_now = page::has_live_realtime() || page::network_busy() || page::has_active_canvases() || page::has_active_media() || page::has_active_gif_animations() || ((viewers.length() > 0 || agent.is_open()) && page::has_active_raf()) || busy
     let tick_ms_now : Int64 = if active_now { 16L } else { 50L }
     if now_ms64() - last_tick >= tick_ms_now {
       let dt = page::imax(page::imin((now_ms64() - last_tick).to_int(), 100), 1)
@@ -1149,12 +1260,21 @@ fn run_tab(
         send_frame(tab.w)
       }
     }
+    if flush_all_viewers() {
+      send_frame(tab.w)
+    }
+    reap_dead_viewers(capture)
+    reap_dead_frame_clients()
+    if agent.dead {
+      end_agent("write stalled/closed")
+    }
     if now_ms64() - last_saved >= 1000L {
       last_saved = now_ms64()
       save_cookies()
       let _ = sync_storage()
     }
   }
+  agent.close_quiet()
   note("tab ends: asked to")
   host_trace_flush()
   save_storage()
@@ -1176,7 +1296,7 @@ fn Tab::person_said(self : Tab, sock : Int, json : String) -> Bool {
   let at = PersonAt::{
     scale: 1.0,
     top: 0.0,
-    copied: fn(t) { let _ = net::send(sock, wire::encode(wire::Message::Copied(t))) },
+    copied: fn(t) { viewer_send_sock(sock, wire::encode(wire::Message::Copied(t))) },
     scrolls: false,
   }
   let mut acted = false

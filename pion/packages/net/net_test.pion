@@ -809,3 +809,98 @@ test "nb flush_write max_steps caps Intr and short-write calls while preserving 
   unsafe { close(acc) }
   unsafe { close(srv) }
 }
+
+test "poll_rw wakes immediately on writable socket and non-blocking recv_small/pump_read never misreport EAGAIN as EOF" {
+  let srv = listen_on("127.0.0.1", 0)
+  debug_assert(srv >= 0, "listen_on failed")
+  let port = unsafe { port_of(srv) }
+  let cli = connect_timeout("127.0.0.1", port, 2000)
+  debug_assert(cli >= 0 && poll([srv], 1000) >= 1, "connect/poll")
+  let acc = unsafe { accept_now(srv) }
+  debug_assert(acc >= 0, "accept_now")
+  debug_assert(set_nonblock(cli, true) && set_nonblock(acc, true), "set_nonblock both")
+
+  // 1. poll_rw with writable socket returns immediately (>= 1), even when read_fds has no data.
+  let ready = poll_rw([cli, acc], [cli], 2000)
+  debug_assert(ready >= 1, "poll_rw must return immediately for writable socket")
+
+  // 2. poll_rw with only idle read_fds times out with 0.
+  let idle = poll_rw([cli], [], 10)
+  debug_assert(idle == 0, "poll_rw with idle read_fds and empty write_fds returns 0")
+
+  // 3. Non-blocking recv_small(0) on live idle socket returns Some(empty), NOT None (EOF).
+  match recv_small(acc, 0) {
+    Option::Some(b) => debug_assert(b.length() == 0, "idle non-blocking recv_small returns 0 bytes")
+    Option::None => debug_assert(false, "idle non-blocking recv_small must not report EOF")
+  }
+
+  // 4. ConnIo::pump_read on live idle socket returns WouldBlock(0), NOT Eof.
+  let conn = ConnIo::new(recv_buf_size=4096)
+  debug_assert(conn.attach(acc), "attach acc")
+  let chunks : Array[Bytes] = []
+  match conn.pump_read(4096, 5.0, fn() -> Double { 0.0 }, fn(ch) { chunks.push(ch) }) {
+    ReadResult::WouldBlock(n) => debug_assert(n == 0 && chunks.length() == 0, "idle pump_read returns WouldBlock(0)")
+    _ => debug_assert(false, "idle pump_read must return WouldBlock, not Eof/Err")
+  }
+
+  // 5. After peer closes, pump_read reports Eof(0).
+  unsafe { close(cli) }
+  let _ = poll_rw([acc], [], 1000)
+  match conn.pump_read(4096, 5.0, fn() -> Double { 0.0 }, fn(ch) { chunks.push(ch) }) {
+    ReadResult::Eof(n) => debug_assert(n == 0, "closed peer reports Eof(0)")
+    _ => debug_assert(false, "closed peer must report Eof")
+  }
+
+  let fd = conn.detach()
+  unsafe { close(fd) }
+  unsafe { close(srv) }
+}
+
+test "nb half-close Eof(n > 0) delivers trailing payload before reporting EOF" {
+  let srv = listen_on("127.0.0.1", 0)
+  debug_assert(srv >= 0, "listen_on failed")
+  let port = unsafe { port_of(srv) }
+  let cli = connect_timeout("127.0.0.1", port, 2000)
+  debug_assert(cli >= 0 && poll([srv], 1000) >= 1, "connect/poll")
+  let acc = unsafe { accept_now(srv) }
+  debug_assert(acc >= 0, "accept_now")
+
+  let conn = ConnIo::new(recv_buf_size=4096)
+  debug_assert(conn.attach(acc), "attach acc")
+
+  // Peer writes payload and immediately closes socket so data + FIN arrive together.
+  let payload = "final-command-before-eof".to_bytes()
+  debug_assert(send(cli, payload) == payload.length(), "peer send payload")
+  unsafe { close(cli) }
+  debug_assert(poll_rw([acc], [], 1000) >= 1, "acc readable after peer send+close")
+
+  let got : Array[Bytes] = []
+  let mut saw_eof = false
+  let mut total = 0
+  let mut rounds = 0
+  while !saw_eof && rounds < 10 {
+    rounds = rounds + 1
+    match conn.pump_read(65536, 10.0, fn() -> Double { 0.0 }, fn(ch) { got.push(ch) }) {
+      ReadResult::Eof(n) => {
+        total = total + n
+        saw_eof = true
+      }
+      ReadResult::WouldBlock(n) | ReadResult::BudgetReached(n) => {
+        total = total + n
+        let _ = poll_rw([acc], [], 50)
+      }
+      ReadResult::Err(_) => debug_assert(false, "unexpected Err on clean half-close")
+    }
+  }
+  debug_assert(saw_eof, "must observe Eof after peer close")
+  debug_assert(total == payload.length(), "must receive all trailing bytes before/with Eof: \{total}")
+  let mut assembled = ""
+  for ch in got {
+    assembled = assembled + ch.to_string()
+  }
+  debug_assert(assembled == "final-command-before-eof", "exact trailing payload preserved on Eof")
+
+  let fd = conn.detach()
+  unsafe { close(fd) }
+  unsafe { close(srv) }
+}

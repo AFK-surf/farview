@@ -1,0 +1,1423 @@
+///| Regression tests for non-blocking host client writes (slow viewer isolation,
+///| write-timeout & overflow disconnect, 5 MiB chunked download integrity,
+///| send_doc backpressure mirror invariant, and FrameClient/AgentConn non-blocking).
+
+import "net"
+import "wire"
+import "proto"
+import "page"
+
+fn nb_test_pair() -> (Int, Int, Int) {
+  let srv = net::listen_on("127.0.0.1", 0)
+  debug_assert(srv >= 0, "listen_on failed")
+  let port = unsafe { net::port_of(srv) }
+  let cli = net::connect_timeout("127.0.0.1", port, 2000)
+  debug_assert(cli >= 0 && net::poll([srv], 1000) >= 1, "connect/poll")
+  let acc = unsafe { net::accept_now(srv) }
+  debug_assert(acc >= 0 && net::set_nonblock(cli, true), "accept/nonblock")
+  (srv, cli, acc)
+}
+
+test "host: slow unread viewer never blocks fast viewer broadcast" {
+  let (srv1, slow_cli, slow_acc) = nb_test_pair()
+  let (srv2, fast_cli, fast_acc) = nb_test_pair()
+  let _ = net::set_sndbuf(slow_acc, 4096)
+  let _ = net::set_rcvbuf(slow_cli, 4096)
+
+  let prev_viewers : Array[Viewer] = []
+  for v in viewers { prev_viewers.push(v) }
+  viewers.clear()
+  let slow_v = Viewer::new(slow_acc)
+  let fast_v = Viewer::new(fast_acc)
+  viewers.push(slow_v)
+  viewers.push(fast_v)
+
+  // Push 40 * 64 KiB (~2.5 MiB) while slow_cli never reads a single byte.
+  let payload = Bytes::new(65536)
+  let mut p = 0
+  while p < payload.length() {
+    payload[p] = ((p * 17 + 3) & 0xFF).to_byte()
+    p += 1
+  }
+  let frame = wire::encode(wire::Message::Picture("https://slow.test/img", payload))
+  let expected_fast_bytes = frame.length() * 40
+  let mut fast_rx = 0
+  let rbuf = Bytes::new(65536)
+  let t0 = now_ms64()
+  let mut i = 0
+  while i < 40 {
+    broadcast_all(frame)
+    let mut draining = true
+    while draining {
+      match net::recv_nb(fast_cli, rbuf, 0, 65536) {
+        net::NbIo::Bytes(n) if n > 0 => fast_rx += n
+        _ => draining = false
+      }
+    }
+    i += 1
+  }
+  let elapsed = now_ms64() - t0
+  debug_assert(elapsed < 5000L, "broadcasting with stalled viewer must not block, took \{elapsed}ms")
+
+  // Finish draining fast_cli via poll_rw + viewer_flush.
+  let mut rounds = 0
+  while (fast_rx < expected_fast_bytes || fast_v.conn.pending_bytes() > 0) && rounds < 200 {
+    rounds += 1
+    viewer_flush(fast_v)
+    let w = if fast_v.conn.pending_bytes() > 0 { [fast_v.sock] } else { [] }
+    let _ = net::poll_rw([fast_cli], w, 20)
+    match net::recv_nb(fast_cli, rbuf, 0, 65536) {
+      net::NbIo::Bytes(n) if n > 0 => fast_rx += n
+      _ => ()
+    }
+  }
+  debug_assert(fast_rx == expected_fast_bytes, "fast viewer received exact bytes: \{fast_rx} vs \{expected_fast_bytes}")
+  debug_assert(!fast_v.dead, "fast viewer stays healthy")
+  debug_assert(slow_v.conn.pending_bytes() > 0 || slow_v.dead, "slow viewer buffered or disconnected")
+
+  let _ = slow_v.conn.detach()
+  let _ = fast_v.conn.detach()
+  viewers.clear()
+  for v in prev_viewers { viewers.push(v) }
+  unsafe { net::close(slow_cli) }
+  unsafe { net::close(slow_acc) }
+  unsafe { net::close(srv1) }
+  unsafe { net::close(fast_cli) }
+  unsafe { net::close(fast_acc) }
+  unsafe { net::close(srv2) }
+}
+
+test "host: stalled viewer disconnects on write timeout and queue overflow" {
+  let prev_timeout = page::env_var("FV_CLIENT_WRITE_TIMEOUT_MS").unwrap_or("")
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", "200")
+
+  let (srv1, cli1, acc1) = nb_test_pair()
+  let _ = net::set_rcvbuf(cli1, 4096)
+  let prev_viewers : Array[Viewer] = []
+  for v in viewers { prev_viewers.push(v) }
+  viewers.clear()
+  let v1 = Viewer::new(acc1)
+  viewers.push(v1)
+
+  // Fill both acc1 send buffer and cli1 recv buffer completely until kernel reports not writable.
+  let chunk = Bytes::new(262144)
+  let mut k = 0
+  while k < 32 && !v1.dead {
+    if v1.conn.pending_bytes() < 1024 * 1024 {
+      viewer_send(v1, chunk)
+    } else {
+      viewer_flush(v1)
+    }
+    if v1.conn.pending_bytes() >= 1024 * 1024 && net::poll_rw([], [acc1], 30) == 0 {
+      break
+    }
+    k += 1
+  }
+  debug_assert(v1.conn.pending_bytes() >= 1024 * 1024 && !v1.dead, "stalled viewer has >= 1 MiB pending bytes")
+
+  // Drive viewer_flush past 200ms timeout without reading on cli1.
+  let t0 = now_ms64()
+  while !v1.dead && now_ms64() - t0 < 2000L {
+    let _ = net::poll([], 40)
+    viewer_flush(v1)
+  }
+  debug_assert(
+    v1.dead,
+    "stalled viewer must be marked dead after write timeout (pending=\{v1.conn.pending_bytes()}, blocked_since=\{v1.blocked_since_ms}, now=\{now_ms64()}, timeout=\{client_write_timeout_ms()})",
+  )
+  reap_dead_viewers(false)
+  debug_assert(viewers.length() == 0 && !v1.conn.is_open(), "dead viewer reaped and fd detached")
+  unsafe { net::close(cli1) }
+  unsafe { net::close(srv1) }
+
+  // Queue overflow (> 16 MiB) marks dead immediately without waiting for timeout.
+  let (srv2, cli2, acc2) = nb_test_pair()
+  let _ = net::set_sndbuf(acc2, 4096)
+  let _ = net::set_rcvbuf(cli2, 4096)
+  let v2 = Viewer::new(acc2)
+  viewers.push(v2)
+  let big = Bytes::new(262144)
+  let mut m = 0
+  while m < 100 && !v2.dead {
+    viewer_send(v2, big)
+    m += 1
+  }
+  debug_assert(v2.dead, "queue overflow must mark viewer dead immediately")
+  reap_dead_viewers(false)
+  debug_assert(viewers.length() == 0 && !v2.conn.is_open(), "overflowed viewer reaped cleanly")
+
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", prev_timeout)
+  viewers.clear()
+  for v in prev_viewers { viewers.push(v) }
+  unsafe { net::close(cli2) }
+  unsafe { net::close(srv2) }
+}
+
+test "host: slow steady consumer receives 5 MiB chunked download intact without disconnect" {
+  let prev_timeout = page::env_var("FV_CLIENT_WRITE_TIMEOUT_MS").unwrap_or("")
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", "500")
+
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for v in viewers { prev_viewers.push(v) }
+  viewers.clear()
+  let v = Viewer::new(acc)
+  v.doc = Some(DocClient::new(false))
+  viewers.push(v)
+
+  // Enqueue a 5 MiB chunked download (20 * 256 KiB chunks + Start + End) via send_docs.
+  let total_len = 5 * 1024 * 1024
+  let body = Bytes::new(total_len)
+  let mut bi = 0
+  while bi < total_len {
+    body[bi] = ((bi * 31 + 17) & 0xFF).to_byte()
+    bi += 1
+  }
+  send_docs(proto::encode_host(proto::HostMsg::DownloadStart(7, "big.bin", "https://dl.test/big.bin", "application/octet-stream", total_len)))
+  let mut off = 0
+  let chunk_sz = 262144
+  while off < total_len {
+    let end_i = page::imin(off + chunk_sz, total_len)
+    send_docs(proto::encode_host(proto::HostMsg::DownloadChunk(7, body.slice(off, end_i))))
+    off = end_i
+  }
+  send_docs(proto::encode_host(proto::HostMsg::DownloadEnd(7)))
+  debug_assert(!v.dead, "5 MiB chunked download fits within 16 MiB non-blocking queue")
+
+  // Slowly drain on cli (8 KiB per read) while driving poll_rw + viewer_flush.
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(8192)
+  let mut got_start = false
+  let mut got_end = false
+  let mut rx_total = 0
+  let mut mismatch = false
+  let mut iters = 0
+  while (!got_end || v.conn.pending_bytes() > 0) && iters < 20000 {
+    iters += 1
+    viewer_flush(v)
+    debug_assert(!v.dead, "steady consumer must not be disconnected during 5 MiB download")
+    let w = if v.conn.pending_bytes() > 0 { [v.sock] } else { [] }
+    let _ = net::poll_rw([cli], w, 20)
+    match net::recv_nb(cli, rbuf, 0, 8192) {
+      net::NbIo::Bytes(n) if n > 0 => {
+        framer.push(rbuf.slice(0, n))
+        while framer.next() is Some(msg_bytes) {
+          match proto::decode_host(msg_bytes) {
+            Some(proto::HostMsg::DownloadStart(id, name, _, _, sz)) => {
+              debug_assert(id == 7 && name == "big.bin" && sz == total_len, "DownloadStart metadata")
+              got_start = true
+            }
+            Some(proto::HostMsg::DownloadChunk(id, ch)) => {
+              debug_assert(id == 7, "DownloadChunk id")
+              let mut j = 0
+              while j < ch.length() {
+                if rx_total + j >= total_len || ch[j] != body[rx_total + j] {
+                  mismatch = true
+                  break
+                }
+                j += 1
+              }
+              rx_total += ch.length()
+            }
+            Some(proto::HostMsg::DownloadEnd(id)) => {
+              debug_assert(id == 7, "DownloadEnd id")
+              got_end = true
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(got_start && got_end, "received DownloadStart and DownloadEnd")
+  debug_assert(rx_total == total_len && !mismatch, "5 MiB chunked download exact bytes: \{rx_total}/\{total_len}")
+  debug_assert(v.conn.pending_bytes() == 0 && !v.dead, "queue drained cleanly")
+
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", prev_timeout)
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: send_doc skips frame under backpressure without mutating mirror and resyncs on drain" {
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for v in viewers { prev_viewers.push(v) }
+  viewers.clear()
+  let d = DocClient::new(false)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  // 1. Load initial page and establish baseline mirror.
+  let _ = page::load("data:text/html,<title>Before</title><p>Hello</p>", 800.0, 600.0)
+  let sent0 = send_doc(v, d, None, None)
+  debug_assert(sent0 > 0 && d.seq >= 1, "baseline send_doc sent initial Reset")
+  let seq_before_bp = d.seq
+
+  // 2. Push > 2 MiB pending bytes into viewer queue without reading on cli.
+  let filler = wire::encode(wire::Message::Picture("https://bp.test/fill", Bytes::new(262144)))
+  let mut k = 0
+  while k < 20 && v.conn.pending_bytes() <= viewer_backpressure_skip_bytes {
+    viewer_send(v, filler)
+    k += 1
+  }
+  debug_assert(v.conn.pending_bytes() > viewer_backpressure_skip_bytes, "pending bytes exceeded backpressure threshold")
+
+  // 3. Mutate the same document and call send_doc with scrolled + copied -> must skip without touching d.seq or d.mirror,
+  //    while preserving pending_scroll and pending_copied for catch-up Patch delivery.
+  let _ = page::eval("document.querySelector('p').textContent = 'Updated'")
+  let skipped_bytes = send_doc(v, d, Some(420.5), Some("copied-under-bp"))
+  debug_assert(skipped_bytes == 0, "send_doc skipped under backpressure")
+  debug_assert(v.frame_skipped, "viewer marked frame_skipped=true")
+  debug_assert(d.seq == seq_before_bp, "d.seq untouched when frame skipped (mirror preserved)")
+  debug_assert(viewer_effective_scroll(v, None) == Some(420.5) && v.pending_copied == Some("copied-under-bp"), "pending scroll/copied preserved on skip")
+
+  // 4. Drain cli completely through a continuous framer so wire alignment stays intact;
+  //    flush_all_viewers() must clear frame_skipped and signal resync.
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(65536)
+  let mut resync_triggered = false
+  let mut rounds = 0
+  while (v.conn.pending_bytes() > 0 || !resync_triggered) && !v.dead && rounds < 20000 {
+    rounds += 1
+    let pb_before = v.conn.pending_bytes()
+    if flush_all_viewers() {
+      resync_triggered = true
+    }
+    let mut rx_any = false
+    let mut reading = true
+    while reading {
+      match net::recv_nb(cli, rbuf, 0, 65536) {
+        net::NbIo::Bytes(n) if n > 0 => {
+          rx_any = true
+          framer.push(rbuf.slice(0, n))
+          while framer.next() is Some(_) { () }
+        }
+        _ => reading = false
+      }
+    }
+    if !resync_triggered && v.conn.pending_bytes() == pb_before && !rx_any {
+      let w = if v.conn.pending_bytes() > 0 { [v.sock] } else { [] }
+      let _ = net::poll_rw([cli], w, 20)
+    }
+  }
+  debug_assert(
+    resync_triggered && !v.frame_skipped,
+    "flush_all_viewers signalled resync on drain (pending=\{v.conn.pending_bytes()}, dead=\{v.dead}, rounds=\{rounds})",
+  )
+
+  // 5. Catch-up send_doc now encodes the updated document plus deferred Scrolled and Copied.
+  let sent_after = send_doc(v, d, None, None)
+  debug_assert(sent_after > 0 && d.seq > seq_before_bp, "catch-up send_doc delivered updated frame")
+  debug_assert(v.pending_scroll is None && v.pending_copied is None, "pending scroll/copied cleared after delivery")
+  let mut got_scrolled = false
+  let mut got_copied = false
+  let mut dr = 0
+  let mut idle_dr = 0
+  while (v.conn.pending_bytes() > 0 || !got_scrolled || !got_copied) && dr < 20000 && idle_dr < 100 {
+    dr += 1
+    let pb_before = v.conn.pending_bytes()
+    viewer_flush(v)
+    let mut rx_any = false
+    match net::recv_nb(cli, rbuf, 0, 65536) {
+      net::NbIo::Bytes(n) if n > 0 => {
+        rx_any = true
+        framer.push(rbuf.slice(0, n))
+        while framer.next() is Some(mb) {
+          match proto::decode_host(mb) {
+            Some(proto::HostMsg::Patch(_, _, ops)) => {
+              for op in ops {
+                match op {
+                  proto::PatchOp::ScrollTo(_, _, y) if y == 420.5 => got_scrolled = true
+                  _ => ()
+                }
+              }
+            }
+            Some(proto::HostMsg::Copied(s)) if s == "copied-under-bp" => got_copied = true
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if !rx_any && v.conn.pending_bytes() == pb_before {
+      idle_dr += 1
+      let w = if v.conn.pending_bytes() > 0 { [v.sock] } else { [] }
+      let _ = net::poll_rw([cli], w, 20)
+    } else {
+      idle_dr = 0
+    }
+  }
+  debug_assert(
+    got_scrolled && got_copied,
+    "deferred Scrolled (\{got_scrolled}) and Copied (\{got_copied}) delivered on catch-up frame (pending=\{v.conn.pending_bytes()}, dr=\{dr}, idle=\{idle_dr})",
+  )
+
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: FrameClient and AgentConn non-blocking send never block and disconnect on stall" {
+  let prev_timeout = page::env_var("FV_CLIENT_WRITE_TIMEOUT_MS").unwrap_or("")
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", "200")
+
+  // FrameClient
+  let (fsrv, fcli, facc) = nb_test_pair()
+  let _ = net::set_rcvbuf(fcli, 4096)
+  let fc = FrameClient::new(facc)
+  let blob = Bytes::new(262144)
+  let t0 = now_ms64()
+  let mut i = 0
+  while i < 32 && !fc.dead {
+    if fc.conn.pending_bytes() < 1024 * 1024 {
+      frame_send_bytes(fc, blob)
+    } else {
+      frame_flush(fc)
+    }
+    if fc.conn.pending_bytes() >= 1024 * 1024 && net::poll_rw([], [facc], 30) == 0 {
+      break
+    }
+    i += 1
+  }
+  debug_assert(now_ms64() - t0 < 5000L, "FrameClient send must not block")
+  debug_assert(fc.conn.pending_bytes() >= 1024 * 1024 && !fc.dead, "FrameClient queued >= 1 MiB pending bytes")
+  let t1 = now_ms64()
+  while !fc.dead && now_ms64() - t1 < 2000L {
+    let _ = net::poll([], 40)
+    frame_flush(fc)
+  }
+  debug_assert(fc.dead, "stalled FrameClient disconnects after timeout")
+  let fd1 = fc.conn.detach()
+  if fd1 >= 0 { unsafe { net::close(fd1) } }
+  unsafe { net::close(fcli) }
+  unsafe { net::close(fsrv) }
+
+  // AgentConn
+  let (asrv, acli, aacc) = nb_test_pair()
+  let _ = net::set_rcvbuf(acli, 4096)
+  let ag = AgentConn::new()
+  debug_assert(ag.attach(aacc), "AgentConn attach")
+  let t2 = now_ms64()
+  let mut j = 0
+  while j < 32 && !ag.dead {
+    if ag.conn.pending_bytes() < 1024 * 1024 {
+      ag.send(blob)
+    } else {
+      ag.flush()
+    }
+    if ag.conn.pending_bytes() >= 1024 * 1024 && net::poll_rw([], [aacc], 30) == 0 {
+      break
+    }
+    j += 1
+  }
+  debug_assert(now_ms64() - t2 < 5000L, "AgentConn send must not block")
+  debug_assert(ag.conn.pending_bytes() >= 1024 * 1024 && !ag.dead, "AgentConn queued >= 1 MiB pending bytes")
+  let t3 = now_ms64()
+  while !ag.dead && now_ms64() - t3 < 2000L {
+    let _ = net::poll([], 40)
+    ag.flush()
+  }
+  debug_assert(ag.dead, "stalled AgentConn disconnects after timeout")
+  ag.close_with_taken()
+  debug_assert(!ag.is_open() && !ag.has_fd(), "AgentConn closed cleanly")
+  unsafe { net::close(acli) }
+  unsafe { net::close(asrv) }
+
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", prev_timeout)
+}
+
+test "host: 20 MiB (>16 MiB) paced chunked download completes intact for slow steady consumer" {
+  let prev_timeout = page::env_var("FV_CLIENT_WRITE_TIMEOUT_MS").unwrap_or("")
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", "2000")
+
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for v in viewers { prev_viewers.push(v) }
+  viewers.clear()
+  let v = Viewer::new(acc)
+  v.doc = Some(DocClient::new(false))
+  viewers.push(v)
+
+  // 20 MiB = 80 * 256 KiB chunks, exceeding the 16 MiB ConnIo queue cap.
+  let total_len = 20 * 1024 * 1024
+  let body = Bytes::new(total_len)
+  let mut bi = 0
+  while bi < total_len {
+    body[bi] = ((bi * 13 + 7) & 0xFF).to_byte()
+    bi += 1
+  }
+  viewer_enqueue_download(v, 42, "huge.bin", "https://dl.test/huge.bin", "application/octet-stream", body)
+  debug_assert(!v.dead, "20 MiB paced download must not overflow 16 MiB send queue")
+  debug_assert(v.pending_downloads.length() == 1, "download stays paced in pending_downloads while queue fills")
+
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(32768)
+  let mut got_start = false
+  let mut got_end = false
+  let mut rx_total = 0
+  let mut mismatch = false
+  let mut iters = 0
+  let mut idle_iters = 0
+  while (!got_end || v.conn.pending_bytes() > 0 || v.pending_downloads.length() > 0) && !v.dead && iters < 40000 && idle_iters < 100 {
+    iters += 1
+    let pb_before = v.conn.pending_bytes()
+    viewer_flush(v)
+    debug_assert(!v.dead, "steady consumer must not be disconnected during 20 MiB download")
+    let mut rx_any = false
+    match net::recv_nb(cli, rbuf, 0, 32768) {
+      net::NbIo::Bytes(n) if n > 0 => {
+        rx_any = true
+        framer.push(rbuf.slice(0, n))
+        while framer.next() is Some(msg_bytes) {
+          match proto::decode_host(msg_bytes) {
+            Some(proto::HostMsg::DownloadStart(id, name, _, _, sz)) => {
+              debug_assert(id == 42 && name == "huge.bin" && sz == total_len, "20 MiB DownloadStart metadata")
+              got_start = true
+            }
+            Some(proto::HostMsg::DownloadChunk(id, ch)) => {
+              debug_assert(id == 42, "20 MiB DownloadChunk id")
+              let mut j = 0
+              while j < ch.length() {
+                if rx_total + j >= total_len || ch[j] != body[rx_total + j] {
+                  mismatch = true
+                  break
+                }
+                j += 1
+              }
+              rx_total += ch.length()
+            }
+            Some(proto::HostMsg::DownloadEnd(id)) => {
+              debug_assert(id == 42, "20 MiB DownloadEnd id")
+              got_end = true
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if !rx_any && v.conn.pending_bytes() == pb_before {
+      idle_iters += 1
+      let w = if v.conn.pending_bytes() > 0 || v.pending_downloads.length() > 0 { [v.sock] } else { [] }
+      let _ = net::poll_rw([cli], w, 20)
+    } else {
+      idle_iters = 0
+    }
+  }
+  debug_assert(got_start && got_end, "received 20 MiB DownloadStart (\{got_start}) and DownloadEnd (\{got_end}) (rx=\{rx_total}, pending=\{v.conn.pending_bytes()}, dl=\{v.pending_downloads.length()}, idle=\{idle_iters})")
+  debug_assert(rx_total == total_len && !mismatch, "20 MiB chunked download exact bytes: \{rx_total}/\{total_len}")
+  debug_assert(v.conn.pending_bytes() == 0 && v.pending_downloads.length() == 0 && !v.dead, "20 MiB download drained cleanly")
+
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", prev_timeout)
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: >16 MiB first-paint assets batch cleanly under backpressure and deliver final DOM Reset" {
+  let prev_timeout = page::env_var("FV_CLIENT_WRITE_TIMEOUT_MS").unwrap_or("")
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", "2000")
+
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for v in viewers { prev_viewers.push(v) }
+  viewers.clear()
+  let d = DocClient::new(false)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  let _ = page::load("data:text/html,<title>BigAssets</title><p>Hello</p>", 800.0, 600.0)
+  // Populate 10 * 2 MiB = 20 MiB of picture assets (> 16 MiB ConnIo queue cap).
+  let pics = page::pictures()
+  let asset_keys : Array[String] = []
+  let asset_size = 2 * 1024 * 1024
+  let mut ai = 0
+  while ai < 10 {
+    let key = "https://bigasset.test/img_\{ai}.bin"
+    let buf = Bytes::new(asset_size)
+    buf[0] = ((ai + 1) & 0xFF).to_byte()
+    buf[asset_size - 1] = ((ai + 101) & 0xFF).to_byte()
+    pics.set(key, buf)
+    asset_keys.push(key)
+    ai += 1
+  }
+
+  // First send_doc stages the entire frame (10 assets + Reset) without overflowing the 16 MiB ConnIo queue.
+  let _ = send_doc(v, d, None, None)
+  debug_assert(!v.dead, "send_doc must not overflow 16 MiB queue on 20 MiB first-paint assets")
+  debug_assert(viewer_has_staged(v) && d.seq >= 1, "send_doc staged 20 MiB first-paint frame cleanly for paced delivery")
+
+  // Slowly drain on cli while flush_all_viewers() pumps staged messages into the socket queue.
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(32768)
+  let mut assets_rx = 0
+  let mut got_reset = false
+  let mut iters = 0
+  let mut idle_iters = 0
+  while (!got_reset || v.conn.pending_bytes() > 0 || viewer_has_staged(v)) && !v.dead && iters < 40000 && idle_iters < 100 {
+    iters += 1
+    let pb_before = v.conn.pending_bytes()
+    let sb_before = v.staged_bytes
+    if flush_all_viewers() {
+      let _ = send_doc(v, d, None, None)
+    }
+    let mut rx_any = false
+    match net::recv_nb(cli, rbuf, 0, 32768) {
+      net::NbIo::Bytes(n) if n > 0 => {
+        rx_any = true
+        framer.push(rbuf.slice(0, n))
+        while framer.next() is Some(msg_bytes) {
+          match proto::decode_host(msg_bytes) {
+            Some(proto::HostMsg::Asset(u, 0, _, _, data)) if u.starts_with("https://bigasset.test/") => {
+              debug_assert(data.length() == asset_size, "batched asset size intact")
+              assets_rx += 1
+            }
+            Some(proto::HostMsg::Reset(_, _, _)) => got_reset = true
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if !rx_any && v.conn.pending_bytes() == pb_before && v.staged_bytes == sb_before {
+      idle_iters += 1
+      let w = if v.conn.pending_bytes() > 0 || viewer_has_staged(v) { [v.sock] } else { [] }
+      let _ = net::poll_rw([cli], w, 20)
+    } else {
+      idle_iters = 0
+    }
+  }
+  debug_assert(!v.dead, "viewer stayed healthy through 20 MiB first-paint assets")
+  debug_assert(assets_rx == 10, "all 10 big assets (20 MiB) delivered, got \{assets_rx} (pending=\{v.conn.pending_bytes()}, staged=\{v.staged_bytes}, idle=\{idle_iters})")
+  debug_assert(got_reset && d.seq >= 1, "final DOM Reset delivered after all staged assets (got_reset=\{got_reset}, seq=\{d.seq}, idle=\{idle_iters})")
+
+  for k in asset_keys {
+    let _ = pics.remove(k)
+  }
+  net::setenv("FV_CLIENT_WRITE_TIMEOUT_MS", prev_timeout)
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: half-close Eof(n > 0) delivers trailing commands for viewer, FrameClient, and AgentConn" {
+  // 1. Viewer: send framed wire message then immediately close peer; exercise production pump_framed_messages.
+  let (vsrv, vcli, vacc) = nb_test_pair()
+  let v = Viewer::new(vacc)
+  let vmsg = wire::encode(wire::Message::Reload)
+  debug_assert(net::send(vcli, vmsg) == vmsg.length(), "viewer peer send")
+  unsafe { net::close(vcli) }
+  debug_assert(net::poll_rw([vacc], [], 1000) >= 1, "vacc readable")
+  let mut v_eof = false
+  let v_got_reload : page::Ref[Bool] = page::Ref::{ v: false }
+  let mut vr = 0
+  while !v_eof && vr < 10 {
+    vr += 1
+    let (_, eof) = pump_framed_messages(v.conn, v.framer, fn(raw) {
+      if wire::decode(raw) is Some(wire::Message::Reload) {
+        v_got_reload.v = true
+      }
+    })
+    if eof {
+      v_eof = true
+    } else {
+      let _ = net::poll_rw([vacc], [], 50)
+    }
+  }
+  debug_assert(v_eof && v_got_reload.v, "viewer processed trailing Reload on Eof(n > 0) via pump_framed_messages")
+  let vfd = v.conn.detach()
+  if vfd >= 0 { unsafe { net::close(vfd) } }
+  unsafe { net::close(vsrv) }
+
+  // 2. FrameClient: send JSON line then immediately close peer; exercise production pump_frame_lines.
+  let (fsrv, fcli, facc) = nb_test_pair()
+  let fc = FrameClient::new(facc)
+  let fline = "{\"size\":true}\n".to_bytes()
+  debug_assert(net::send(fcli, fline) == fline.length(), "frame peer send")
+  unsafe { net::close(fcli) }
+  debug_assert(net::poll_rw([facc], [], 1000) >= 1, "facc readable")
+  let flines : Array[String] = []
+  let mut f_eof = false
+  let mut fr = 0
+  while !f_eof && fr < 10 {
+    fr += 1
+    let (_, eof) = pump_frame_lines(fc, fn(line) { flines.push(line) })
+    if eof {
+      f_eof = true
+    } else {
+      let _ = net::poll_rw([facc], [], 50)
+    }
+  }
+  debug_assert(
+    f_eof && flines.length() == 1 && flines[0] == "{\"size\":true}",
+    "FrameClient received trailing line on Eof(n > 0) via pump_frame_lines",
+  )
+  let ffd = fc.conn.detach()
+  if ffd >= 0 { unsafe { net::close(ffd) } }
+  unsafe { net::close(fsrv) }
+
+  // 3. AgentConn: send framed wire message then immediately close peer; exercise production pump_framed_messages.
+  let (asrv, acli, aacc) = nb_test_pair()
+  let ag = AgentConn::new()
+  debug_assert(ag.attach(aacc), "ag attach")
+  let amsg = wire::encode(wire::Message::Reload)
+  debug_assert(net::send(acli, amsg) == amsg.length(), "agent peer send")
+  unsafe { net::close(acli) }
+  debug_assert(net::poll_rw([aacc], [], 1000) >= 1, "aacc readable")
+  let mut a_eof = false
+  let a_got_reload : page::Ref[Bool] = page::Ref::{ v: false }
+  let mut ar = 0
+  while !a_eof && ar < 10 {
+    ar += 1
+    let (_, eof) = pump_framed_messages(ag.conn, ag.framer, fn(raw) {
+      if wire::decode(raw) is Some(wire::Message::Reload) {
+        a_got_reload.v = true
+      }
+    })
+    if eof {
+      a_eof = true
+    } else {
+      let _ = net::poll_rw([aacc], [], 50)
+    }
+  }
+  debug_assert(a_eof && a_got_reload.v, "AgentConn processed trailing Reload on Eof(n > 0) via pump_framed_messages")
+  ag.close_quiet()
+  unsafe { net::close(asrv) }
+}
+
+test "host: FrameClient coalesces changed bursts and AgentConn gracefully drains Taken" {
+  // 1. FrameClient: burst 400 coalescable changed notifications under stalled peer without hitting 256-frame cap.
+  let (fsrv, fcli, facc) = nb_test_pair()
+  let _ = net::set_rcvbuf(fcli, 4096)
+  let fc = FrameClient::new(facc)
+  // Fill send buffer first so subsequent notifications stay queued.
+  let pad = Bytes::new(262144)
+  let mut k = 0
+  while k < 16 && fc.conn.pending_bytes() < 512 * 1024 && !fc.dead {
+    frame_send_bytes(fc, pad)
+    k += 1
+  }
+  let mut ci = 0
+  while ci < 400 && !fc.dead {
+    frame_send(fc, "{\"changed\":\{ci}}", coalescable=true)
+    ci += 1
+  }
+  debug_assert(!fc.dead, "400 coalescable changed notices must not overflow 256-frame queue")
+  debug_assert(fc.conn.coalesced_count() >= 300, "changed notices were coalesced")
+  let ffd = fc.conn.detach()
+  if ffd >= 0 { unsafe { net::close(ffd) } }
+  unsafe { net::close(fcli) }
+  unsafe { net::close(fsrv) }
+
+  // 2. AgentConn::close_with_taken gracefully drains pending replies + Taken before closing.
+  let (asrv, acli, aacc) = nb_test_pair()
+  let _ = net::set_sndbuf(aacc, 65536)
+  let _ = net::set_rcvbuf(acli, 65536)
+  let ag = AgentConn::new()
+  debug_assert(ag.attach(aacc), "ag attach for graceful drain")
+  let big_reply = wire::encode(wire::Message::Picture("https://agent.test/reply", Bytes::new(512 * 1024)))
+  let mut sent_replies = 0
+  while sent_replies < 24 && ag.conn.pending_bytes() == 0 && !ag.dead {
+    ag.send(big_reply)
+    sent_replies += 1
+  }
+  debug_assert(ag.conn.pending_bytes() > 0 && !ag.dead, "big reply buffered on agent conn")
+  ag.close_with_taken()
+  debug_assert(!ag.is_open() && ag.closing && ag.has_fd(), "AgentConn entered graceful closing state")
+
+  let aframer = wire::Framer::new()
+  let rbuf = Bytes::new(65536)
+  let mut got_replies = 0
+  let mut got_taken = false
+  let mut rounds = 0
+  let mut idle_rounds = 0
+  while (ag.has_fd() || !got_taken) && rounds < 20000 && idle_rounds < 100 {
+    rounds += 1
+    let pb_before = ag.conn.pending_bytes()
+    if ag.has_fd() {
+      ag.flush()
+    }
+    let mut rx_any = false
+    match net::recv_nb(acli, rbuf, 0, 65536) {
+      net::NbIo::Bytes(n) if n > 0 => {
+        rx_any = true
+        aframer.push(rbuf.slice(0, n))
+        while aframer.next() is Some(raw) {
+          match wire::decode(raw) {
+            Some(wire::Message::Picture(u, b)) if u == "https://agent.test/reply" && b.length() == 512 * 1024 => got_replies += 1
+            Some(wire::Message::Taken) => got_taken = true
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if !rx_any && (!ag.has_fd() || ag.conn.pending_bytes() == pb_before) {
+      idle_rounds += 1
+      let w = if ag.has_fd() && ag.conn.pending_bytes() > 0 { [ag.sock] } else { [] }
+      let _ = net::poll_rw([acli], w, 20)
+    } else {
+      idle_rounds = 0
+    }
+  }
+  debug_assert(
+    got_replies == sent_replies && got_taken,
+    "peer received all \{sent_replies} pending replies (got \{got_replies}) and Taken (\{got_taken}) before close (has_fd=\{ag.has_fd()}, idle=\{idle_rounds})",
+  )
+  debug_assert(!ag.has_fd() && !ag.closing, "AgentConn closed automatically once drained")
+  unsafe { net::close(acli) }
+  unsafe { net::close(asrv) }
+}
+
+test "host: two continuously repainting large canvases still deliver Reset and Patch under slow consumer" {
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for pv in viewers { prev_viewers.push(pv) }
+  viewers.clear()
+  let d = DocClient::new(false, bgra=true)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  let html = "data:text/html,<title>TwoCanvases</title><p id=p>0</p><canvas width=1000 height=700></canvas><canvas width=1000 height=700></canvas>"
+  let _ = page::load(html, 1200.0, 1600.0)
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(65536)
+  let mut resets = 0
+  let mut patches = 0
+  let mut frame = 0
+  while frame < 40 && !v.dead && (resets < 1 || patches < 3) {
+    frame += 1
+    let _ = page::eval(
+      "document.getElementById('p').textContent='\{frame}';document.querySelectorAll('canvas').forEach((c,i)=>{const x=c.getContext('2d');x.fillStyle='rgb('+(\{frame}%255)+','+i*50+',9)';x.fillRect(0,0,1000,700)})",
+    )
+    let _ = flush_all_viewers()
+    send_frame(1200.0)
+    // Simulate a slow steady consumer reading up to 1 MiB per tick.
+    let mut got = 0
+    let mut steps = 0
+    while got < 1048576 && steps < 200 && !v.dead {
+      steps += 1
+      if flush_all_viewers() {
+        send_frame(1200.0)
+      }
+      match net::recv_nb(cli, rbuf, 0, 65536) {
+        net::NbIo::Bytes(n) if n > 0 => {
+          got += n
+          framer.push(rbuf.slice(0, n))
+        }
+        _ => {
+          if v.conn.pending_bytes() == 0 && !viewer_has_staged(v) {
+            break
+          }
+          let _ = net::poll_rw([cli], [v.sock], 10)
+        }
+      }
+    }
+    while framer.next() is Some(m) {
+      match proto::decode_host(m) {
+        Some(proto::HostMsg::Reset(_, _, _)) => resets += 1
+        Some(proto::HostMsg::Patch(_, _, _)) => patches += 1
+        _ => ()
+      }
+    }
+  }
+  debug_assert(!v.dead, "viewer stayed healthy during dual large canvas repaints")
+  debug_assert(
+    resets >= 1 && patches >= 3,
+    "dual large canvases must deliver Reset (\{resets}) and Patch (\{patches}) instead of starving on canvas refresh",
+  )
+
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: 20 MiB download does not starve page Patch updates" {
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for pv in viewers { prev_viewers.push(pv) }
+  viewers.clear()
+  let d = DocClient::new(false)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  let _ = page::load("data:text/html,<p id=p>0</p>", 800.0, 600.0)
+  let _ = send_doc(v, d, None, None)
+  let seq0 = d.seq
+  viewer_enqueue_download(v, 1, "big.bin", "https://dl.test/big.bin", "application/octet-stream", Bytes::new(20 * 1024 * 1024))
+  let rbuf = Bytes::new(32768)
+  let mut iters = 0
+  let mut tries = 0
+  let mut delivered_during = 0
+  while v.pending_downloads.length() > 0 && !v.dead && iters < 20000 {
+    iters += 1
+    if flush_all_viewers() {
+      send_frame(800.0)
+    }
+    if iters % 16 == 0 {
+      let _ = page::eval("document.getElementById('p').textContent='\{iters}'")
+      let s = d.seq
+      send_frame(800.0)
+      tries += 1
+      if d.seq > s {
+        delivered_during += 1
+      }
+    }
+    let mut rx_any = false
+    match net::recv_nb(cli, rbuf, 0, 32768) {
+      net::NbIo::Bytes(n) if n > 0 => rx_any = true
+      _ => ()
+    }
+    if !rx_any {
+      let w = if v.conn.pending_bytes() > 0 || v.pending_downloads.length() > 0 { [v.sock] } else { [] }
+      let _ = net::poll_rw([cli], w, 10)
+    }
+  }
+  debug_assert(!v.dead, "viewer stayed healthy during 20 MiB download + page updates")
+  debug_assert(
+    tries > 0 && delivered_during > 0 && d.seq > seq0,
+    "page updates must be delivered during 20 MiB download (tried=\{tries}, delivered=\{delivered_during}, seq0=\{seq0}, seq=\{d.seq})",
+  )
+
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: deferred pending_scroll does not leak across navigation to a new document" {
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for pv in viewers { prev_viewers.push(pv) }
+  viewers.clear()
+  let d = DocClient::new(false)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  let _ = page::load("data:text/html,<p>Page A</p>", 800.0, 600.0)
+  send_frame(800.0)
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(65536)
+  // Fill queue past backpressure threshold, then request a scroll on Page A.
+  while v.conn.pending_bytes() <= viewer_backpressure_skip_bytes && !v.dead {
+    viewer_send(v, wire::encode(wire::Message::Picture("https://bp.test/scroll", Bytes::new(262144))))
+  }
+  page::ask_scroll(777.0)
+  send_frame(800.0)
+  debug_assert(viewer_effective_scroll(v, None) == Some(777.0), "scroll on Page A deferred under backpressure")
+
+  // Navigate to Page B (even without tell_nav_start, e.g. direct page::load); stale scroll 777.0 must NOT apply to Page B.
+  let _ = page::load("data:text/html,<p>Page B</p>", 800.0, 600.0)
+  let mut resets = 0
+  let mut saw_stale_scroll = false
+  let mut i = 0
+  let mut idle = 0
+  while i < 2000 && idle < 50 && !v.dead {
+    i += 1
+    let pb_before = v.conn.pending_bytes()
+    let sb_before = v.staged_bytes
+    if flush_all_viewers() {
+      send_frame(800.0)
+    }
+    let mut rx_any = false
+    match net::recv_nb(cli, rbuf, 0, 65536) {
+      net::NbIo::Bytes(n) if n > 0 => {
+        rx_any = true
+        framer.push(rbuf.slice(0, n))
+        while framer.next() is Some(m) {
+          match proto::decode_host(m) {
+            Some(proto::HostMsg::Reset(_, _, _)) => resets += 1
+            Some(proto::HostMsg::Patch(_, _, ops)) => {
+              for o in ops {
+                match o {
+                  proto::PatchOp::ScrollTo(_, _, y) if y == 777.0 => saw_stale_scroll = true
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if !rx_any && v.conn.pending_bytes() == pb_before && v.staged_bytes == sb_before {
+      if v.conn.pending_bytes() == 0 && !viewer_has_staged(v) && !v.frame_skipped && resets >= 2 {
+        break
+      }
+      idle += 1
+      let w = if v.conn.pending_bytes() > 0 || viewer_has_staged(v) { [v.sock] } else { [] }
+      let _ = net::poll_rw([cli], w, 10)
+    } else {
+      idle = 0
+    }
+  }
+  debug_assert(resets >= 2, "received Reset for both Page A and Page B (got \{resets})")
+  debug_assert(!saw_stale_scroll, "stale pending_scroll 777.0 from Page A must not leak onto Page B")
+  debug_assert(v.pending_scroll is None, "pending_scroll cleared after Page B Reset")
+
+  // Also verify tell_nav_start clears pending_scroll while preserving pending_copied.
+  v.pending_scroll = Some((page::doc_state().root.uid, 333.0))
+  v.pending_copied = Some("keep-me")
+  tell_nav_start()
+  debug_assert(v.pending_scroll is None && v.pending_copied == Some("keep-me"), "tell_nav_start clears pending_scroll and keeps pending_copied")
+
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: stalled unread viewer never freezes healthy viewer on dual large repainting canvases" {
+  let (srv1, cli1, acc1) = nb_test_pair()
+  let (srv2, cli2, acc2) = nb_test_pair()
+  let _ = net::set_sndbuf(acc2, 65536)
+  let _ = net::set_rcvbuf(cli2, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for pv in viewers { prev_viewers.push(pv) }
+  viewers.clear()
+
+  let healthy = Viewer::new(acc1)
+  healthy.doc = Some(DocClient::new(false, bgra=true))
+  let stalled = Viewer::new(acc2)
+  stalled.doc = Some(DocClient::new(false, bgra=true))
+  viewers.push(healthy)
+  viewers.push(stalled)
+
+  let html = "data:text/html,<p id=p>0</p><canvas width=1000 height=700></canvas><canvas width=1000 height=700></canvas>"
+  let _ = page::load(html, 1200.0, 1600.0)
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(65536)
+  let mut canvas_assets = 0
+  let mut resets = 0
+  let mut patches = 0
+  let mut frame = 0
+  while frame < 20 && !healthy.dead {
+    frame += 1
+    let _ = page::eval(
+      "document.getElementById('p').textContent='\{frame}';document.querySelectorAll('canvas').forEach((c,i)=>{const x=c.getContext('2d');x.fillStyle='rgb('+(\{frame}%255)+','+i*50+',9)';x.fillRect(0,0,1000,700)})",
+    )
+    if flush_all_viewers() {
+      send_frame(1200.0)
+    }
+    send_frame(1200.0)
+    // Drain healthy viewer fully while stalled viewer never reads a single byte.
+    let mut idle = 0
+    while (healthy.conn.pending_bytes() > 0 || viewer_has_staged(healthy) || idle < 2) && idle < 40 && !healthy.dead {
+      if flush_all_viewers() {
+        send_frame(1200.0)
+      }
+      match net::recv_nb(cli1, rbuf, 0, 65536) {
+        net::NbIo::Bytes(n) if n > 0 => {
+          idle = 0
+          framer.push(rbuf.slice(0, n))
+        }
+        _ => {
+          idle += 1
+          let w = if healthy.conn.pending_bytes() > 0 || viewer_has_staged(healthy) { [healthy.sock] } else { [] }
+          let _ = net::poll_rw([cli1], w, 5)
+        }
+      }
+    }
+    while framer.next() is Some(m) {
+      match proto::decode_host(m) {
+        Some(proto::HostMsg::Asset(_, _, _, _, _)) => canvas_assets += 1
+        Some(proto::HostMsg::Reset(_, _, _)) => resets += 1
+        Some(proto::HostMsg::Patch(_, _, _)) => patches += 1
+        _ => ()
+      }
+    }
+    // Wait briefly so BGRA 16ms canvas pacing allows subsequent canvas refreshes.
+    let _ = net::poll([], 18)
+  }
+  debug_assert(!healthy.dead, "healthy viewer must stay connected alongside stalled peer")
+  debug_assert(
+    resets >= 1 && patches >= 10 && canvas_assets >= 10,
+    "healthy viewer must keep receiving canvas updates alongside stalled peer (assets=\{canvas_assets}, resets=\{resets}, patches=\{patches})",
+  )
+
+  let _ = healthy.conn.detach()
+  let _ = stalled.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  for f in [cli1, acc1, srv1, cli2, acc2, srv2] { unsafe { net::close(f) } }
+}
+
+test "host: new page with >8 MiB assets preserves back/fragment ScrollTo(555) after Reset" {
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for pv in viewers { prev_viewers.push(pv) }
+  viewers.clear()
+  let d = DocClient::new(false)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  let _ = page::load("data:text/html,<p>Page A</p>", 800.0, 600.0)
+  send_frame(800.0)
+  tell_nav_start()
+  let _ = page::load("data:text/html,<p>Page B</p><div style='height:5000px'></div>", 800.0, 600.0)
+  let pics = page::pictures()
+  let keys : Array[String] = []
+  let mut i = 0
+  while i < 9 {
+    let k = "https://scrollasset.test/\{i}.bin"
+    pics.set(k, Bytes::new(1048576))
+    keys.push(k)
+    i += 1
+  }
+  page::ask_scroll(555.0)
+  send_frame(800.0)
+  debug_assert(!v.dead, "viewer stayed healthy staging >8 MiB assets + Reset + ScrollTo(555)")
+
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(65536)
+  let mut resets = 0
+  let mut saw_scroll_555 = false
+  let mut iters = 0
+  let mut idle = 0
+  while iters < 10000 && idle < 60 && !v.dead {
+    iters += 1
+    let pb_before = v.conn.pending_bytes()
+    let sb_before = v.staged_bytes
+    if flush_all_viewers() {
+      send_frame(800.0)
+    }
+    let mut rx_any = false
+    match net::recv_nb(cli, rbuf, 0, 65536) {
+      net::NbIo::Bytes(n) if n > 0 => {
+        rx_any = true
+        framer.push(rbuf.slice(0, n))
+        while framer.next() is Some(m) {
+          match proto::decode_host(m) {
+            Some(proto::HostMsg::Reset(_, _, _)) => resets += 1
+            Some(proto::HostMsg::Patch(_, _, ops)) => {
+              for o in ops {
+                match o {
+                  proto::PatchOp::ScrollTo(_, _, y) if y == 555.0 => saw_scroll_555 = true
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if !rx_any && v.conn.pending_bytes() == pb_before && v.staged_bytes == sb_before {
+      if v.conn.pending_bytes() == 0 && !viewer_has_staged(v) && !v.frame_skipped && resets >= 2 && saw_scroll_555 {
+        break
+      }
+      idle += 1
+      let w = if v.conn.pending_bytes() > 0 || viewer_has_staged(v) { [v.sock] } else { [] }
+      let _ = net::poll_rw([cli], w, 10)
+    } else {
+      idle = 0
+    }
+  }
+  debug_assert(!v.dead, "viewer stayed healthy draining >8 MiB new page")
+  debug_assert(resets >= 2, "received Reset for both Page A and Page B (got \{resets})")
+  debug_assert(saw_scroll_555, "new page Reset must preserve ScrollTo(555.0) alongside >8 MiB assets")
+
+  for k in keys {
+    let _ = pics.remove(k)
+  }
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: dual large canvases slow viewer delivers Reset and Patch while page::frame() runs every tick" {
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for pv in viewers { prev_viewers.push(pv) }
+  viewers.clear()
+  let d = DocClient::new(false, bgra=true)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  let html = "data:text/html,<p id=p>0</p><canvas width=1000 height=700></canvas><canvas width=1000 height=700></canvas>"
+  let _ = page::load(html, 1200.0, 1600.0)
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(65536)
+  let mut resets = 0
+  let mut patches = 0
+  let mut frame = 0
+  while frame < 40 && !v.dead && (resets < 1 || patches < 3) {
+    frame += 1
+    let _ = page::eval(
+      "document.getElementById('p').textContent='\{frame}';document.querySelectorAll('canvas').forEach((c,i)=>{const x=c.getContext('2d');x.fillStyle='rgb('+(\{frame}%255)+','+i*50+',9)';x.fillRect(0,0,1000,700)})",
+    )
+    // Simulate frame port / legacy wire viewer calling page::frame() every tick.
+    let _ = page::frame()
+    if flush_all_viewers() {
+      send_frame(1200.0)
+    }
+    send_frame(1200.0)
+    let mut got = 0
+    let mut steps = 0
+    while got < 1048576 && steps < 200 && !v.dead {
+      steps += 1
+      if flush_all_viewers() {
+        send_frame(1200.0)
+      }
+      match net::recv_nb(cli, rbuf, 0, 65536) {
+        net::NbIo::Bytes(n) if n > 0 => {
+          got += n
+          framer.push(rbuf.slice(0, n))
+        }
+        _ => {
+          if v.conn.pending_bytes() == 0 && !viewer_has_staged(v) {
+            break
+          }
+          let _ = net::poll_rw([cli], [v.sock], 10)
+        }
+      }
+    }
+    while framer.next() is Some(m) {
+      match proto::decode_host(m) {
+        Some(proto::HostMsg::Reset(_, _, _)) => resets += 1
+        Some(proto::HostMsg::Patch(_, _, _)) => patches += 1
+        _ => ()
+      }
+    }
+  }
+  debug_assert(!v.dead, "slow viewer stayed healthy while page::frame() ran every tick")
+  debug_assert(
+    resets >= 1 && patches >= 3,
+    "slow viewer with concurrent page::frame() must receive Reset (\{resets}) and Patch (\{patches})",
+  )
+
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}
+
+test "host: 48 MiB first-paint frame tolerates control broadcasts while capping control backlog" {
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for pv in viewers { prev_viewers.push(pv) }
+  viewers.clear()
+  let d = DocClient::new(false)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  let _ = page::load("data:text/html,<p>gallery</p>", 800.0, 600.0)
+  let pics = page::pictures()
+  let keys : Array[String] = []
+  let mut i = 0
+  while i < 48 {
+    let k = "https://big48.test/g\{i}.bin"
+    pics.set(k, Bytes::new(1048576))
+    keys.push(k)
+    i += 1
+  }
+  send_frame(800.0)
+  debug_assert(!v.dead && viewer_has_staged(v) && v.staged_bytes > viewer_staged_ctrl_max_bytes, "48 MiB first-paint frame staged cleanly (> 32 MiB ctrl cap)")
+
+  // Ordinary control broadcast while > 32 MiB page frame is staged must NOT disconnect the viewer.
+  broadcast_all(wire::encode(wire::Message::DownloadsState(dl_current_json())))
+  debug_assert(!v.dead, "control broadcast behind 48 MiB staged page frame must not disconnect viewer")
+  debug_assert(v.staged_ctrl_frames == 1, "control frame tracked separately from page frame")
+
+  // Drain all 48 MiB assets + Reset + trailing control message.
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(65536)
+  let mut assets_rx = 0
+  let mut got_reset = false
+  let mut iters = 0
+  let mut idle = 0
+  while (!got_reset || v.conn.pending_bytes() > 0 || viewer_has_staged(v)) && !v.dead && iters < 60000 && idle < 100 {
+    iters += 1
+    let pb_before = v.conn.pending_bytes()
+    let sb_before = v.staged_bytes
+    if flush_all_viewers() {
+      send_frame(800.0)
+    }
+    let mut rx_any = false
+    match net::recv_nb(cli, rbuf, 0, 65536) {
+      net::NbIo::Bytes(n) if n > 0 => {
+        rx_any = true
+        framer.push(rbuf.slice(0, n))
+        while framer.next() is Some(m) {
+          match proto::decode_host(m) {
+            Some(proto::HostMsg::Asset(u, 0, _, _, _)) if u.starts_with("https://big48.test/") => assets_rx += 1
+            Some(proto::HostMsg::Reset(_, _, _)) => got_reset = true
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if !rx_any && v.conn.pending_bytes() == pb_before && v.staged_bytes == sb_before {
+      idle += 1
+      let w = if v.conn.pending_bytes() > 0 || viewer_has_staged(v) { [v.sock] } else { [] }
+      let _ = net::poll_rw([cli], w, 20)
+    } else {
+      idle = 0
+    }
+  }
+  debug_assert(!v.dead && got_reset && assets_rx == 48, "48 MiB frame + control delivered intact (dead=\{v.dead}, reset=\{got_reset}, assets=\{assets_rx})")
+  debug_assert(v.staged_ctrl_bytes == 0 && v.staged_ctrl_frames == 0, "control counters drained back to zero")
+
+  for k in keys {
+    let _ = pics.remove(k)
+  }
+  let _ = v.conn.detach()
+  viewers.clear()
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+
+  // Also verify that exceeding the control frame cap (2048) on a stalled viewer still disconnects it.
+  let (srv2, cli2, acc2) = nb_test_pair()
+  let _ = net::set_sndbuf(acc2, 4096)
+  let _ = net::set_rcvbuf(cli2, 4096)
+  let v2 = Viewer::new(acc2)
+  viewers.push(v2)
+  // Fill socket past backpressure and stage a dummy page frame so viewer_send enters the staged control path.
+  while v2.conn.pending_bytes() <= viewer_backpressure_skip_bytes && !v2.dead {
+    viewer_send(v2, wire::encode(wire::Message::Picture("https://cap.test/pad", Bytes::new(262144))))
+  }
+  viewer_send_staged(v2, wire::encode(wire::Message::Loaded))
+  let ctrl_msg = wire::encode(wire::Message::Title("spam"))
+  let mut ci = 0
+  while ci <= viewer_staged_ctrl_max_frames + 5 && !v2.dead {
+    viewer_send(v2, ctrl_msg)
+    ci += 1
+  }
+  debug_assert(v2.dead, "exceeding staged control frame cap must disconnect stalled viewer")
+
+  let _ = v2.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  for f in [cli2, acc2, srv2] { unsafe { net::close(f) } }
+}
+
+test "host: 20 MiB download interleaves fairly alongside dual 1000x700 animated canvases" {
+  let (srv, cli, acc) = nb_test_pair()
+  let _ = net::set_sndbuf(acc, 65536)
+  let _ = net::set_rcvbuf(cli, 65536)
+  let prev_viewers : Array[Viewer] = []
+  for pv in viewers { prev_viewers.push(pv) }
+  viewers.clear()
+  let d = DocClient::new(false, bgra=true)
+  let v = Viewer::new(acc)
+  v.doc = Some(d)
+  viewers.push(v)
+
+  let html = "data:text/html,<p id=p>0</p><canvas width=1000 height=700></canvas><canvas width=1000 height=700></canvas>"
+  let _ = page::load(html, 1200.0, 1600.0)
+  send_frame(1200.0)
+  viewer_enqueue_download(v, 9, "movie.bin", "https://dl.test/movie.bin", "application/octet-stream", Bytes::new(20 * 1024 * 1024))
+  let framer = wire::Framer::new()
+  let rbuf = Bytes::new(32768)
+  let mut patches = 0
+  let mut frame = 0
+  let mut dl_bytes_rx = 0
+  while frame < 40 && !v.dead && v.pending_downloads.length() > 0 && (patches < 5 || dl_bytes_rx < 2 * 1024 * 1024) {
+    frame += 1
+    let _ = page::eval(
+      "document.getElementById('p').textContent='\{frame}';document.querySelectorAll('canvas').forEach((c,i)=>{const x=c.getContext('2d');x.fillStyle='rgb('+(\{frame}%255)+','+i*50+',9)';x.fillRect(0,0,1000,700)})",
+    )
+    if flush_all_viewers() {
+      send_frame(1200.0)
+    }
+    send_frame(1200.0)
+    let mut got = 0
+    let mut steps = 0
+    while got < 1048576 && steps < 200 && !v.dead {
+      steps += 1
+      if flush_all_viewers() {
+        send_frame(1200.0)
+      }
+      match net::recv_nb(cli, rbuf, 0, 32768) {
+        net::NbIo::Bytes(n) if n > 0 => {
+          got += n
+          framer.push(rbuf.slice(0, n))
+        }
+        _ => {
+          if v.conn.pending_bytes() == 0 && !viewer_has_staged(v) {
+            break
+          }
+          let _ = net::poll_rw([cli], [v.sock], 10)
+        }
+      }
+    }
+    while framer.next() is Some(m) {
+      match proto::decode_host(m) {
+        Some(proto::HostMsg::Patch(_, _, _)) => patches += 1
+        Some(proto::HostMsg::DownloadChunk(9, ch)) => dl_bytes_rx += ch.length()
+        _ => ()
+      }
+    }
+  }
+  let dl_sent = if v.pending_downloads.length() > 0 { v.pending_downloads[0].offset } else { 20 * 1024 * 1024 }
+  debug_assert(!v.dead, "viewer stayed healthy during 20 MiB download + dual animated canvases")
+  debug_assert(
+    dl_sent >= 2 * 1024 * 1024 && dl_bytes_rx >= 2 * 1024 * 1024 && patches >= 5,
+    "download must make substantial progress alongside dual animated canvases (dl_sent=\{dl_sent}, dl_rx=\{dl_bytes_rx}, patches=\{patches})",
+  )
+
+  let _ = v.conn.detach()
+  viewers.clear()
+  for pv in prev_viewers { viewers.push(pv) }
+  unsafe { net::close(cli) }
+  unsafe { net::close(acc) }
+  unsafe { net::close(srv) }
+}

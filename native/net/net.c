@@ -212,12 +212,14 @@ int32_t fv_recv(int32_t s, moonbit_bytes_t b, int32_t n, int32_t wait_ms) {
   int r = WSAPoll(&p, 1, wait_ms);
   if (r <= 0) return 0;
   int k = fv_sock_recv(s, b, n, 0);
+  if (k < 0 && (fv_sock_wouldblock() || fv_sock_eintr())) return 0;
   return k <= 0 ? -1 : (int32_t)k;
 #else
   struct pollfd p = {s, POLLIN, 0};
   int r = poll(&p, 1, wait_ms);
   if (r <= 0) return 0;
   ssize_t k = read(s, b, n);
+  if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
   return k <= 0 ? -1 : (int32_t)k;
 #endif
 }
@@ -726,9 +728,9 @@ int32_t fv_pipe_drain(int32_t read_fd) {
 
 int32_t fv_poll_fds(int32_t* fds, int32_t* events, int32_t* revents, int32_t n, int32_t wait_ms) {
 #ifdef _WIN32
-  WSAPOLLFD p[64];
+  WSAPOLLFD p[256];
   if (n < 0) return -1;
-  if (n > 64) n = 64;
+  if (n > 256) n = 256;
   for (int i = 0; i < n; i++) {
     p[i].fd = fv_sock_from_i32(fds[i]);
     SHORT ev = 0;
@@ -756,9 +758,9 @@ int32_t fv_poll_fds(int32_t* fds, int32_t* events, int32_t* revents, int32_t n, 
   }
   return (int32_t)r;
 #else
-  struct pollfd p[64];
+  struct pollfd p[256];
   if (n < 0) return -1;
-  if (n > 64) n = 64;
+  if (n > 256) n = 256;
   for (int i = 0; i < n; i++) {
     p[i].fd = fds[i];
     short ev = 0;
