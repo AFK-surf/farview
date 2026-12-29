@@ -3923,7 +3923,7 @@
       let url; try { url = new URL(us, document ? document.URL : location.href).href; } catch (e) { throw new DOMException("Failed to construct 'Worker': '" + us + "' is not a valid URL", "SyntaxError"); }
       // a module worker: a global of its own (its imports are modules there), messages to and from it between tasks
       // (a blob: script read now: a page revokes its URL as soon as the worker is made)
-      const creatorCtx = (global.__fvCtxId | 0);
+      const creatorCtx = _preludeCtxId;
       if (type === "module") { this._ctx = +call(98, 0, creatorCtx << 1, url, blobs.has(url) ? String(blobs.get(url)) : "\u0000"); workerCtxs.set(this._ctx, this); return; }
       // Wave W1: real OS-thread + independent v8::Isolate worker when `{ threaded: true }`
       // or when `FV_THREADED_WORKERS=1` is enabled for classic blob/compute workers.
@@ -4007,7 +4007,7 @@
           try { payload = JSON.stringify(data === undefined ? null : data); } catch (e) { throw new DOMException("could not be cloned", "DataCloneError"); }
         }
         if (ports.length) payload = "\u0002" + __fvHand(ports) + "\u0002" + payload;
-        call(73, this._ctx, global.__fvCtxId | 0, payload);
+        call(73, this._ctx, _preludeCtxId, payload);
         return;
       }
       const ports = transferPorts(transfer && !Array.isArray(transfer) ? transfer.transfer : transfer);
@@ -4053,7 +4053,7 @@
       const ch = new MessageChannel();
       this.port = ch.port1;
       const code = blobs.has(url) ? String(blobs.get(url)) : "\u0000";
-      const creatorCtx = (global.__fvCtxId | 0);
+      const creatorCtx = _preludeCtxId;
       const flags = (type === "classic" ? 1 : 0) | (creatorCtx << 1);
       const ctx = +call(98, 1, flags, url, name + "\u0001" + code);
       this._ctx = ctx;
@@ -6079,7 +6079,6 @@
   touchProtos = phone => { for (const [P, k, d] of keptTouch) { if (phone) { if (!Object.prototype.hasOwnProperty.call(P, k)) Object.defineProperty(P, k, d); } else if (Object.prototype.hasOwnProperty.call(P, k)) delete P[k]; } };
   // the window has every handler property directly as an own property (WebIDL [Global=Window]), null until set;
   // keyed per receiver via WeakMap so distinct receivers never clobber parent handlers
-  global.__fvCtxId = 0;
   {
     const _winOnMap = new WeakMap();
     const _getOnMap = o => {
@@ -10986,7 +10985,7 @@
   const windowProxies = new Map();
   // a window of another origin (its context; -1 for one not loaded yet, whose messages wait for it)
   const remoteWindow = ctx => {
-    const w = { _ctx: ctx, _q: [], postMessage(data, origin, transfer) { let json; try { json = JSON.stringify(data === undefined ? null : data); } catch (e) { throw new DOMException("could not be cloned", "DataCloneError"); } const ports = transferPorts(transfer !== undefined ? transfer : origin && typeof origin === "object" ? origin.transfer : undefined); if (ports.length) json = "\u0002" + __fvHand(ports) + "\u0002" + json; if (w._ctx < 0) w._q.push(json); else call(OPF.POST, w._ctx, 0, json); }, closed: false, get location() { return { href: "", reload() {}, replace() {}, assign() {} }; }, focus() {}, blur() {}, close() {} };
+    const w = { _ctx: ctx, _q: [], postMessage(data, origin, transfer) { let json; try { json = JSON.stringify(data === undefined ? null : data); } catch (e) { throw new DOMException("could not be cloned", "DataCloneError"); } const ports = transferPorts(transfer !== undefined ? transfer : origin && typeof origin === "object" ? origin.transfer : undefined); if (ports.length) json = "\u0002" + __fvHand(ports) + "\u0002" + json; if (w._ctx < 0) w._q.push(json); else call(OPF.POST, w._ctx, -1, json); }, closed: false, get location() { return { href: "", reload() {}, replace() {}, assign() {} }; }, focus() {}, blur() {}, close() {} };
     return w;
   };
   const sameOriginGlobal = ctx => { try { const g = __fvGlobalOf(ctx); if (g && g.document) return g; } catch (e) {} return null; };
@@ -11111,7 +11110,7 @@
     if (f._syncLoaded) { f._syncLoaded = false; const src = f.getAttribute("src"); if (f.getAttribute("srcdoc") === null && (src === null || src.trim() === "" || src.trim() === "about:blank")) return; }
     // the window handed out before the frame loaded is its window from now: what was posted to it goes now
     const pw = f._pw, ci = +call(OPF.FRAMECTX, f._id);
-    if (pw && pw._ctx < 0 && ci >= 0 && !sameOriginGlobal(ci)) { pw._ctx = ci; windowProxies.set(ci, pw); for (const j of pw._q) call(OPF.POST, ci, 0, j); pw._q = []; }
+    if (pw && pw._ctx < 0 && ci >= 0 && !sameOriginGlobal(ci)) { pw._ctx = ci; windowProxies.set(ci, pw); for (const j of pw._q) call(OPF.POST, ci, -1, j); pw._q = []; }
     f.dispatchEvent(new Event("load"));
   };
   global.__deliver = (json, origin, from) => {
