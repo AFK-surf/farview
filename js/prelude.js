@@ -3885,7 +3885,6 @@
   // the module workers this global made, by their contexts
   const workerCtxs = new Map();
   const sharedWorkerCtxs = new Map();
-  const terminatedWorkerCtxs = new Set();
   const threadedWorkers = new Map();
   global.__pumpThreadedWorkers = () => {
     if (typeof __fvWorkerPoll !== "function" || threadedWorkers.size === 0) return;
@@ -4025,7 +4024,6 @@
       if (this._ctx) {
         const ctx = this._ctx;
         this._ctx = 0;
-        terminatedWorkerCtxs.add(ctx);
         call(99, ctx, 0);
         workerCtxs.delete(ctx);
         return;
@@ -5888,16 +5886,26 @@
   // and the same on elements and the document (Proton reads "ontouchend" in document, with a Mac UA, as an iPad)
   let touchProtos = null;
   let _defineWinOn = null;
+  const _engineTouch = new Map();
   { let iw = global.innerWidth; const keys = ["ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel"];
     Object.defineProperty(global, "innerWidth", { configurable: true, enumerable: true, get() { return iw; }, set(v) { iw = v; phoneKeys(); } });
     const phoneKeys = () => {
       const phone = phoneTab();
       for (const k of keys) {
         if (phone) {
-          if (_defineWinOn) _defineWinOn(k);
-          else if (!(k in global)) global[k] = null;
-        } else if (Object.prototype.hasOwnProperty.call(global, k)) {
-          delete global[k];
+          if (!Object.prototype.hasOwnProperty.call(global, k)) {
+            if (_defineWinOn) {
+              _defineWinOn(k);
+              const d = Object.getOwnPropertyDescriptor(global, k);
+              if (d && d.get) _engineTouch.set(k, d.get);
+            } else {
+              global[k] = null;
+            }
+          }
+        } else if (_engineTouch.has(k)) {
+          const d = Object.getOwnPropertyDescriptor(global, k);
+          if (d && d.get === _engineTouch.get(k)) delete global[k];
+          _engineTouch.delete(k);
         }
       }
       if (touchProtos) touchProtos(phone);
@@ -6058,15 +6066,24 @@
     Object.defineProperty(DP, k, d);
   }
   touchProtos = phone => { for (const [P, k, d] of keptTouch) { if (phone) { if (!Object.prototype.hasOwnProperty.call(P, k)) Object.defineProperty(P, k, d); } else if (Object.prototype.hasOwnProperty.call(P, k)) delete P[k]; } };
-  // the window has every handler property directly as an own property (WebIDL [Global=Window]), null until set
+  // the window has every handler property directly as an own property (WebIDL [Global=Window]), null until set;
+  // keyed per receiver via WeakMap so Object.create(global) temporary iframe windows never clobber parent handlers
   {
-    const _winOn = Object.create(null);
+    const _winOnMap = new WeakMap();
+    const _getOnMap = o => {
+      const t = (o && typeof o === "object") ? o : global;
+      let m = _winOnMap.get(t);
+      if (!m) { m = Object.create(null); _winOnMap.set(t, m); }
+      return m;
+    };
     const defineWinOn = k => {
       if (Object.prototype.hasOwnProperty.call(global, k)) return;
-      _winOn[k] = null;
       Object.defineProperty(global, k, {
-        get() { return _winOn[k]; },
-        set(v) { _winOn[k] = handlerValue(v); },
+        get() {
+          const m = _winOnMap.get((this && typeof this === "object") ? this : global);
+          return m && k in m ? m[k] : null;
+        },
+        set(v) { _getOnMap(this)[k] = handlerValue(v); },
         enumerable: true,
         configurable: true,
       });
@@ -6076,6 +6093,10 @@
       const name = handlerNames[i];
       if (!isPhoneNow && touchSet.has(name)) continue;
       defineWinOn("on" + name);
+      if (isPhoneNow && touchSet.has(name)) {
+        const d = Object.getOwnPropertyDescriptor(global, "on" + name);
+        if (d && d.get) _engineTouch.set("on" + name, d.get);
+      }
     }
     for (let i = 0; i < windowHandlers.length; i++) defineWinOn("on" + windowHandlers[i]);
     for (let i = 0; i < extraWinHandlers.length; i++) defineWinOn("on" + extraWinHandlers[i]);
@@ -9578,7 +9599,11 @@
   // a string for a function is code, run in the global scope (HTML §8.6)
   const timerFn = f => typeof f === "function" ? f : () => global.__fvScript ? global.__fvScript(String(f)) : (0, eval)(String(f));
   let timerNest = 0;
+  let _fvWorkerClosing = false;
+  const _internalTasks = [];
+  const _queueInternalTask = fn => { _internalTasks.push(fn); };
   global.setTimeout = (f, ms, ...a) => {
+    if (_fvWorkerClosing) return 0;
     const id = nextTimer++;
     let d = +ms || 0;
     if (d < 0) d = 0;
@@ -9599,6 +9624,7 @@
     return id;
   };
   global.setInterval = (f, ms, ...a) => {
+    if (_fvWorkerClosing) return 0;
     const id = nextTimer++;
     let d = +ms || 1;
     if (d < 1) d = 1;
@@ -9645,7 +9671,17 @@
     takeAnims();
     let ran = 0;
     for (;;) {
+      if (_fvWorkerClosing) { timers.clear(); break; }
       if (ran > 0 && (ran >= 4000 || Date.now() - wallStart > wallLimit)) break;
+      if (_internalTasks.length > 0) {
+        ran++;
+        const fn = _internalTasks.shift();
+        if (fvTask) fvTask();
+        try { fn(); } catch (e) { report(e); }
+        if (typeof __fvDrain === "function") __fvDrain();
+        takeAnims();
+        continue;
+      }
       let next = null;
       for (const [id, t] of timers) if (t.at <= end && (!next || t.at < next.t.at || (t.at === next.t.at && t.seq < next.t.seq))) next = { id, t };
       if (!next) break;
@@ -10986,7 +11022,12 @@
         call(OPF.POST, parent, own, "\u0006" + payload);
       };
     }
-    global.close = () => call(99, own, 1);
+    global.close = () => {
+      if (_fvWorkerClosing) return;
+      _fvWorkerClosing = true;
+      timers.clear();
+      call(99, own, 1);
+    };
     if (isClassic) {
       global.importScripts = (...us) => {
         ensureWorker();
@@ -11005,34 +11046,48 @@
     // (self is one: a worker's script tells where it runs by self instanceof DedicatedWorkerGlobalScope / SharedWorkerGlobalScope)
     const scopes = _fvIsSharedWorker ? [WorkerGlobalScope, SharedWorkerGlobalScope] : [WorkerGlobalScope, DedicatedWorkerGlobalScope];
     for (const C of scopes) Object.defineProperty(C, Symbol.hasInstance, { configurable: true, value: o => o === global || Function.prototype[Symbol.hasInstance].call(C, o) });
+    const _jsMimes = new Set(["text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript", "application/ecmascript", "application/x-ecmascript", "text/x-ecmascript", "text/x-javascript", "text/jscript", "text/livescript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5"]);
+    const _checkWorkerResp = (u, x) => {
+      if (!(x.status >= 200 && x.status < 300)) return "!loaderr:worker script failed to load (HTTP " + x.status + "): " + u;
+      if (/^https?:/i.test(u)) {
+        const ct = String(x.getResponseHeader && x.getResponseHeader("content-type") || "");
+        const mime = ct.split(";")[0].trim().toLowerCase();
+        if (!_jsMimes.has(mime)) return "!loaderr:worker script has non-JavaScript MIME type '" + mime + "': " + u;
+      }
+      return "";
+    };
+    const _reportRunErr = m => {
+      if (workerParent >= 0) call(OPF.POST, workerParent, workerOwn, "\u0006" + JSON.stringify("\u0003Uncaught " + m));
+    };
     if (isClassic) {
       let src = code;
       if (src === "\u0000") {
         const x = new XMLHttpRequest(); x.open("GET", url, false); x.send();
-        if (x.status >= 400 || x.status === 0) return "!error:worker script failed to load: " + url;
+        const err = _checkWorkerResp(url, x);
+        if (err) return err;
         src = x.responseText;
       }
-      try {
-        (0, eval)(src + "\n//# sourceURL=" + url);
-      } catch (e) {
-        if (_fvIsSharedWorker || e instanceof SyntaxError) {
-          const m = e instanceof Error ? e.name + ": " + e.message : String(e);
-          return "!error:" + m;
-        }
-        report(e);
+      if (typeof __fvWorkerExecClassic === "function") {
+        const res = String(__fvWorkerExecClassic(src, url));
+        if (res.startsWith("!loaderr:")) return res;
+        if (res.startsWith("!runerr:")) _reportRunErr(res.slice(8));
+      } else {
+        try { (0, eval)(src + "\n//# sourceURL=" + url); } catch (e) { report(e); }
       }
     } else {
-      try {
-        if (code === "\u0000") {
-          const x = new XMLHttpRequest(); x.open("GET", url, false); x.send();
-          if (x.status >= 400 || x.status === 0) return "!error:worker script failed to load: " + url;
-          __fvModule(x.responseText, url);
-        } else {
-          __fvModule(code, url);
-        }
-      } catch (e) {
-        const m = e instanceof Error ? e.name + ": " + e.message : String(e);
-        return "!error:" + m;
+      let src = code;
+      if (src === "\u0000") {
+        const x = new XMLHttpRequest(); x.open("GET", url, false); x.send();
+        const err = _checkWorkerResp(url, x);
+        if (err) return err;
+        src = x.responseText;
+      }
+      if (typeof __fvWorkerExecModule === "function") {
+        const res = String(__fvWorkerExecModule(src, url));
+        if (res.startsWith("!loaderr:")) return res;
+        if (res.startsWith("!runerr:")) _reportRunErr(res.slice(8));
+      } else {
+        try { __fvModule(src, url); } catch (e) { return "!loaderr:" + (e instanceof Error ? e.name + ": " + e.message : String(e)); }
       }
     }
     return "ok";
@@ -11047,12 +11102,34 @@
     f.dispatchEvent(new Event("load"));
   };
   global.__deliver = (json, origin, from) => {
+    if (json.charCodeAt(0) === 7) {
+      const w = workerCtxs.get(from);
+      if (w) { w._ctx = 0; w._terminated = true; workerCtxs.delete(from); }
+      const sws = sharedWorkerCtxs.get(from);
+      if (sws) {
+        for (const sw of sws) {
+          sw._ctx = 0;
+          if (sw.port) {
+            sw.port._q.length = 0;
+            sw.port._closed = true;
+            if (sw.port._other) {
+              sw.port._other._q.length = 0;
+              sw.port._other._closed = true;
+              sw.port._other._other = null;
+              sw.port._other = null;
+            }
+          }
+        }
+        sharedWorkerCtxs.delete(from);
+      }
+      return;
+    }
     const fromWorker = json.charCodeAt(0) === 6;
     if (fromWorker) json = json.slice(1);
     // (the ports it carries, handed over beside it)
     let ports = [];
     if (json.charCodeAt(0) === 2) { const k = json.indexOf("\u0002", 1); ports = __fvTake(+json.slice(1, k)) || []; json = json.slice(k + 1); }
-    const isDroppedWorker = fromWorker && (terminatedWorkerCtxs.has(from) || (!workerCtxs.has(from) && !sharedWorkerCtxs.has(from)));
+    const isDroppedWorker = fromWorker && !workerCtxs.has(from) && !sharedWorkerCtxs.has(from);
     if (isDroppedWorker) {
       if (json.charCodeAt(0) === 4 && typeof __fvTake === "function") __fvTake(+json.slice(1));
       return;
@@ -16714,7 +16791,7 @@
         if (connChanged) _rtcFire(pc, "connectionstatechange", new Event("connectionstatechange"));
       } else if (item.ev === "dcopen") {
         const id = item.id, cid = item.cid, sid = item.sid;
-        setTimeout(() => {
+        _queueInternalTask(() => {
           if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
           if (dc && dc.readyState === "connecting" && !dc._openFired) {
@@ -16723,10 +16800,10 @@
             dc._openFired = true;
             _rtcFire(dc, "open", new Event("open"));
           }
-        }, 0);
+        });
       } else if (item.ev === "datachannel") {
         const id = item.id, cid = item.cid, label = item.label, init = item.init;
-        setTimeout(() => {
+        _queueInternalTask(() => {
           if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           if (!pc._dcs.has(cid)) {
             const dc = new RTCDataChannel(pc, cid, label, init);
@@ -16737,18 +16814,18 @@
             ev.channel = dc;
             _rtcFire(pc, "datachannel", ev);
           }
-        }, 0);
-        setTimeout(() => {
+        });
+        _queueInternalTask(() => {
           if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
           if (dc && dc.readyState === "open" && !dc._openFired) {
             dc._openFired = true;
             _rtcFire(dc, "open", new Event("open"));
           }
-        }, 0);
+        });
       } else if (item.ev === "dcmsg") {
         const id = item.id, cid = item.cid, binary = item.binary, data = item.data;
-        setTimeout(() => {
+        _queueInternalTask(() => {
           if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
           if (dc && dc.readyState === "open") {
@@ -16756,21 +16833,21 @@
             ev.data = binary ? _rtcB64Decode(data) : data;
             _rtcFire(dc, "message", ev);
           }
-        }, 0);
+        });
       } else if (item.ev === "dclow") {
         const id = item.id, cid = item.cid;
-        setTimeout(() => {
+        _queueInternalTask(() => {
           if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
           if (dc && dc.readyState === "open") _rtcFire(dc, "bufferedamountlow", new Event("bufferedamountlow"));
-        }, 0);
+        });
       } else if (item.ev === "dcclose") {
         const id = item.id, cid = item.cid;
-        setTimeout(() => {
+        _queueInternalTask(() => {
           if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
           if (dc) dc._closed();
-        }, 0);
+        });
       }
     }
   };

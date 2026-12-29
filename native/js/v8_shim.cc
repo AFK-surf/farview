@@ -633,7 +633,7 @@ static MaybeLocal<Module> load_module(Local<Context> c, const std::string& url, 
   }
   ScriptOrigin origin(v8str(isolate, url), 0, 0, false, -1, Local<Value>(), false, false, true);
   Local<Module> m;
-  if (text.empty()) {
+  if (!code && text.empty()) {
     // nothing came for it (a failed fetch): said, and an error the import gets
     moonbit_decref(call_host(23, 2, 0, mbstr("module not loaded: " + url), mbstr("")));
     isolate->ThrowException(Exception::TypeError(v8str(isolate, "Failed to fetch module " + url)));
@@ -787,6 +787,108 @@ static std::string page_url(Local<Context> c) {
   if (c->Global()->Get(c, v8str(isolate, "location")).ToLocal(&loc) && loc->IsObject() &&
       loc.As<Object>()->Get(c, v8str(isolate, "href")).ToLocal(&href)) return utf8(isolate, href);
   return "";
+}
+
+static std::string tc_message(Isolate* iso, Local<Context> c, TryCatch& tc) {
+  if (!tc.HasCaught()) return "error";
+  Local<Value> ex = tc.Exception();
+  Local<String> s;
+  if (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) return utf8(iso, s);
+  Local<Message> msg = tc.Message();
+  if (!msg.IsEmpty() && msg->Get()->ToString(c).ToLocal(&s)) return utf8(iso, s);
+  return "error";
+}
+
+// __fvWorkerExecClassic(src, url): separates compile failure ("!loaderr:...") from runtime throw ("!runerr:...")
+static void worker_exec_classic_call(const FunctionCallbackInfo<Value>& a) {
+  Isolate* iso = a.GetIsolate();
+  Local<Context> c = iso->GetCurrentContext();
+  if (a.Length() < 1) {
+    a.GetReturnValue().Set(v8str(iso, "!loaderr:missing script source"));
+    return;
+  }
+  Local<String> code;
+  if (!a[0]->ToString(c).ToLocal(&code)) {
+    a.GetReturnValue().Set(v8str(iso, "!loaderr:invalid script source"));
+    return;
+  }
+  Local<String> name = String::Empty(iso);
+  if (a.Length() > 1 && !a[1]->IsUndefined()) {
+    (void)a[1]->ToString(c).ToLocal(&name);
+  }
+  Local<Script> script;
+  {
+    TryCatch tc(iso);
+    ScriptOrigin origin(name);
+    if (!Script::Compile(c, code, &origin).ToLocal(&script)) {
+      a.GetReturnValue().Set(v8str(iso, "!loaderr:" + tc_message(iso, c, tc)));
+      return;
+    }
+  }
+  {
+    TryCatch tc(iso);
+    Local<Value> out;
+    if (!script->Run(c).ToLocal(&out) || tc.HasCaught()) {
+      a.GetReturnValue().Set(v8str(iso, "!runerr:" + tc_message(iso, c, tc)));
+      return;
+    }
+  }
+  a.GetReturnValue().Set(v8str(iso, "ok"));
+}
+
+// __fvWorkerExecModule(codeOrNull, url): separates fetch/compile/link failure ("!loaderr:...") from evaluation throw ("!runerr:...")
+static void worker_exec_module_call(const FunctionCallbackInfo<Value>& a) {
+  Isolate* iso = a.GetIsolate();
+  Local<Context> c = iso->GetCurrentContext();
+  std::string url = utf8(iso, a[1]);
+  std::string code;
+  bool inline_ = a.Length() > 0 && a[0]->IsString();
+  if (inline_) code = utf8(iso, a[0]);
+  Local<Module> m;
+  {
+    TryCatch tc(iso);
+    if (!load_module(c, url, inline_ ? &code : nullptr).ToLocal(&m) || tc.HasCaught()) {
+      a.GetReturnValue().Set(v8str(iso, "!loaderr:" + tc_message(iso, c, tc)));
+      return;
+    }
+  }
+  {
+    TryCatch tc(iso);
+    load_graph(c, m);
+    if (m->GetStatus() == Module::kUninstantiated &&
+        !m->InstantiateModule(c, resolve_module).FromMaybe(false)) {
+      a.GetReturnValue().Set(v8str(iso, "!loaderr:" + tc_message(iso, c, tc)));
+      return;
+    }
+    Module::Status st = m->GetStatus();
+    if (st != Module::kInstantiated && st != Module::kEvaluated && st != Module::kErrored) {
+      a.GetReturnValue().Set(v8str(iso, "!loaderr:" + tc_message(iso, c, tc)));
+      return;
+    }
+  }
+  {
+    TryCatch tc(iso);
+    if (m->GetStatus() == Module::kErrored) {
+      Local<Value> ex = m->GetException();
+      Local<String> s;
+      std::string em = (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) ? utf8(iso, s) : "module error";
+      a.GetReturnValue().Set(v8str(iso, "!runerr:" + em));
+      return;
+    }
+    Local<Value> p;
+    if (!m->Evaluate(c).ToLocal(&p) || tc.HasCaught()) {
+      a.GetReturnValue().Set(v8str(iso, "!runerr:" + tc_message(iso, c, tc)));
+      return;
+    }
+    if (!p.IsEmpty() && p->IsPromise() && p.As<Promise>()->State() == Promise::kRejected) {
+      Local<Value> ex = p.As<Promise>()->Result();
+      Local<String> s;
+      std::string em = (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) ? utf8(iso, s) : "module rejected";
+      a.GetReturnValue().Set(v8str(iso, "!runerr:" + em));
+      return;
+    }
+  }
+  a.GetReturnValue().Set(v8str(iso, "ok"));
 }
 
 // __fvModule(code or null, url): the page's module script, run (its own code, or fetched from url)
@@ -1504,6 +1606,8 @@ static Local<ObjectTemplate> get_global_template(Isolate* iso) {
   global->Set(iso, "__fvGLBatch", FunctionTemplate::New(iso, webgl_batch_call));
   global->Set(iso, "__fvGLUpload", FunctionTemplate::New(iso, webgl_upload_call));
   global->Set(iso, "__fvModule", FunctionTemplate::New(iso, module_call));
+  global->Set(iso, "__fvWorkerExecClassic", FunctionTemplate::New(iso, worker_exec_classic_call));
+  global->Set(iso, "__fvWorkerExecModule", FunctionTemplate::New(iso, worker_exec_module_call));
   global->Set(iso, "__fvModulesReset", FunctionTemplate::New(iso, modules_reset));
   global->Set(iso, "__fvImportMap", FunctionTemplate::New(iso, import_map_call));
   global->Set(iso, "__fvDigest", FunctionTemplate::New(iso, digest_call));
