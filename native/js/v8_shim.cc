@@ -843,6 +843,15 @@ static void worker_exec_classic_call(const FunctionCallbackInfo<Value>& a) {
   a.GetReturnValue().Set(v8str(iso, "ok"));
 }
 
+static void worker_module_rejected(const FunctionCallbackInfo<Value>& a) {
+  Isolate* iso = a.GetIsolate();
+  Local<Context> c = iso->GetCurrentContext();
+  if (!a.Data()->IsFunction()) return;
+  Local<Value> reason = a.Length() > 0 ? a[0] : Local<Value>(Undefined(iso));
+  TryCatch inner(iso);
+  (void)a.Data().As<Function>()->Call(c, c->Global(), 1, &reason);
+}
+
 // __fvWorkerExecModule(codeOrNull, url, onRunErr): separates fetch/compile/link failure ("!loaderr:...") from evaluation throw
 static void worker_exec_module_call(const FunctionCallbackInfo<Value>& a) {
   Isolate* iso = a.GetIsolate();
@@ -901,18 +910,26 @@ static void worker_exec_module_call(const FunctionCallbackInfo<Value>& a) {
       }
       return;
     }
-    if (!p.IsEmpty() && p->IsPromise() && p.As<Promise>()->State() == Promise::kRejected) {
-      Local<Value> ex = p.As<Promise>()->Result();
-      if (has_cb) {
-        TryCatch inner(iso);
-        (void)a[2].As<Function>()->Call(c, c->Global(), 1, &ex);
-        a.GetReturnValue().Set(v8str(iso, "ok"));
-      } else {
-        Local<String> s;
-        std::string em = (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) ? utf8(iso, s) : "module rejected";
-        a.GetReturnValue().Set(v8str(iso, "!runerr:" + em));
+    if (!p.IsEmpty() && p->IsPromise()) {
+      Local<Promise> pr = p.As<Promise>();
+      if (pr->State() == Promise::kRejected) {
+        Local<Value> ex = pr->Result();
+        if (has_cb) {
+          TryCatch inner(iso);
+          (void)a[2].As<Function>()->Call(c, c->Global(), 1, &ex);
+          a.GetReturnValue().Set(v8str(iso, "ok"));
+        } else {
+          Local<String> s;
+          std::string em = (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) ? utf8(iso, s) : "module rejected";
+          a.GetReturnValue().Set(v8str(iso, "!runerr:" + em));
+        }
+        return;
+      } else if (pr->State() == Promise::kPending && has_cb) {
+        Local<Function> on_reject;
+        if (Function::New(c, worker_module_rejected, a[2]).ToLocal(&on_reject)) {
+          (void)pr->Catch(c, on_reject);
+        }
       }
-      return;
     }
   }
   a.GetReturnValue().Set(v8str(iso, "ok"));

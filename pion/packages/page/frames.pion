@@ -26,8 +26,12 @@ struct Frame {
   mut size : (Double, Double)
   // its boxes from its last layout, taken whole where nothing in them changed (as the page's own, `box_reuse`)
   reuse : layout::Reuse
-  // its scripts' global (a JS context's index), -1 until they start
+  // its scripts' global (a JS context's index), -1 until created by ensure_frame_window / start_frame
   mut ctx : Int
+  // true once start_frame has executed this document instance's scripts and load lifecycle
+  mut started : Bool
+  // true for an initial about:blank Window created before a same-origin external src finishes fetching
+  is_initial_blank : Bool
   // its boxes' rects in its own viewport from its last layout, made when a script first asks for one
   mut rects : Option[intmap::IntMap[(Double, Double, Double, Double)]]
   // cached scroll_sizes (cw, ch, sw, sh) by layout_id for this frame's current layout
@@ -119,14 +123,68 @@ fn release_handed_in(data : String) -> Unit {
 }
 
 ///|
+/// Distinct signature of an iframe's `srcdoc` and `src` attributes (distinguishes absent vs empty `""`).
+fn frame_said(el : html::Node) -> String {
+  let sd = match el.attr("srcdoc") {
+    Some(s) => "1:" + s
+    None => "0"
+  }
+  let src = match el.attr("src") {
+    Some(s) => "1:" + s
+    None => "0"
+  }
+  sd + soh_str() + src
+}
+
+///|
+fn frame_is_same_origin(f : Frame) -> Bool {
+  if f.url.starts_with("about:") {
+    true
+  } else if f.url.starts_with("data:") {
+    false
+  } else {
+    let u_orig = origin_of(f.url)
+    let st_orig = origin_of(st.url)
+    u_orig != "" && u_orig == st_orig
+  }
+}
+
+///|
+fn el_is_same_origin(el : html::Node) -> Bool {
+  match (el.attr("srcdoc"), el.attr("src")) {
+    (Some(_), _) => true
+    (None, None) => true
+    (None, Some(src)) => {
+      let s = src.trim()
+      let sl = strs::to_ascii_lower(s)
+      if s == "" || sl == "about:blank" || sl.starts_with("about:") || sl.starts_with("javascript:") {
+        true
+      } else if sl.starts_with("data:") {
+        false
+      } else if sl.starts_with("blob:") {
+        let inner = s.slice(5, s.length())
+        let u_orig = origin_of(inner)
+        let st_orig = origin_of(st.url)
+        u_orig != "" && u_orig == st_orig
+      } else {
+        let u = fetch::resolve(st.url, s)
+        let u_orig = origin_of(u)
+        let st_orig = origin_of(st.url)
+        u_orig != "" && u_orig == st_orig
+      }
+    }
+  }
+}
+
+///|
 /// The frame an iframe shows, made when first asked for (the page's load, its layout, a script's contentDocument).
 /// One whose document must be downloaded is, unless `now` (a script waits for it), only put in `to_fetch`: it is
 /// fetched between the page's tasks, so neither the first frame nor a layout waits on a frame's server.
 fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
-  let said = el.attr("srcdoc").unwrap_or("") + soh_str() + el.attr("src").unwrap_or("")
+  let said = frame_said(el)
   for i, f in frames {
     if ((f.el).uid == (el).uid) {
-      if f.said == said {
+      if f.said == said && !(now && f.is_initial_blank) {
         return Some(f)
       }
       let removed = arr_remove_at(frames, i)
@@ -154,7 +212,7 @@ fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
         None => return None
       }
     }
-    (None, Some(src)) if src.trim() != "" && src.trim() != "about:blank" => {
+    (None, Some(src)) if src.trim() != "" && strs::to_ascii_lower(src.trim()) != "about:blank" => {
       let mut u = fetch::resolve(st.url, src.trim())
       if origin_of(u) == "" {
         return None
@@ -225,6 +283,8 @@ fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
     size: (-1.0, -1.0),
     reuse: layout::Reuse::new(),
     ctx: -1,
+    started: false,
+    is_initial_blank: false,
     rects: None,
     scroll_cache: None,
     client_cache: None,
@@ -548,11 +608,11 @@ fn context_of(n : html::Node) -> Int {
 }
 
 ///|
-/// A frame's scripts started: its global made, its document's scripts run, then its load, and its iframe's load in
-/// the parent.
-fn start_frame(f : Frame) -> Unit {
+/// Ensure a frame's real V8 Window context exists (prelude + real Window/Document/frame bindings)
+/// without executing `<script>` tags or fetching external subresources.
+fn ensure_frame_window(f : Frame) -> Int {
   if f.ctx >= 0 {
-    return
+    return f.ctx
   }
   let i = unsafe { js::add_context() }
   f.ctx = i
@@ -594,9 +654,116 @@ fn start_frame(f : Frame) -> Unit {
       "globalThis.__fvCtxId=\{i}; __setUrl(" + fvjson::quote(cur_url()) + "); " + hk() + ".__setReferrer(" + fvjson::quote(st.url) + "); " + hk() + ".__fvSetDpr(\{css::media_dpr()}); " + hk() + ".__fvTabWidth(\{st.w}); innerWidth=\{w}; innerHeight=\{h}; __readyState='loading'; __frameOf(0, \{i}, \{id_of(f.el)}, " +
       fvjson::quote(origin_of(st.url)) + ", " + fvjson::quote(f.el.attr("name").unwrap_or("")) + ")",
     )
-    in_context(0, fn() { run("\{hk()}.__frameAttach(\{id_of(f.el)}, \{i})") })
     if strs::to_ascii_lower(cur_url()).starts_with("chrome-extension://") {
       inject_extension_page_api(i, cur_url())
+    }
+  })
+  if failed.v {
+    ignore(browsing.delete(i))
+    ignore(started_at.delete(i))
+    f.ctx = -1
+    unsafe { js::drop_context(i) }
+    flush_dropped_workers()
+    return -1
+  }
+  i
+}
+
+///|
+/// Host op 72 (b == 1): return or eagerly create the real V8 Window context for a connected same-origin iframe.
+fn ensure_iframe_ctx(el : html::Node) -> Int {
+  if el.kind != html::Kind::Element || el.tag != "iframe" || !in_any_document(el) {
+    return -1
+  }
+  let said = frame_said(el)
+  for f in frames {
+    if f.el.uid == el.uid && f.said == said {
+      if f.ctx >= 0 {
+        return f.ctx
+      }
+      if frame_is_same_origin(f) {
+        let ci = ensure_frame_window(f)
+        return if ci >= 0 { ci } else { -2 }
+      }
+      return -2
+    }
+  }
+  if !el_is_same_origin(el) {
+    return if has_node(to_fetch, el) { -2 } else { -1 }
+  }
+  match open_frame(el, now=false) {
+    Some(f) => {
+      if frame_is_same_origin(f) {
+        let ci = ensure_frame_window(f)
+        if ci >= 0 { ci } else { -2 }
+      } else {
+        -2
+      }
+    }
+    None => {
+      let f = Frame::{
+        inst_id: alloc_frame_inst(),
+        el: el,
+        said: said,
+        doc: html::parse("<!doctype html><html><head></head><body></body></html>"),
+        url: "about:blank",
+        engine: None,
+        key: "",
+        root: None,
+        size: (-1.0, -1.0),
+        reuse: layout::Reuse::new(),
+        ctx: -1,
+        started: true,
+        is_initial_blank: true,
+        rects: None,
+        scroll_cache: None,
+        client_cache: None,
+        key_at: -1,
+        dirty: true,
+        sheets_dirty: true,
+        images_dirty: true,
+      }
+      frames.push(f)
+      let ci = ensure_frame_window(f)
+      if ci >= 0 { ci } else { -2 }
+    }
+  }
+}
+
+///|
+/// A frame's scripts started: reuses its real V8 Window when already created for the same document instance,
+/// runs its document's scripts, then its load, and its iframe's load in the parent.
+fn start_frame(f : Frame) -> Unit {
+  if f.started {
+    return
+  }
+  let mut active = false
+  for cur in frames {
+    if cur.inst_id == f.inst_id {
+      active = true
+      break
+    }
+  }
+  if !active || f.said != frame_said(f.el) {
+    return
+  }
+  let already_window = f.ctx >= 0
+  let i = ensure_frame_window(f)
+  if i < 0 {
+    return
+  }
+  f.started = true
+  let (w, h) = match st.root {
+    Some(root) =>
+    match layout::box_of(root, f.el) {
+      Some(b) => (b.w - b.bl - b.br - b.pl - b.pr, b.h - b.bt - b.bb - b.pt - b.pb)
+      None => (300.0, 150.0)
+    }
+    None => (300.0, 150.0)
+  }
+  in_context(i, fn() {
+    if already_window {
+      run("innerWidth=\{w}; innerHeight=\{h};")
     }
     let scripts : Array[html::Node] = []
     run_scripts(f.doc, scripts)
@@ -617,14 +784,6 @@ fn start_frame(f : Frame) -> Unit {
     inject_extension_scripts_for_ctx(i, cur_url(), "document_idle", is_subframe=true)
     extension_notify_nav("onCompleted", i, cur_url())
   })
-  if failed.v {
-    ignore(browsing.delete(i))
-    ignore(started_at.delete(i))
-    f.ctx = -1
-    unsafe { js::drop_context(i) }
-    flush_dropped_workers()
-    return
-  }
   flush_dropped_workers()
   if env_has("FV_DEBUG_FRAMES") {
     st.errors.push("frame \{i} started: \{f.url}")
@@ -708,6 +867,7 @@ fn start_frames() -> Unit {
     for el in later {
       to_fetch.push(el)
     }
+    drop_gone_frames()
   }
   let later_f : Array[Frame] = []
   while to_start.pop() is Some(f) {
@@ -1217,7 +1377,7 @@ fn navigate_frame(el : html::Node, method : String, url : String, ctype : String
       break
     }
   }
-  let said = el.attr("srcdoc").unwrap_or("") + soh_str() + el.attr("src").unwrap_or("")
+  let said = frame_said(el)
   let f = Frame::{
     inst_id: alloc_frame_inst(),
     el: el,
@@ -1230,6 +1390,8 @@ fn navigate_frame(el : html::Node, method : String, url : String, ctype : String
     size: (-1.0, -1.0),
     reuse: layout::Reuse::new(),
     ctx: -1,
+    started: false,
+    is_initial_blank: false,
     rects: None,
     scroll_cache: None,
     client_cache: None,
