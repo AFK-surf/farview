@@ -105,6 +105,9 @@ test "IndexedDB that could not be read fails the request, and what is kept is no
 
   // A new page while the store cannot be opened (its directory would have to be inside a file).
   sidb_load("https://a.example.com/next")
+  let _ = eval("window.__heldDb = null; { const q = indexedDB.open('notes', 1); q.onsuccess = () => { window.__heldDb = q.result; }; }")
+  tick(16)
+  tick(16)
   configure_idb_storage(dir + "/storage.sqlite/no")
   let _ = eval(sidb_read_js)
   let r2 = sidb_wait("window.__r")
@@ -117,6 +120,18 @@ test "IndexedDB that could not be read fails the request, and what is kept is no
   )
   let d = sidb_wait("window.__d")
   debug_assert(d == "UnknownError", "deleteDatabase fails: " + d)
+  let _ = eval(
+    "window.__ro = 'pending'; { const tx = window.__heldDb.transaction('items', 'readonly'); const req = tx.objectStore('items').get(1);" +
+    " req.onerror = e => { e.preventDefault(); window.__ro = req.error.name; }; req.onsuccess = () => { window.__ro = 'OK_BAD'; }; }",
+  )
+  let ro = sidb_wait("window.__ro")
+  debug_assert(ro == "UnknownError", "readonly tx fails with UnknownError: " + ro)
+  let _ = eval(
+    "window.__rw = 'pending'; { const tx = window.__heldDb.transaction('items', 'readwrite'); tx.objectStore('items').put({ text: 'bad', tag: 'x' });" +
+    " tx.oncomplete = () => { window.__rw = 'COMPLETE_BAD'; }; tx.onabort = () => { window.__rw = 'ABORT:' + (tx.error && tx.error.name); }; }",
+  )
+  let rw = sidb_wait("window.__rw")
+  debug_assert(rw.starts_with("ABORT:"), "readwrite tx aborts while unreadable: " + rw)
 
   // The store reads again: the same page now gets what was kept, and its own write adds to it.
   configure_idb_storage(dir)
@@ -262,4 +277,997 @@ test "fetch cache: a discarded tab's origin entries are counted and let go, neve
   debug_assert(fcache.cache_bytes == before - 10, "accounting")
   debug_assert(fc_origin_bytes("https://a.test") == 0 && fcache.cache.get("https://B.test/x.css") is Some(_), "b kept")
   fc_forget()
+}
+
+test "IndexedDB cross-tab concurrent writes preserve all keys and distinct autoIncrement IDs without reload" (w : World) {
+  page_aux::storage_sqlite_init(w)
+  let dir = "/tmp/farview-idb-concurrent-test"
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  configure_idb_storage(dir)
+  clear_idb_mem_fallback()
+
+  let origin = "https://conc.example.com"
+  let part = page_aux::default_partition_key()
+  // Seed notes v1 with autoIncrement store `items`
+  sidb_load(origin + "/tab1")
+  let _ = eval(
+    "window.__s = 'pending'; (() => { const r = indexedDB.open('notes', 1);" +
+    " r.onupgradeneeded = () => { r.result.createObjectStore('items', { keyPath: 'id', autoIncrement: true }); };" +
+    " r.onsuccess = () => { const tx = r.result.transaction('items', 'readwrite');" +
+    "   tx.objectStore('items').put({ id: 'seed', text: 'v0' });" +
+    "   tx.oncomplete = () => { r.result.close(); window.__s = 'ok'; }; }; })();",
+  )
+  debug_assert(sidb_wait("window.__s") == "ok", "seeded")
+
+  // Tab 2 opens notes v1 and keeps connection open without reloading
+  sidb_load(origin + "/tab2")
+  let _ = eval(
+    "window.__t2 = 'pending'; (() => { const r = indexedDB.open('notes', 1);" +
+    " r.onsuccess = () => { window.__t2db = r.result; window.__t2 = 'open'; }; })();",
+  )
+  debug_assert(sidb_wait("window.__t2") == "open", "tab2 opened notes v1")
+
+  // Tab 1 (simulated via concurrent acquire_tx + commit) writes explicit key 'A' AND autoIncrement id=1
+  let acq1 = page_aux::idb_sql_rpc(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"notes\",\"mode\":\"readwrite\",\"ownerId\":\"tab1\",\"expectedVersion\":1,\"expectedGen\":0,\"requiredStores\":[\"items\"]}")
+  debug_assert(acq1.contains("\"acquired\":true"), "tab1 acquire ok: " + acq1)
+  let c1 = page_aux::idb_sql_rpc(
+    dir,
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"notes\",\"mode\":\"readwrite\",\"ownerId\":\"tab1\",\"expectedVersion\":1,\"expectedGen\":0,\"requiredStores\":[\"items\"],\"ops\":[" +
+    "{\"op\":\"put\",\"store\":\"items\",\"keyHex\":\"300001410000\",\"keyJson\":\"\\\"A\\\"\",\"value\":\"{\\\"id\\\":\\\"A\\\",\\\"text\\\":\\\"from-tab1\\\"}\",\"noOverwrite\":false,\"seqAfter\":1,\"uniqueChecks\":[],\"indexEntries\":[]}," +
+    "{\"op\":\"put\",\"store\":\"items\",\"keyHex\":\"10bff0000000000000\",\"keyJson\":\"1\",\"value\":\"{\\\"id\\\":1,\\\"text\\\":\\\"auto-tab1\\\"}\",\"noOverwrite\":true,\"seqAfter\":1,\"uniqueChecks\":[],\"indexEntries\":[]}" +
+    "]}",
+  )
+  debug_assert(c1.contains("\"ok\":true"), "tab1 commit ok: " + c1)
+
+  // Tab 2 writes explicit key 'B' AND an autoIncrement row WITHOUT reloading
+  let _ = eval(
+    "window.__b = 'pending'; (() => { const tx = window.__t2db.transaction('items', 'readwrite'); const st = tx.objectStore('items');" +
+    " st.put({ id: 'B', text: 'from-tab2' });" +
+    " let autoId = -1; st.add({ text: 'auto-tab2' }).onsuccess = e => { autoId = e.target.result; };" +
+    " tx.oncomplete = () => { window.__t2db.close(); window.__b = 'ok:' + autoId; };" +
+    " tx.onabort = () => { window.__b = 'ABORT:' + (tx.error && tx.error.name); }; })();",
+  )
+  let rb = sidb_wait("window.__b")
+  debug_assert(rb == "ok:2", "tab2 got distinct autoIncrement key 2: " + rb)
+
+  // Reopen cleanly from disk and verify ALL rows survived & stored per-record (no __snapshot__)
+  page_aux::storage_sqlite_close()
+  clear_idb_mem_fallback()
+  sidb_load(origin + "/verify")
+  let _ = eval(
+    "window.__v = 'pending'; (() => { const r = indexedDB.open('notes', 1);" +
+    " r.onsuccess = () => { const tx = r.result.transaction('items', 'readonly'); const st = tx.objectStore('items');" +
+    "   st.getAll().onsuccess = e => { window.__v = e.target.result.map(x => x.id + '=' + x.text).sort().join('|'); };" +
+    "   tx.oncomplete = () => { r.result.close(); }; }; })();",
+  )
+  let got = sidb_wait("window.__v")
+  debug_assert(got == "1=auto-tab1|2=auto-tab2|A=from-tab1|B=from-tab2|seed=v0", "all concurrent writes kept: " + got)
+
+  // Directly inspect storage.sqlite: per-record rows in idb_records, zero __snapshot__ in idb_kv
+  let db_path = dir + "/storage.sqlite"
+  let rec_rows = page_aux::sqlite_query_ro_tsv(
+    db_path,
+    "SELECT COUNT(*) FROM idb_records WHERE origin='" + origin + "' AND db_name='notes' AND store_name='items';",
+  )
+  let rec_cnt = match rec_rows {
+    Some(rows) if rows.length() == 1 && rows[0].length() == 1 => rows[0][0]
+    _ => "ERR"
+  }
+  let snap_rows = page_aux::sqlite_query_ro_tsv(
+    db_path,
+    "SELECT COUNT(*) FROM idb_kv WHERE origin='" + origin + "' AND store_key='__snapshot__';",
+  )
+  let snap_cnt = match snap_rows {
+    Some(rows) if rows.length() == 1 && rows[0].length() == 1 => rows[0][0]
+    _ => "ERR"
+  }
+  let ix_rows = page_aux::sqlite_query_ro_tsv(
+    db_path,
+    "SELECT COUNT(*) FROM idb_databases WHERE origin='" + origin + "' AND db_name='notes';",
+  )
+  let db_cnt = match ix_rows {
+    Some(rows) if rows.length() == 1 && rows[0].length() == 1 => rows[0][0]
+    _ => "ERR"
+  }
+  debug_assert(rec_cnt == "5" && snap_cnt == "0" && db_cnt == "1", "per-record storage verified: rec=" + rec_cnt + " snap=" + snap_cnt + " db=" + db_cnt)
+
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+}
+
+test "IndexedDB legacy migration: idb_kv.__snapshot__ types+seq and legacy .json no-resurrection after deleteDatabase" (w : World) {
+  page_aux::storage_sqlite_init(w)
+  let dir = "/tmp/farview-idb-migrate-test"
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  configure_idb_storage(dir)
+  clear_idb_mem_fallback()
+
+  let origin1 = "https://mig1.example.com"
+  let part = page_aux::default_partition_key()
+  // Seed legacy idb_kv.__snapshot__ with Date, Uint8Array, Map, Set, RegExp, index, autoIncrement seq=7
+  let legacy1 = "[{\"name\":\"legacyDb\",\"version\":3,\"stores\":[{\"name\":\"docs\",\"keyPath\":\"id\",\"autoIncrement\":true,\"seq\":7,\"indexes\":[{\"name\":\"by_tag\",\"keyPath\":\"tag\",\"unique\":false,\"multiEntry\":true}],\"rows\":[[7,{\"id\":7,\"tag\":[\"x\",\"y\"],\"when\":{\"__fvT\":\"d\",\"v\":1700000000000},\"bin\":{\"__fvT\":\"ta\",\"c\":\"Uint8Array\",\"v\":\"AQID/g==\"},\"mp\":{\"__fvT\":\"m\",\"v\":[[\"k\",\"v\"]]},\"st\":{\"__fvT\":\"s\",\"v\":[1,2]},\"rx\":{\"__fvT\":\"r\",\"s\":\"ab+c\",\"f\":\"i\"}}]]}]},{\"name\":\"aux\",\"version\":1,\"stores\":[]}]"
+  debug_assert(page_aux::sqlite_idb_put(dir, part, origin1, "__snapshot__", legacy1.to_bytes()), "seeded legacy snapshot")
+
+  sidb_load(origin1 + "/app")
+  let _ = eval(
+    "window.__m1 = 'pending'; (async () => {" +
+    " const dbs = (await indexedDB.databases()).map(d => d.name + '@' + d.version).join(',');" +
+    " const db = await new Promise((res, rej) => { const q = indexedDB.open('legacyDb', 3); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });" +
+    " const tx = db.transaction('docs', 'readwrite'); const st = tx.objectStore('docs');" +
+    " let v = null, idxHit = 0, newId = 0;" +
+    " st.get(7).onsuccess = e => { v = e.target.result; };" +
+    " st.index('by_tag').count('y').onsuccess = e => { idxHit = e.target.result; };" +
+    " st.add({ tag: ['z'] }).onsuccess = e => { newId = e.target.result; };" +
+    " await new Promise(res => { tx.oncomplete = res; }); db.close();" +
+    " window.__m1 = [dbs, v.when instanceof Date && v.when.getTime() === 1700000000000, v.bin instanceof Uint8Array && v.bin[3] === 254, v.mp instanceof Map && v.mp.get('k') === 'v', v.st instanceof Set && v.st.has(2), v.rx instanceof RegExp && v.rx.test('ABBBC'), idxHit, newId].join('|');" +
+    "})().catch(e => { window.__m1 = 'ERR:' + e; });",
+  )
+  let m1 = sidb_wait("window.__m1")
+  debug_assert(m1 == "aux@1,legacyDb@3|true|true|true|true|true|1|8", "legacy snapshot migrated cleanly: " + m1)
+
+  // Verify __snapshot__ was removed from idb_kv
+  debug_assert(page_aux::sqlite_idb_get(dir, part, origin1, "__snapshot__").is_none(), "__snapshot__ deleted after migration")
+
+  // Seed legacy <profile_dir>/idb/<sha256(origin2)>.json, migrate via open/deleteDatabase, ensure no resurrection!
+  let origin2 = "https://mig2.example.com"
+  let idb_dir = dir + "/idb"
+  posix_mkdir_p(idb_dir)
+  let legacy_file = idb_dir + "/" + idb_hex(webauthn::wa_sha256(utf8_encode(origin2))) + ".json"
+  let legacy2 = "[{\"name\":\"oldJson\",\"version\":2,\"stores\":[{\"name\":\"s\",\"keyPath\":null,\"autoIncrement\":false,\"seq\":0,\"indexes\":[],\"rows\":[[\"k\",\"val\"]]}]}]"
+  debug_assert(posix_write_atomic(legacy_file, utf8_encode(legacy2)), "wrote legacy json file")
+
+  sidb_load(origin2 + "/app")
+  let _ = eval(
+    "window.__m2 = 'pending'; (async () => {" +
+    " const before = (await indexedDB.databases()).map(d => d.name + '@' + d.version).join(',');" +
+    " await new Promise((res, rej) => { const q = indexedDB.deleteDatabase('oldJson'); q.onsuccess = res; q.onerror = () => rej(q.error); });" +
+    " window.__m2 = before;" +
+    "})().catch(e => { window.__m2 = 'ERR:' + e; });",
+  )
+  let m2 = sidb_wait("window.__m2")
+  debug_assert(m2 == "oldJson@2", "legacy json migrated before delete: " + m2)
+
+  // Reopen with fresh SQLite handle: legacy .json still on disk, MUST NOT resurrect!
+  page_aux::storage_sqlite_close()
+  clear_idb_mem_fallback()
+  sidb_load(origin2 + "/app")
+  let _ = eval("window.__m2b = 'pending'; indexedDB.databases().then(l => { window.__m2b = 'n=' + l.length; });")
+  let m2b = sidb_wait("window.__m2b")
+  debug_assert(m2b == "n=0", "deleted legacy json DB did not resurrect: " + m2b)
+
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+}
+
+test "IndexedDB transaction atomicity, rollback, unique constraint, versionchange abort & commit failure" (w : World) {
+  page_aux::storage_sqlite_init(w)
+  let dir = "/tmp/farview-idb-tx-test"
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  configure_idb_storage(dir)
+  clear_idb_mem_fallback()
+
+  let origin = "https://tx.example.com"
+  let part = page_aux::default_partition_key()
+  sidb_load(origin + "/")
+  let _ = eval(
+    "window.__tx = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('txdb', 1);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const s = r.result.createObjectStore('items', { keyPath: 'id', autoIncrement: true });" +
+    "     s.createIndex('by_u', 'u', { unique: true });" +
+    "     s.put({ u: 'u1', label: 'init' });" +
+    "   };" +
+    "   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);" +
+    " });" +
+    // 1. Explicit tx.abort() rolls back writes and reverts autoIncrement seq
+    " let a1 = await new Promise(res => {" +
+    "   const tx = db.transaction('items', 'readwrite'); const s = tx.objectStore('items');" +
+    "   s.put({ u: 'u2', label: 'rolledback' });" +
+    "   tx.onabort = () => res('aborted'); tx.oncomplete = () => res('completed');" +
+    "   tx.abort();" +
+    " });" +
+    // 2. Unprevented ConstraintError on add() aborts tx
+    " let a2 = await new Promise(res => {" +
+    "   const tx = db.transaction('items', 'readwrite'); const s = tx.objectStore('items');" +
+    "   s.put({ u: 'u3', label: 'should_rollback' });" +
+    "   s.add({ id: 1, u: 'u4' });" +
+    "   tx.onabort = () => res('aborted:' + tx.error.name); tx.oncomplete = () => res('completed');" +
+    " });" +
+    // 3. Unique index conflict with e.preventDefault() lets tx continue & commit
+    " let a3 = await new Promise(res => {" +
+    "   const tx = db.transaction('items', 'readwrite'); const s = tx.objectStore('items');" +
+    "   s.add({ u: 'u1', label: 'dup' }).onerror = e => { e.preventDefault(); };" +
+    "   let okId = 0; s.add({ u: 'u_ok', label: 'kept' }).onsuccess = e => { okId = e.target.result; };" +
+    "   tx.oncomplete = () => res('ok:' + okId); tx.onabort = () => res('aborted');" +
+    " });" +
+    // 4. versionchange throw rolls back version and DDL
+    " let a4 = await new Promise(res => {" +
+    "   const r = indexedDB.open('txdb', 2);" +
+    "   r.onupgradeneeded = () => { r.result.createObjectStore('temp'); throw new Error('boom'); };" +
+    "   r.onerror = () => res('err:' + r.error.name); r.onsuccess = () => res('ok');" +
+    " });" +
+    " const cnt = await new Promise(res => { const tx = db.transaction('items', 'readonly'); tx.objectStore('items').count().onsuccess = e => res(e.target.result); });" +
+    " const dbs = (await indexedDB.databases()).map(d => d.name + '@' + d.version).join(',');" +
+    " db.close();" +
+    " window.__tx = [a1, a2, a3, a4, cnt, dbs].join('|');" +
+    "})().catch(e => { window.__tx = 'ERR:' + e; });",
+  )
+  let rtx = sidb_wait("window.__tx")
+  debug_assert(rtx == "aborted|aborted:ConstraintError|ok:2|err:AbortError|2|txdb@1", "tx atomicity checks: " + rtx)
+
+  // 5. Commit failure triggers abort/error and NEVER fires complete (delete DB concurrently before commit)
+  let _ = eval(
+    "window.__cf = 'pending'; (() => { const r = indexedDB.open('txdb', 1);" +
+    " r.onsuccess = () => { window.__cfdb = r.result; window.__cf = 'open'; }; })();",
+  )
+  debug_assert(sidb_wait("window.__cf") == "open", "opened txdb for commit-failure test")
+  let del_r = page_aux::idb_sql_rpc(dir, part, origin, "{\"op\":\"delete_db\",\"db\":\"txdb\"}")
+  debug_assert(del_r == "{\"ok\":true,\"busy\":false,\"oldVersion\":1}", "deleted txdb out-of-band: " + del_r)
+  let _ = eval(
+    "window.__cf2 = 'pending'; (() => { const tx = window.__cfdb.transaction('items', 'readwrite');" +
+    " tx.objectStore('items').put({ id: 9, u: 'u9', label: 'fail' });" +
+    " tx.oncomplete = () => { window.__cf2 = 'COMPLETE_BAD'; };" +
+    " tx.onabort = () => { window.__cf2 = 'ABORT:' + (tx.error && tx.error.name); }; })();",
+  )
+  let cf2 = sidb_wait("window.__cf2")
+  debug_assert(cf2 == "ABORT:AbortError", "commit failure triggered abort not complete: " + cf2)
+
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+}
+
+test "IndexedDB key order (5 types), IDBKeyRange, 4 cursor dirs (prevunique lowest PK), multiEntry & continuePrimaryKey" (w : World) {
+  page_aux::storage_sqlite_init(w)
+  let dir = "/tmp/farview-idb-keys-test"
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  configure_idb_storage(dir)
+  clear_idb_mem_fallback()
+
+  sidb_load("https://keys.example.com/")
+  let _ = eval(
+    "window.__k = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('kdb', 1);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const ks = r.result.createObjectStore('keys');" +
+    "     const ix = r.result.createObjectStore('ix', { keyPath: 'id' });" +
+    "     ix.createIndex('by_g', 'g');" +
+    "     ix.createIndex('by_tags', 'tags', { multiEntry: true });" +
+    // Insert 5 key types in scrambled order (including UTF-16 emoji < U+FFFF, -0.0, binary zeros, nested arrays)
+    "     const entries = [" +
+    "       [[[]], 'arr_nested']," +
+    "       [['a'], 'arr_a']," +
+    "       [[0], 'arr_0']," +
+    "       [[], 'arr_empty']," +
+    "       [new Uint8Array([255]), 'bin_ff']," +
+    "       [new Uint8Array([1]), 'bin_1']," +
+    "       [new Uint8Array([0, 0]), 'bin_00']," +
+    "       [new Uint8Array([0]), 'bin_0']," +
+    "       [new Uint8Array([]), 'bin_empty']," +
+    "       ['\\uFFFF', 'str_ffff']," +
+    "       ['\\uD83D\\uDE00', 'str_emoji']," +
+    "       ['\\u0000', 'str_nul']," +
+    "       ['', 'str_empty']," +
+    "       [new Date(1000), 'date_1000']," +
+    "       [new Date(-1000), 'date_neg']," +
+    "       [Infinity, 'num_inf']," +
+    "       [1, 'num_1']," +
+    "       [0, 'num_0']," +
+    "       [-1, 'num_neg1']," +
+    "       [-Infinity, 'num_neginf']," +
+    "     ];" +
+    "     for (const [k, v] of entries) ks.put(v, k);" +
+    // Duplicate index keys for nextunique / prevunique / continuePrimaryKey / multiEntry
+    "     ix.put({ id: 3, g: 'a', tags: ['t1', 't2'] });" +
+    "     ix.put({ id: 1, g: 'a', tags: ['t2', 't2', 't3'] });" +
+    "     ix.put({ id: 2, g: 'b', tags: ['t1'] });" +
+    "     ix.put({ id: 4, g: 'a', tags: ['t4'] });" +
+    "   };" +
+    "   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);" +
+    " });" +
+    " const tx = db.transaction(['keys', 'ix'], 'readonly');" +
+    " const ks = tx.objectStore('keys');" +
+    " const ix = tx.objectStore('ix');" +
+    " const walk = (src, q, dir, fn) => new Promise(res => { const out = []; src.openCursor(q, dir).onsuccess = e => { const c = e.target.result; if (c) { out.push(fn(c)); c.continue(); } else res(out); }; });" +
+    " const ordered = (await walk(ks, null, 'next', c => c.value)).join(',');" +
+    " const rng = (await new Promise(res => { ks.getAll(IDBKeyRange.bound(0, 1, true, false)).onsuccess = e => res(e.target.result); })).join(',');" +
+    " const nu = (await walk(ix.index('by_g'), null, 'nextunique', c => c.key + ':' + c.primaryKey)).join(',');" +
+    " const pu = (await walk(ix.index('by_g'), null, 'prevunique', c => c.key + ':' + c.primaryKey)).join(',');" +
+    " const me = await new Promise(res => { ix.index('by_tags').getAllKeys('t2').onsuccess = e => res(e.target.result.join(',')); });" +
+    " const cpkN = await new Promise(res => { const out = []; let jumped = false; ix.index('by_g').openCursor(null, 'next').onsuccess = e => { const c = e.target.result; if (!c) { res(out.join(',')); return; } out.push(c.key + ':' + c.primaryKey); if (!jumped) { jumped = true; c.continuePrimaryKey('a', 3); } else c.continue(); }; });" +
+    " const cpkP = await new Promise(res => { const out = []; let jumped = false; ix.index('by_g').openCursor(null, 'prev').onsuccess = e => { const c = e.target.result; if (!c) { res(out.join(',')); return; } out.push(c.key + ':' + c.primaryKey); if (!jumped) { jumped = true; c.continuePrimaryKey('a', 3); } else c.continue(); }; });" +
+    " db.close();" +
+    " window.__k = [ordered, rng, nu, pu, me, cpkN, cpkP].join(' || ');" +
+    "})().catch(e => { window.__k = 'ERR:' + e; });",
+  )
+  let rk = sidb_wait("window.__k")
+  let want_order = "num_neginf,num_neg1,num_0,num_1,num_inf,date_neg,date_1000,str_empty,str_nul,str_emoji,str_ffff,bin_empty,bin_0,bin_00,bin_1,bin_ff,arr_empty,arr_0,arr_a,arr_nested"
+  let want = want_order + " || num_1 || a:1,b:2 || b:2,a:1 || 1,3 || a:1,a:3,a:4,b:2 || b:2,a:3,a:1"
+  debug_assert(rk == want, "key order/range/cursors mismatch:\n  got:  " + rk + "\n  want: " + want)
+
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+}
+
+test "IndexedDB R2: same-tab tx serialization, stale v1/db_gen rejection, DDL queue ordering, autoIncrement 2^53/Infinity, empty/surrogate names, strict migration, lifecycle & cursor seek" (w : World) {
+  page_aux::storage_sqlite_init(w)
+  let dir = "/tmp/farview-idb-r2-test"
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  configure_idb_storage(dir)
+  clear_idb_mem_fallback()
+
+  // 1. Same-tab overlapping readwrite RMW (0 -> 1 -> 2) and readwrite followed by readonly reading new value
+  sidb_load("https://r2a.example.com/")
+  let _ = eval(
+    "window.__r2a = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('ser', 1);" +
+    "   r.onupgradeneeded = () => { r.result.createObjectStore('kv'); };" +
+    "   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);" +
+    " });" +
+    " const p1 = new Promise((res, rej) => {" +
+    "   const tx = db.transaction('kv', 'readwrite'); const s = tx.objectStore('kv');" +
+    "   s.get('n').onsuccess = e => { const cur = e.target.result || 0; s.put(cur + 1, 'n'); };" +
+    "   tx.oncomplete = () => res('ok1'); tx.onabort = () => rej(tx.error);" +
+    " });" +
+    " const p2 = new Promise((res, rej) => {" +
+    "   const tx = db.transaction('kv', 'readwrite'); const s = tx.objectStore('kv');" +
+    "   s.get('n').onsuccess = e => { const cur = e.target.result || 0; s.put(cur + 1, 'n'); };" +
+    "   tx.oncomplete = () => res('ok2'); tx.onabort = () => rej(tx.error);" +
+    " });" +
+    " const pRo = new Promise((res, rej) => {" +
+    "   const tx = db.transaction('kv', 'readonly'); let v = -1;" +
+    "   tx.objectStore('kv').get('n').onsuccess = e => { v = e.target.result; };" +
+    "   tx.oncomplete = () => res(v); tx.onerror = () => rej(tx.error);" +
+    " });" +
+    " await p1; await p2; const nAfter = await pRo;" +
+    // Stale v1 connection rejected after v2 upgrade AND after delete+recreate v1 (new db_gen)
+    " const v1 = db;" +
+    " const v2 = await new Promise((res, rej) => { const r = indexedDB.open('ser', 2); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });" +
+    " const staleErr = await new Promise(res => { const tx = v1.transaction('kv', 'readwrite'); tx.objectStore('kv').put(999, 'bad'); tx.onabort = () => res(tx.error.name); tx.oncomplete = () => res('BAD_OK'); });" +
+    " v2.close();" +
+    " await new Promise(res => { const d = indexedDB.deleteDatabase('ser'); d.onsuccess = res; });" +
+    " const reV1 = await new Promise((res, rej) => { const r = indexedDB.open('ser', 1); r.onupgradeneeded = () => { r.result.createObjectStore('kv'); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });" +
+    " const genErr = await new Promise(res => { const tx = v1.transaction('kv', 'readwrite'); tx.objectStore('kv').put(888, 'bad'); tx.onabort = () => res(tx.error.name); tx.oncomplete = () => res('BAD_OK'); });" +
+    " v1.close(); reV1.close();" +
+    " window.__r2a = [nAfter, staleErr, genErr].join('|');" +
+    "})().catch(e => { window.__r2a = 'ERR:' + e; });",
+  )
+  let r2a = sidb_wait("window.__r2a")
+  debug_assert(r2a == "2|AbortError|AbortError", "same-tab serialization & stale v1/db_gen rejection: " + r2a)
+
+  // 2. DDL queue ordering: clear() then createIndex(unique), dup createIndex aborts without half index,
+  //    renameStore + read, newly created index + read, deleteObjectStore + recreate with same name
+  sidb_load("https://r2b.example.com/")
+  let _ = eval(
+    "window.__r2b = 'pending'; (async () => {" +
+    " await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('ddl', 1);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const s = r.result.createObjectStore('s', { keyPath: 'id' });" +
+    "     s.put({ id: 1, tag: 'dup' }); s.put({ id: 2, tag: 'dup' });" +
+    "   }; r.onsuccess = () => { r.result.close(); res(); }; r.onerror = () => rej(r.error);" +
+    " });" +
+    // Creating unique index on duplicate rows MUST abort cleanly without persisting index
+    " const dupAborted = await new Promise(res => {" +
+    "   const r = indexedDB.open('ddl', 2);" +
+    "   r.onupgradeneeded = () => { const tx = r.transaction; tx.objectStore('s').createIndex('bu', 'tag', { unique: true }); };" +
+    "   r.onerror = () => res(r.error.name); r.onsuccess = () => res('BAD_OK');" +
+    " });" +
+    // clear() followed by createIndex(unique) MUST succeed in exact order!
+    " const clrOk = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('ddl', 2);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const st = r.transaction.objectStore('s');" +
+    "     st.clear();" +
+    "     st.createIndex('bu', 'tag', { unique: true });" +
+    "     st.put({ id: 10, tag: 'fresh' });" +
+    "     st.index('bu').get('fresh').onsuccess = e => { window.__newIxHit = e.target.result && e.target.result.id; };" +
+    "   };" +
+    "   r.onsuccess = () => { r.result.close(); res('ok:' + window.__newIxHit); }; r.onerror = () => rej(r.error);" +
+    " });" +
+    // renameStore + read & deleteObjectStore + recreate same name sees empty store
+    " const renRec = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('ddl', 3);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const st = r.transaction.objectStore('s');" +
+    "     st.name = 's_renamed';" +
+    "     st.get(10).onsuccess = e => { window.__renHit = e.target.result && e.target.result.tag; };" +
+    "     const t = r.result.createObjectStore('tmp', { keyPath: 'id' });" +
+    "     t.put({ id: 1 });" +
+    "     r.result.deleteObjectStore('tmp');" +
+    "     const t2 = r.result.createObjectStore('tmp', { keyPath: 'id' });" +
+    "     t2.count().onsuccess = e => { window.__recCnt = e.target.result; };" +
+    "   };" +
+    "   r.onsuccess = () => { r.result.close(); res(window.__renHit + ':' + window.__recCnt); }; r.onerror = () => rej(r.error);" +
+    " });" +
+    " window.__r2b = [dupAborted, clrOk, renRec].join('|');" +
+    "})().catch(e => { window.__r2b = 'ERR:' + e; });",
+  )
+  let r2b = sidb_wait("window.__r2b")
+  debug_assert(r2b == "AbortError|ok:10|fresh:0", "DDL queue ordering checks: " + r2b)
+
+  // 3. autoIncrement Infinity cap & 2^53 exhaustion, plus empty names "" & lone-surrogate names
+  sidb_load("https://r2c.example.com/")
+  let _ = eval(
+    "window.__r2c = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('', 1);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const st = r.result.createObjectStore('', { autoIncrement: true });" +
+    "     st.createIndex('', 't');" +
+    "     const ls = r.result.createObjectStore('s\\uD800x', { keyPath: 'k' });" +
+    "     ls.createIndex('i\\uD800y', 'v');" +
+    "   };" +
+    "   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);" +
+    " });" +
+    // Put explicit Infinity key (clamps generator to 2^53), next generated key MUST throw ConstraintError!
+    " const exh = await new Promise(res => {" +
+    "   const tx = db.transaction('', 'readwrite'); const st = tx.objectStore('');" +
+    "   st.put({ t: 'inf' }, Infinity);" +
+    "   const req = st.add({ t: 'over' });" +
+    "   req.onerror = e => { e.preventDefault(); res(req.error.name); };" +
+    "   req.onsuccess = () => res('BAD_OK');" +
+    " });" +
+    // Empty index "" query and lone-surrogate store/index/key/value round-trip
+    " const emptyIdxCnt = await new Promise(res => {" +
+    "   const tx = db.transaction('', 'readonly');" +
+    "   tx.objectStore('').index('').count('inf').onsuccess = e => res(e.target.result);" +
+    " });" +
+    " await new Promise((res, rej) => {" +
+    "   const tx = db.transaction('s\\uD800x', 'readwrite');" +
+    "   tx.objectStore('s\\uD800x').put({ k: 'k\\uD800', v: 'v\\uD800', bi: 12345678901234567890n });" +
+    "   tx.oncomplete = res; tx.onabort = () => rej(tx.error);" +
+    " });" +
+    " const lsGot = await new Promise(res => {" +
+    "   const tx = db.transaction('s\\uD800x', 'readonly');" +
+    "   tx.objectStore('s\\uD800x').index('i\\uD800y').get('v\\uD800').onsuccess = e => res(e.target.result);" +
+    " });" +
+    " const namesOk = (await indexedDB.databases()).some(d => d.name === '') && db.objectStoreNames.contains('s\\uD800x');" +
+    " db.close();" +
+    " window.__r2c = [exh, emptyIdxCnt, lsGot && lsGot.k === 'k\\uD800' && lsGot.bi === 12345678901234567890n, namesOk].join('|');" +
+    "})().catch(e => { window.__r2c = 'ERR:' + e; });",
+  )
+  let r2c = sidb_wait("window.__r2c")
+  debug_assert(r2c == "ConstraintError|1|true|true", "autoIncrement cap, empty/lone-surrogate names & BigInt: " + r2c)
+
+  // 4. Truncated/corrupt legacy snapshot JSON MUST fail WITHOUT deleting __snapshot__ or writing idb_migrations
+  let mig_orig = "https://r2badmig.example.com"
+  let part = page_aux::default_partition_key()
+  let bad_snap = "[{\"name\":\"good\",\"version\":1,\"stores\":[]},{\"name\":\"bad\""
+  debug_assert(page_aux::sqlite_idb_put(dir, part, mig_orig, "__snapshot__", bad_snap.to_bytes()), "seeded bad snapshot")
+  sidb_load(mig_orig + "/")
+  let _ = eval("window.__bm = 'pending'; indexedDB.databases().then(() => { window.__bm = 'BAD_OK'; }, e => { window.__bm = e.name; });")
+  let bm = sidb_wait("window.__bm")
+  debug_assert(bm == "UnknownError", "corrupt migration rejected: " + bm)
+  debug_assert(page_aux::sqlite_idb_get(dir, part, mig_orig, "__snapshot__").is_some(), "original __snapshot__ preserved after failed migration")
+
+  // 5. Transaction lifecycle & cursor bounds: commit() forbids more requests, abort() settles pending requests,
+  //    onsuccess throwing aborts tx, continuePrimaryKey backwards throws DataError
+  sidb_load("https://r2d.example.com/")
+  let _ = eval(
+    "window.__r2d = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('life', 1);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const s = r.result.createObjectStore('items', { keyPath: 'id' });" +
+    "     s.createIndex('by_g', 'g');" +
+    "     s.put({ id: 1, g: 'a' }); s.put({ id: 2, g: 'a' });" +
+    "   }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);" +
+    " });" +
+    // commit() forbids further requests and double commit
+    " let afterCommit = 'no', dblCommit = 'no';" +
+    " const txc = db.transaction('items', 'readwrite');" +
+    " txc.commit();" +
+    " try { txc.objectStore('items').put({ id: 3, g: 'b' }); } catch (e) { afterCommit = e.name; }" +
+    " try { txc.commit(); } catch (e) { dblCommit = e.name; }" +
+    " await new Promise(res => { txc.oncomplete = res; });" +
+    // abort() settles queued pending requests with AbortError before tx abort
+    " const abPending = await new Promise(res => {" +
+    "   const tx = db.transaction('items', 'readwrite'); let rqErr = 'none';" +
+    "   const q = tx.objectStore('items').put({ id: 9, g: 'z' });" +
+    "   q.onerror = () => { rqErr = q.error.name; };" +
+    "   tx.onabort = () => res(rqErr);" +
+    "   tx.abort();" +
+    " });" +
+    // onsuccess throwing aborts tx
+    " const cbAbort = await new Promise(res => {" +
+    "   const tx = db.transaction('items', 'readwrite'); const s = tx.objectStore('items');" +
+    "   s.put({ id: 99, g: 'x' }).onsuccess = () => { throw new Error('cb boom'); };" +
+    "   tx.onabort = () => res(tx.error.name); tx.oncomplete = () => res('BAD_OK');" +
+    " });" +
+    // continuePrimaryKey moving backwards throws DataError
+    " const cpkBack = await new Promise(res => {" +
+    "   const tx = db.transaction('items', 'readonly');" +
+    "   tx.objectStore('items').index('by_g').openCursor(null, 'next').onsuccess = e => {" +
+    "     const c = e.target.result; if (!c) return;" +
+    "     try { c.continuePrimaryKey('a', 1); res('BAD_OK'); } catch (err) { res(err.name); }" +
+    "   };" +
+    " });" +
+    " const finalCnt = await new Promise(res => { db.transaction('items', 'readonly').objectStore('items').count().onsuccess = e => res(e.target.result); });" +
+    " db.close();" +
+    " window.__r2d = [afterCommit, dblCommit, abPending, cbAbort, cpkBack, finalCnt].join('|');" +
+    "})().catch(e => { window.__r2d = 'ERR:' + e; });",
+  )
+  let r2d = sidb_wait("window.__r2d")
+  debug_assert(r2d == "TransactionInactiveError|InvalidStateError|AbortError|AbortError|DataError|2", "lifecycle & cursor checks: " + r2d)
+
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+}
+
+test "IndexedDB R3: concurrent openQueue, iframe ctx destroy cleanup, 2000-row cursor/unique perf, watchdog abort, legacy verbatim migration, full clone fidelity, WPT 5 fixes & complete ordering" (w : World) {
+  page_aux::storage_sqlite_init(w)
+  let dir = "/tmp/farview-idb-r3-test"
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  configure_idb_storage(dir)
+  clear_idb_mem_fallback()
+
+  // 1. P0-1: Concurrent open() calls on a new DB serialize cleanly with zero VersionError.
+  sidb_load("https://r3a.example.com/")
+  let _ = eval(
+    "window.__r3a = 'pending'; (async () => {" +
+    " const openOne = (ver) => new Promise((res, rej) => {" +
+    "   const r = ver === undefined ? indexedDB.open('co') : indexedDB.open('co', ver);" +
+    "   r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('s')) r.result.createObjectStore('s'); };" +
+    "   r.onsuccess = () => res(r.result.version);" +
+    "   r.onerror = () => rej(r.error);" +
+    " });" +
+    " const vers = await Promise.all([openOne(1), openOne(1), openOne(undefined), openOne(2), openOne(undefined)]);" +
+    " window.__r3a = vers.join(',');" +
+    "})().catch(e => { window.__r3a = 'ERR:' + e.name + ':' + e.message; });",
+  )
+  let r3a = sidb_wait("window.__r3a")
+  debug_assert(r3a == "1,1,1,2,2", "concurrent openQueue FIFO versions: " + r3a)
+
+  // 2. P0-2: Removing an iframe mid-transaction releases its queue item and locks so main page proceeds immediately.
+  let iframe_html = "<!doctype html><html><body><script>" +
+  "const r = indexedDB.open(&quot;ifrdb&quot;, 1);" +
+  "r.onupgradeneeded = () =&gt; { r.result.createObjectStore(&quot;s&quot;); };" +
+  "r.onsuccess = () =&gt; { const db = r.result; const tx = db.transaction(&quot;s&quot;, &quot;readwrite&quot;); tx.objectStore(&quot;s&quot;).put(&quot;from-ifr&quot;, &quot;k1&quot;).onsuccess = () =&gt; { parent.postMessage(&quot;kill-me&quot;, &quot;*&quot;); }; };" +
+  "</script></body></html>"
+  let parent_html = "<!doctype html><html><body><script>" +
+  "window.__ifr = 'pending'; window.__dbgMsg = 'no';" +
+  "window.addEventListener('message', e => {" +
+  "  window.__dbgMsg = String(e.data);" +
+  "  if (e.data === 'kill-me') {" +
+  "    const el = document.getElementById('f'); if (el) el.remove();" +
+  "    const q = indexedDB.open('ifrdb', 1);" +
+  "    q.onsuccess = () => {" +
+  "      window.__dbgOpen = 'ok';" +
+  "      const tx = q.result.transaction('s', 'readwrite');" +
+  "      tx.objectStore('s').put('after-kill', 'k2');" +
+  "      tx.oncomplete = () => { q.result.close(); window.__ifr = 'ok'; };" +
+  "      tx.onerror = () => { window.__ifr = 'TXERR:' + tx.error; };" +
+  "    };" +
+  "    q.onerror = () => { window.__ifr = 'OPENERR:' + q.error; };" +
+  "  }" +
+  "});" +
+  "</script><iframe id='f' srcdoc='" + iframe_html + "'></iframe></body></html>"
+  fcache.cache.set("https://r3ifr.example.com/", (parent_html.to_bytes(), "https://r3ifr.example.com/"))
+  debug_assert(load("https://r3ifr.example.com/", 800.0, 600.0), "load iframe parent")
+  let r3ifr = sidb_wait("window.__ifr")
+  debug_assert(r3ifr == "ok", "main page writes immediately after iframe destroyed mid-tx: " + r3ifr)
+
+  // 3. P0-3: 2000 rows with duplicate index + unique index: batch cursor read, update, delete, & watchdog abort
+  sidb_load("https://r3perf.example.com/")
+  let _ = eval(
+    "window.__r3p = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('perf', 1);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const s = r.result.createObjectStore('items', { keyPath: 'id' });" +
+    "     s.createIndex('by_done', 'done');" +
+    "     s.createIndex('by_u', 'u', { unique: true });" +
+    "   }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);" +
+    " });" +
+    " const t0 = Date.now();" +
+    " await new Promise((res, rej) => {" +
+    "   const tx = db.transaction('items', 'readwrite'); const s = tx.objectStore('items');" +
+    "   for (let i = 0; i < 2000; i++) s.add({ id: i, done: 0, u: 'u' + i });" +
+    "   tx.oncomplete = res; tx.onabort = () => rej(tx.error);" +
+    " });" +
+    " const tIns = Date.now() - t0;" +
+    " const t1 = Date.now();" +
+    " const seenIdx = await new Promise((res, rej) => {" +
+    "   let n = 0; const tx = db.transaction('items', 'readonly');" +
+    "   tx.objectStore('items').index('by_done').openCursor().onsuccess = e => { const c = e.target.result; if (c) { n++; c.continue(); } else res(n); };" +
+    "   tx.onerror = () => rej(tx.error);" +
+    " });" +
+    " const tIdx = Date.now() - t1;" +
+    " const t2 = Date.now();" +
+    " await new Promise((res, rej) => {" +
+    "   const tx = db.transaction('items', 'readwrite'); const s = tx.objectStore('items');" +
+    "   s.openCursor().onsuccess = e => { const c = e.target.result; if (c) { const v = c.value; v.v2 = true; c.update(v); c.continue(); } };" +
+    "   tx.oncomplete = res; tx.onabort = () => rej(tx.error);" +
+    " });" +
+    " const tUpd = Date.now() - t2;" +
+    " const t3 = Date.now();" +
+    " await new Promise((res, rej) => {" +
+    "   const tx = db.transaction('items', 'readwrite'); const s = tx.objectStore('items');" +
+    "   s.openCursor().onsuccess = e => { const c = e.target.result; if (c) { c.delete(); c.continue(); } };" +
+    "   tx.oncomplete = res; tx.onabort = () => rej(tx.error);" +
+    " });" +
+    " const tDel = Date.now() - t3;" +
+    " const left = await new Promise(res => { db.transaction('items', 'readonly').objectStore('items').count().onsuccess = e => res(e.target.result); });" +
+    // Simulated watchdog interruption: _queue.running still true on _run() entry must abort instead of committing half tx
+    " const wdRes = await new Promise(res => {" +
+    "   const tx = db.transaction('items', 'readwrite'); const s = tx.objectStore('items');" +
+    "   s.put({ id: 9999, done: 1, u: 'wd' }).onsuccess = () => { tx._queue.running = true; tx._run(); };" +
+    "   tx.oncomplete = () => res('BAD_COMPLETE');" +
+    "   tx.onabort = () => res('ABORT:' + tx.error.name);" +
+    " });" +
+    " const afterWd = await new Promise(res => { db.transaction('items', 'readonly').objectStore('items').count().onsuccess = e => res(e.target.result); });" +
+    " db.close();" +
+    " window.__r3p = [seenIdx, left, wdRes, afterWd, tIns < 5000, tIdx < 5000, tUpd < 5000, tDel < 5000].join('|');" +
+    "})().catch(e => { window.__r3p = 'ERR:' + e; });",
+  )
+  let mut r3p = "pending"
+  let mut r3pi = 0
+  while r3pi < 200 {
+    tick(16)
+    r3p = eval("window.__r3p")
+    if r3p != "pending" {
+      break
+    }
+    r3pi = r3pi + 1
+  }
+  debug_assert(r3p == "2000|0|ABORT:AbortError|0|true|true|true|true", "2000-row perf & watchdog abort: " + r3p)
+
+  // 4. P1-4: Legacy verbatim migration (Date(NaN), Float16Array fallback, user __fvT) + deleteDatabase isolates corrupt DB
+  let orig_m = "https://r3mig.example.com"
+  let part = page_aux::default_partition_key()
+  let leg_snap = "[{\"name\":\"okdb\",\"version\":1,\"stores\":[{\"name\":\"s\",\"keyPath\":\"id\",\"autoIncrement\":false,\"seq\":0,\"indexes\":[],\"rows\":[[1,{\"id\":1,\"badDate\":{\"__fvT\":\"d\",\"v\":null},\"userTag\":{\"__fvT\":\"custom\",\"x\":7}}]]}]},{\"name\":\"badmeta\",\"version\":-1,\"stores\":[]}]"
+  debug_assert(page_aux::sqlite_idb_put(dir, part, orig_m, "__snapshot__", leg_snap.to_bytes()), "seeded mixed legacy snapshot")
+  sidb_load(orig_m + "/")
+  let _ = eval(
+    "window.__r3m = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => { const r = indexedDB.open('okdb', 1); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });" +
+    " const rec = await new Promise(res => { db.transaction('s', 'readonly').objectStore('s').get(1).onsuccess = e => res(e.target.result); });" +
+    " db.close();" +
+    " const delBad = await new Promise((res, rej) => { const d = indexedDB.deleteDatabase('badmeta'); d.onsuccess = () => res('deleted'); d.onerror = () => rej(d.error); });" +
+    " const dbs = (await indexedDB.databases()).map(d => d.name).join(',');" +
+    " window.__r3m = [rec.badDate instanceof Date && Number.isNaN(rec.badDate.getTime()), rec.userTag.__fvT === 'custom' && rec.userTag.x === 7, delBad, dbs].join('|');" +
+    "})().catch(e => { window.__r3m = 'ERR:' + e; });",
+  )
+  let r3m = sidb_wait("window.__r3m")
+  debug_assert(r3m == "true|true|deleted|okdb", "legacy verbatim migration & corrupt DB delete isolation: " + r3m)
+
+  // 5. P1-5: Full structured clone round-trip (Blob, File, -0, Date(NaN), boxed primitives, sparse array, cycles/shared, user __fvT/__fvId, DataCloneError)
+  sidb_load("https://r3types.example.com/")
+  let _ = eval(
+    "window.__r3t = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('types', 1);" +
+    "   r.onupgradeneeded = () => { r.result.createObjectStore('s'); };" +
+    "   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);" +
+    " });" +
+    " const cyc = { label: 'c' }; cyc.self = cyc;" +
+    " const shared = { v: 42 };" +
+    " const sparse = new Array(5); sparse[1] = 'one'; sparse[4] = 'four';" +
+    " const payload = {" +
+    "   bl: new Blob(['hello'], { type: 'text/plain' })," +
+    "   fi: new File(['abc'], 'a.txt', { type: 'text/plain', lastModified: 12345 })," +
+    "   nz: -0," +
+    "   dn: new Date(NaN)," +
+    "   bo: new Boolean(true)," +
+    "   no: new Number(-0)," +
+    "   so: new String('hi')," +
+    "   bio: Object(99n)," +
+    "   sp: sparse," +
+    "   cy: cyc," +
+    "   sh: [shared, shared]," +
+    "   ut: { __fvT: 'mine', __fvId: 123, ok: true }," +
+    " };" +
+    " let dce = 'no';" +
+    " await new Promise((res, rej) => {" +
+    "   const tx = db.transaction('s', 'readwrite');" +
+    "   try { tx.objectStore('s').put(() => {}, 'bad'); } catch (e) { dce = e.name; }" +
+    "   tx.objectStore('s').put(payload, 'all');" +
+    "   tx.oncomplete = res; tx.onabort = () => rej(tx.error);" +
+    " });" +
+    " const got = await new Promise(res => { db.transaction('s', 'readonly').objectStore('s').get('all').onsuccess = e => res(e.target.result); });" +
+    " db.close();" +
+    " const bTxt = await got.bl.text();" +
+    " const fTxt = await got.fi.text();" +
+    " const ok = got.bl instanceof Blob && bTxt === 'hello' && got.bl.type === 'text/plain'" +
+    "   && got.fi instanceof File && fTxt === 'abc' && got.fi.name === 'a.txt' && got.fi.lastModified === 12345" +
+    "   && Object.is(got.nz, -0)" +
+    "   && got.dn instanceof Date && Number.isNaN(got.dn.getTime())" +
+    "   && got.bo instanceof Boolean && got.bo.valueOf() === true" +
+    "   && got.no instanceof Number && Object.is(got.no.valueOf(), -0)" +
+    "   && got.so instanceof String && got.so.valueOf() === 'hi'" +
+    "   && typeof got.bio === 'object' && got.bio.valueOf() === 99n" +
+    "   && got.sp.length === 5 && !(0 in got.sp) && got.sp[1] === 'one' && !(2 in got.sp) && got.sp[4] === 'four'" +
+    "   && got.cy.self === got.cy && got.sh[0] === got.sh[1]" +
+    "   && got.ut.__fvT === 'mine' && got.ut.__fvId === 123 && got.ut.ok === true" +
+    "   && dce === 'DataCloneError';" +
+    " window.__r3t = ok ? 'ok' : 'FAIL';" +
+    "})().catch(e => { window.__r3t = 'ERR:' + e; });",
+  )
+  let r3t = sidb_wait("window.__r3t")
+  debug_assert(r3t == "ok", "full structured clone fidelity: " + r3t)
+
+  // 6. P1-7 (5 WPT fixes) + P2-12 (complete before next tx success) + P2-11 (100 rapid tx < 500ms virtual)
+  sidb_load("https://r3wpt.example.com/")
+  let _ = eval(
+    "window.__r3w = 'pending'; (async () => {" +
+    " const lenOk = IDBRequest.length === 0 && IDBVersionChangeEvent.length === 1;" +
+    " const db = await new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('wpt', 1);" +
+    "   r.onupgradeneeded = () => { const s = r.result.createObjectStore('st', { keyPath: 'id' }); s.createIndex('ix', 'x'); s.put({ id: 1, x: 'a' }); };" +
+    "   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);" +
+    " });" +
+    // idb-explicit-commit-throw: commit() then throw in success handler must still commit
+    " await new Promise((res, rej) => {" +
+    "   const tx = db.transaction('st', 'readwrite');" +
+    "   tx.objectStore('st').put({ id: 2, x: 'b' }).onsuccess = () => { throw new Error('ignored after commit'); };" +
+    "   tx.commit();" +
+    "   tx.oncomplete = res; tx.onabort = () => rej(new Error('aborted after commit'));" +
+    " });" +
+    " const has2 = await new Promise(res => { db.transaction('st', 'readonly').objectStore('st').get(2).onsuccess = e => res(!!e.target.result); });" +
+    // idbobjectstore-rename-abort: rename + new store indexNames restored synchronously on abort
+    " let renRestored = false, newIdxCleared = false;" +
+    " const upErr = await new Promise(res => {" +
+    "   const r = indexedDB.open('wpt', 2);" +
+    "   r.onupgradeneeded = () => {" +
+    "     const st = r.transaction.objectStore('st'); st.name = 'renamed';" +
+    "     const ns = r.result.createObjectStore('newS'); ns.createIndex('ni', 'y');" +
+    "     r.transaction.abort();" +
+    "     renRestored = st.name === 'st';" +
+    "     newIdxCleared = ns.indexNames.length === 0;" +
+    "   };" +
+    "   r.onerror = () => res(r.error.name);" +
+    " });" +
+    // bindings-inject-keys-bypass: exact WPT repro (setter on Object.prototype['10'] with 11-element array key)
+    " let setterHit = false;" +
+    " Object.defineProperty(Object.prototype, '10', { configurable: true, set() { setterHit = true; }, get() { return undefined; } });" +
+    " try {" +
+    "   await new Promise((res, rej) => {" +
+    "     const tx = db.transaction('st', 'readwrite');" +
+    "     const rq = tx.objectStore('st').put({ id: [0,1,2,3,4,5,6,7,8,9,'key'], x: 'arr' });" +
+    "     rq.onerror = () => rej(rq.error);" +
+    "     tx.oncomplete = res; tx.onabort = () => rej(tx.error || new Error('tx abort'));" +
+    "   });" +
+    "   const gotArr = await new Promise((res, rej) => {" +
+    "     const tx = db.transaction('st', 'readonly');" +
+    "     const rq = tx.objectStore('st').get([0,1,2,3,4,5,6,7,8,9,'key']);" +
+    "     rq.onsuccess = e => res(e.target.result); rq.onerror = () => rej(rq.error);" +
+    "   });" +
+    "   setterHit = setterHit || !gotArr || gotArr.id.length !== 11 || gotArr.id[10] !== 'key';" +
+    " } finally { delete Object.prototype['10']; }" +
+    // Also verify Object.prototype['0'] setter during getAllKeys
+    " Object.defineProperty(Object.prototype, '0', { configurable: true, set() { setterHit = true; }, get() { return undefined; } });" +
+    " try {" +
+    "   const k = await new Promise((res, rej) => { const tx = db.transaction('st', 'readonly'); const rq = tx.objectStore('st').getAllKeys(); rq.onsuccess = e => res(e.target.result); rq.onerror = () => rej(rq.error); tx.onabort = () => rej(tx.error || new Error('tx abort')); });" +
+    "   setterHit = setterHit || k.length !== 3;" +
+    " } finally { delete Object.prototype['0']; }" +
+    // P2-12: complete of tx1 strictly precedes success of tx2
+    " const order = [];" +
+    " await new Promise(res => {" +
+    "   const tx1 = db.transaction('st', 'readwrite'); tx1.objectStore('st').put({ id: 3, x: 'c' }); tx1.oncomplete = () => order.push('c1');" +
+    "   const tx2 = db.transaction('st', 'readonly'); tx2.objectStore('st').get(3).onsuccess = () => order.push('s2'); tx2.oncomplete = res;" +
+    " });" +
+    // P2-11: 100 sequential small transactions without 4ms timer clamp
+    " const vt0 = performance.now();" +
+    " for (let i = 0; i < 100; i++) {" +
+    "   await new Promise(res => { const tx = db.transaction('st', 'readonly'); tx.objectStore('st').count().onsuccess = () => {}; tx.oncomplete = res; });" +
+    " }" +
+    " const vtElapsed = performance.now() - vt0;" +
+    " db.close();" +
+    " window.__r3w = [lenOk, has2, upErr, renRestored, newIdxCleared, !setterHit, order.join(','), vtElapsed < 200].join('|');" +
+    "})().catch(e => { window.__r3w = 'ERR:' + e; });",
+  )
+  let r3w = sidb_wait("window.__r3w")
+  debug_assert(r3w == "true|true|AbortError|true|true|true|c1,s2|true", "WPT 5 fixes + complete order + idbLater: " + r3w)
+
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+}
+
+test "IndexedDB R4: openQueue FIFO order & 2500 depth, real watchdog recovery (success/complete/abort), iframe lazy-init ctxId ownership" (w : World) {
+  let dir = "/tmp/fv-storage-s1-test/idb-r4"
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  page_aux::storage_sqlite_init(w)
+  configure_idb_storage(dir)
+
+  // 1. P1-1: 5 concurrent opens succeed in strict FIFO order (1,2,3,4,5) and 2500 opens do not stack-overflow
+  sidb_load("https://r4open.example.com/")
+  let _ = eval(
+    "window.__r4o = 'pending'; (async () => {" +
+    " const seed = await new Promise((res, rej) => { const r = indexedDB.open('ord', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });" +
+    " seed.close();" +
+    " const order = [];" +
+    " await Promise.all([1,2,3,4,5].map(i => new Promise((res, rej) => { const r = indexedDB.open('ord', 1); r.onsuccess = () => { order.push(i); r.result.close(); res(); }; r.onerror = () => rej(r.error); })));" +
+    " let deepOk = 0;" +
+    " await Promise.all(Array.from({ length: 2500 }, () => new Promise((res, rej) => { const r = indexedDB.open('ord', 1); r.onsuccess = () => { deepOk++; r.result.close(); res(); }; r.onerror = () => rej(r.error); })));" +
+    " window.__r4o = order.join(',') + '|' + deepOk;" +
+    "})().catch(e => { window.__r4o = 'ERR:' + e; });",
+  )
+  let r4o = sidb_wait("window.__r4o")
+  debug_assert(r4o == "1,2,3,4,5|2500", "openQueue FIFO order + 2500 depth: " + r4o)
+
+  // 2. P1-2 (paths a & b): REAL V8 watchdog interruption inside onsuccess, oncomplete, and onabort
+  sidb_load("https://r4wd.example.com/")
+  let _ = eval(
+    "window.__r4wd0 = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => { const r = indexedDB.open('wd', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });" +
+    " window.__wdDb = db; window.__r4wd0 = 'ready';" +
+    "})().catch(e => { window.__r4wd0 = 'ERR:' + e; });",
+  )
+  debug_assert(sidb_wait("window.__r4wd0") == "ready", "wd seed ready")
+  js::set_script_timeout_ms(150)
+  // 2a. Infinite loop in request onsuccess
+  let _ = eval(
+    "window.__r4wda = 'pending';" +
+    " const tx1 = window.__wdDb.transaction('s', 'readwrite');" +
+    " tx1.objectStore('s').put('bad1', 'k1').onsuccess = () => { while (true) {} };" +
+    " setTimeout(() => {" +
+    "   const tx2 = window.__wdDb.transaction('s', 'readwrite');" +
+    "   tx2.objectStore('s').put('ok1', 'k_ok1');" +
+    "   tx2.oncomplete = () => { window.__r4wda = 'ok'; };" +
+    "   tx2.onabort = () => { window.__r4wda = 'ABORT:' + tx2.error; };" +
+    " }, 30);",
+  )
+  let wda = sidb_wait("window.__r4wda")
+  debug_assert(wda == "ok", "real watchdog recovery after onsuccess spin: " + wda)
+  // 2b. Infinite loop in tx.oncomplete
+  let _ = eval(
+    "window.__r4wdb = 'pending';" +
+    " const tx3 = window.__wdDb.transaction('s', 'readwrite');" +
+    " tx3.objectStore('s').put('v3', 'k3');" +
+    " tx3.oncomplete = () => { while (true) {} };" +
+    " setTimeout(() => {" +
+    "   const tx4 = window.__wdDb.transaction('s', 'readonly');" +
+    "   tx4.objectStore('s').get('k3').onsuccess = e => { window.__r4wdb = e.target.result; };" +
+    " }, 30);",
+  )
+  let wdb = sidb_wait("window.__r4wdb")
+  debug_assert(wdb == "v3", "real watchdog recovery after oncomplete spin: " + wdb)
+  // 2c. Infinite loop in tx.onabort
+  let _ = eval(
+    "window.__r4wdc = 'pending';" +
+    " const tx5 = window.__wdDb.transaction('s', 'readwrite');" +
+    " tx5.objectStore('s').put('v5', 'k5');" +
+    " tx5.onabort = () => { while (true) {} };" +
+    " tx5.abort();" +
+    " setTimeout(() => {" +
+    "   const tx6 = window.__wdDb.transaction('s', 'readonly');" +
+    "   tx6.objectStore('s').get('k_ok1').onsuccess = e => { window.__r4wdc = e.target.result; };" +
+    " }, 30);",
+  )
+  let wdc = sidb_wait("window.__r4wdc")
+  js::set_script_timeout_ms(10000)
+  debug_assert(wdc == "ok1", "real watchdog recovery after onabort spin: " + wdc)
+
+  // 3. P2-5: parent lazily touches indexedDB for the FIRST time inside a call from a same-origin iframe;
+  // removing the iframe must NOT close the parent's cached DB connection.
+  sidb_load("https://r4ctx.example.com/")
+  let _ = eval(
+    "window.__r4c = 'pending';" +
+    " window.__openFromParent = () => new Promise((res, rej) => {" +
+    "   const r = indexedDB.open('parentdb', 1);" +
+    "   r.onupgradeneeded = () => r.result.createObjectStore('s');" +
+    "   r.onsuccess = () => { window.__pdb = r.result; res('opened'); };" +
+    "   r.onerror = () => rej(r.error);" +
+    " });" +
+    " const ifr = document.createElement('iframe');" +
+    " ifr.srcdoc = '<script>parent.__openFromParent().then(() => parent.postMessage(\"ready\", \"*\"));</script>';" +
+    " window.addEventListener('message', async e => {" +
+    "   if (e.data !== 'ready') return;" +
+    "   ifr.remove();" +
+    "   await new Promise(res => setTimeout(res, 20));" +
+    "   try {" +
+    "     await new Promise((res, rej) => { const tx = window.__pdb.transaction('s', 'readwrite'); tx.objectStore('s').put('alive', 'k'); tx.oncomplete = res; tx.onabort = () => rej(tx.error); });" +
+    "     const got = await new Promise((res, rej) => { const tx = window.__pdb.transaction('s', 'readonly'); tx.objectStore('s').get('k').onsuccess = ev => res(ev.target.result); tx.onabort = () => rej(tx.error); });" +
+    "     window.__r4c = got;" +
+    "   } catch (err) { window.__r4c = 'ERR:' + err; }" +
+    " });" +
+    " document.body.appendChild(ifr);",
+  )
+  let r4c = sidb_wait("window.__r4c")
+  debug_assert(r4c == "alive", "parent conn survives iframe removal even when first opened via iframe call: " + r4c)
+
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+}
+
+test "IndexedDB R5: upgrade watchdog recovery (complete/abort/versionchange) and structuredClone + Object.prototype['10'] safety" (w : World) {
+  let dir = "/tmp/fv-storage-s1-test/idb-r5"
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  page_aux::storage_sqlite_init(w)
+  configure_idb_storage(dir)
+
+  // 1. Upgrade transaction complete/abort and versionchange watchdog recovery
+  sidb_load("https://r5wd.example.com/")
+  let _ = eval(
+    "window.__r5s = 'pending'; (async () => {" +
+    " const db = await new Promise((res, rej) => { const r = indexedDB.open('up', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });" +
+    " window.__r5db = db; window.__r5s = 'ready';" +
+    "})().catch(e => { window.__r5s = 'ERR:' + e; });",
+  )
+  debug_assert(sidb_wait("window.__r5s") == "ready", "r5 seed ready")
+  js::set_script_timeout_ms(150)
+
+  // 1a. versionchange handler infinite loop on existing connection must not block upgrade/open
+  let _ = eval(
+    "window.__r5a = 'pending';" +
+    " window.__r5db.onversionchange = () => { while (true) {} };" +
+    " const r2 = indexedDB.open('up', 2);" +
+    " r2.onupgradeneeded = () => { r2.result.createObjectStore('s2'); };" +
+    " r2.onsuccess = () => { window.__r5db2 = r2.result; window.__r5a = 'v' + r2.result.version; };" +
+    " r2.onerror = () => { window.__r5a = 'ERR:' + r2.error; };",
+  )
+  let r5a = sidb_wait("window.__r5a")
+  debug_assert(r5a == "v2", "upgrade succeeds after versionchange watchdog kill: " + r5a)
+
+  // 1b. upgrade tx oncomplete infinite loop must not wedge subsequent open
+  let _ = eval(
+    "window.__r5b = 'pending';" +
+    " window.__r5db.onversionchange = () => { window.__r5db.close(); };" +
+    " window.__r5db2.onversionchange = () => { window.__r5db2.close(); };" +
+    " const r3 = indexedDB.open('up', 3);" +
+    " r3.onupgradeneeded = () => { r3.result.createObjectStore('s3'); r3.transaction.oncomplete = () => { while (true) {} }; };" +
+    " setTimeout(() => {" +
+    "   const r4 = indexedDB.open('up', 3);" +
+    "   r4.onsuccess = () => { window.__r5db3 = r4.result; window.__r5b = 'v' + r4.result.version; };" +
+    "   r4.onerror = () => { window.__r5b = 'ERR:' + r4.error; };" +
+    " }, 30);",
+  )
+  let r5b = sidb_wait("window.__r5b")
+  debug_assert(r5b == "v3", "subsequent open succeeds after upgrade complete watchdog kill: " + r5b)
+
+  // 1c. upgrade tx onabort infinite loop must not wedge subsequent open
+  let _ = eval(
+    "window.__r5c = 'pending';" +
+    " window.__r5db3.onversionchange = () => { window.__r5db3.close(); };" +
+    " const r5 = indexedDB.open('up', 4);" +
+    " r5.onupgradeneeded = () => { r5.transaction.onabort = () => { while (true) {} }; r5.transaction.abort(); };" +
+    " setTimeout(() => {" +
+    "   const r6 = indexedDB.open('up', 3);" +
+    "   r6.onsuccess = () => { r6.result.close(); window.__r5c = 'v' + r6.result.version; };" +
+    "   r6.onerror = () => { window.__r5c = 'ERR:' + r6.error; };" +
+    " }, 30);",
+  )
+  let r5c = sidb_wait("window.__r5c")
+  js::set_script_timeout_ms(10000)
+  debug_assert(r5c == "v3", "subsequent open succeeds after upgrade abort watchdog kill: " + r5c)
+
+  // 2. structuredClone clones arrays/objects normally AND IDB put([0..9,'key']) ignores Object.prototype['10'] setter
+  sidb_load("https://r5sc.example.com/")
+  let _ = eval(
+    "window.__r5sc = 'pending'; (async () => {" +
+    " const src = { arr: [1, 2, 3], nested: { a: 'x', b: [true, null] } };" +
+    " const cloned = structuredClone(src);" +
+    " const scOk = cloned !== src && cloned.arr !== src.arr && cloned.arr.join(',') === '1,2,3' && cloned.nested !== src.nested && cloned.nested.a === 'x' && cloned.nested.b[0] === true && cloned.nested.b[1] === null;" +
+    " const db = await new Promise((res, rej) => { const r = indexedDB.open('sc', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });" +
+    " let setterHit = false;" +
+    " Object.defineProperty(Object.prototype, '10', { configurable: true, set() { setterHit = true; }, get() { return undefined; } });" +
+    " let keyOk = false;" +
+    " try {" +
+    "   const k = [0,1,2,3,4,5,6,7,8,9,'key'];" +
+    "   await new Promise((res, rej) => { const tx = db.transaction('s', 'readwrite'); const rq = tx.objectStore('s').put('value', k); rq.onerror = () => rej(rq.error); tx.oncomplete = res; tx.onabort = () => rej(tx.error || new Error('abort')); });" +
+    "   const got = await new Promise((res, rej) => { const tx = db.transaction('s', 'readonly'); const rq = tx.objectStore('s').get(k); rq.onsuccess = e => res(e.target.result); rq.onerror = () => rej(rq.error); });" +
+    "   keyOk = got === 'value';" +
+    " } finally { delete Object.prototype['10']; }" +
+    " db.close();" +
+    " window.__r5sc = [scOk, !setterHit, keyOk].join('|');" +
+    "})().catch(e => { window.__r5sc = 'ERR:' + e; });",
+  )
+  let r5sc = sidb_wait("window.__r5sc")
+  debug_assert(r5sc == "true|true|true", "structuredClone + Object.prototype['10'] safety: " + r5sc)
+
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
 }

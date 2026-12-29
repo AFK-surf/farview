@@ -1,0 +1,2649 @@
+///| Per-record IndexedDB SQLite engine (op 121 kind 10 JSON-RPC).
+///| Uses per-database lease rows (`idb_tx_locks`) and monotonic `db_gen` (`idb_seq`)
+///| instead of holding SQLite WAL locks across JS callbacks or pre-allocating `seq`.
+///| Memory-only runs (no `profile_dir`, uninitialized `World`, or `__opaque__*` origins)
+///| share an in-memory SQLite database initialized with the exact same `k_schema_sql`.
+///| Disk open/read/write/schema errors never silently fall back to the in-memory database.
+
+import "fvjson"
+import "fs"
+import "ioerr"
+import "sqlite"
+import "webauthn"
+
+let k_max_idb_seq : Int64 = 9007199254740992L // 2^53
+let k_default_lease_ms : Int64 = 15000L
+let k_write_wait_ttl_ms : Int64 = 250L
+
+struct IdbMemState {
+  mut db : Option[sqlite::Db]
+}
+
+let g_idb_mem : IdbMemState = IdbMemState::{ db: Option::None }
+
+pub fn idb_mem_db_reset() -> Unit {
+  match g_idb_mem.db {
+    Option::Some(d) => {
+      let _ = d.close()
+    }
+    Option::None => ()
+  }
+  g_idb_mem.db = Option::None
+}
+
+pub fn idb_mem_open_stmt_count() -> Int {
+  match g_idb_mem.db {
+    Option::Some(d) => d.open_statement_count()
+    Option::None => 0
+  }
+}
+
+pub fn idb_disk_open_stmt_count() -> Int {
+  match g_storage.db {
+    Option::Some(d) => d.open_statement_count()
+    Option::None => 0
+  }
+}
+
+fn ensure_idb_mem_db() -> Result[sqlite::Db, String] {
+  match g_idb_mem.db {
+    Option::Some(d) => Result::Ok(d)
+    Option::None => {
+      let d = match sqlite::Db::open_in_memory(busy_timeout_ms=5000) {
+        Result::Ok(db) => db
+        Result::Err(e) => return Result::Err(e.to_string())
+      }
+      match d.exec(k_schema_sql) {
+        Result::Ok(_) => ()
+        Result::Err(e) => {
+          let _ = d.close()
+          return Result::Err(e.to_string())
+        }
+      }
+      g_idb_mem.db = Option::Some(d)
+      Result::Ok(d)
+    }
+  }
+}
+
+pub fn idb_mem_clear_origin(part : String, origin : String) -> Bool {
+  let db = match g_idb_mem.db {
+    Option::Some(d) => d
+    Option::None => return true
+  }
+  let p = if part == "" { "default" } else { part }
+  db.transaction(fn(tx : sqlite::Db) -> Result[Unit, sqlite::SqliteError] {
+    st_delete_part_origin(tx, "idb_kv", p, origin)?
+    st_delete_part_origin(tx, "idb_index_entries", p, origin)?
+    st_delete_part_origin(tx, "idb_records", p, origin)?
+    st_delete_part_origin(tx, "idb_stores", p, origin)?
+    st_delete_part_origin(tx, "idb_databases", p, origin)?
+    st_delete_part_origin(tx, "idb_tx_locks", p, origin)?
+    st_mark_migrated(tx, p, origin)?
+    Result::Ok(())
+  }) is Result::Ok(_)
+}
+
+extern "C" fn c_idb_lock_try_open(path : Ptr, len : Int) -> Int64 = "fv_idb_lock_try_open"
+extern "C" fn c_idb_lock_probe_dead(path : Ptr, len : Int) -> Int = "fv_idb_lock_probe_dead"
+extern "C" fn c_idb_lock_close(handle : Int64) -> Unit = "fv_idb_lock_close"
+extern "C" fn c_idb_unlink(path : Ptr, len : Int) -> Int = "fv_idb_unlink"
+extern "C" fn c_idb_sleep_ms(ms : Int) -> Unit = "fv_idb_sleep_ms"
+extern "C" fn c_idb_getpid() -> Int = "fv_idb_getpid"
+extern "C" fn c_idb_rand64() -> Int64 = "fv_idb_rand64"
+
+struct IdbHolderState {
+  mut dir : String
+  mut file : String
+  mut handle : Int64
+}
+
+let g_idb_holder : IdbHolderState = IdbHolderState::{ dir: "", file: "", handle: 0L }
+
+struct IdbLockWaitState {
+  mut until_ms : Int64
+}
+
+let g_idb_wait : IdbLockWaitState = IdbLockWaitState::{ until_ms: 0L }
+
+pub fn idb_mark_lock_wait() -> Unit {
+  g_idb_wait.until_ms = storage_now_ms() + 25L
+}
+
+pub fn idb_clear_lock_wait() -> Unit {
+  g_idb_wait.until_ms = 0L
+}
+
+pub fn idb_lock_waiting() -> Bool {
+  storage_now_ms() < g_idb_wait.until_ms
+}
+
+pub fn idb_sleep_ms(ms : Int) -> Unit {
+  if ms > 0 {
+    unsafe { c_idb_sleep_ms(ms) }
+  }
+}
+
+fn idb_non_empty_bytes(b : Bytes) -> Bytes {
+  if b.length() == 0 { Bytes::new(1) } else { b }
+}
+
+pub fn idb_lock_try_open(path : String) -> Int64 {
+  let b = path.to_bytes()
+  let bs = idb_non_empty_bytes(b)
+  unsafe { c_idb_lock_try_open(bytes_data_ptr(bs), b.length()) }
+}
+
+pub fn idb_lock_probe_dead(path : String) -> Bool {
+  if path == "" {
+    return false
+  }
+  let b = path.to_bytes()
+  let bs = idb_non_empty_bytes(b)
+  unsafe { c_idb_lock_probe_dead(bytes_data_ptr(bs), b.length()) } != 0
+}
+
+pub fn idb_lock_close(handle : Int64) -> Unit {
+  if handle > 0L {
+    unsafe { c_idb_lock_close(handle) }
+  }
+}
+
+pub fn idb_unlink_file(path : String) -> Int {
+  let b = path.to_bytes()
+  let bs = idb_non_empty_bytes(b)
+  unsafe { c_idb_unlink(bytes_data_ptr(bs), b.length()) }
+}
+
+fn idb_holder_close_current() -> Unit {
+  if g_idb_holder.handle > 0L {
+    idb_lock_close(g_idb_holder.handle)
+    g_idb_holder.handle = 0L
+  }
+  if g_idb_holder.file != "" {
+    let _ = idb_unlink_file(g_idb_holder.file)
+    g_idb_holder.file = ""
+  }
+  g_idb_holder.dir = ""
+}
+
+fn idb_holder_close_for_dir(dpath : String) -> Unit {
+  if g_idb_holder.dir == dpath {
+    idb_holder_close_current()
+  }
+}
+
+pub fn idb_holder_file_for(dir : String) -> String {
+  if dir == "" { return "" }
+  if g_idb_holder.dir == st_normalize_dir(dir) { g_idb_holder.file } else { "" }
+}
+
+fn ensure_holder_file(profile_dir : String) -> Result[String, IdbRpcErr] {
+  let dpath = st_normalize_dir(profile_dir)
+  if g_idb_holder.handle > 0L && g_idb_holder.dir == dpath && g_idb_holder.file != "" {
+    return Result::Ok(g_idb_holder.file)
+  }
+  if g_idb_holder.handle > 0L || g_idb_holder.file != "" {
+    idb_holder_close_current()
+  }
+  let pid = unsafe { c_idb_getpid() }
+  let rnd = unsafe { c_idb_rand64() }
+  let path = dpath + "/.idb-holder-" + pid.to_string() + "-" + rnd.to_string() + ".lock"
+  let h = idb_lock_try_open(path)
+  if h <= 0L {
+    return Result::Err(IdbRpcErr::Dom("UnknownError", "could not acquire process lock file"))
+  }
+  g_idb_holder.dir = dpath
+  g_idb_holder.file = path
+  g_idb_holder.handle = h
+  Result::Ok(path)
+}
+
+pub fn idb_mem_usage_bytes(part : String, origin : String) -> Int64 {
+  let db = match g_idb_mem.db {
+    Option::Some(d) => d
+    Option::None => return 0L
+  }
+  let p = if part == "" { "default" } else { part }
+  if db.exec("BEGIN;") is Result::Err(_) {
+    return 0L
+  }
+  let kv = st_sum_val_blob(db, "idb_kv", p, origin)
+  let recs = st_sum_val_blob(db, "idb_records", p, origin)
+  if db.exec("COMMIT;") is Result::Err(_) {
+    let _ = db.exec("ROLLBACK;")
+    return 0L
+  }
+  match (kv, recs) {
+    (Result::Ok(a), Result::Ok(b)) => a + b
+    _ => 0L
+  }
+}
+
+enum IdbRpcErr {
+  Dom(String, String)
+}
+
+fn idb_err_from_sql(e : sqlite::SqliteError) -> IdbRpcErr {
+  let base = e.code & 0xFF
+  if base == sqlite::SQLITE_CONSTRAINT {
+    IdbRpcErr::Dom("ConstraintError", e.message)
+  } else {
+    IdbRpcErr::Dom("UnknownError", e.message)
+  }
+}
+
+fn idb_err_json(name : String, msg : String) -> String {
+  "{\"ok\":false,\"name\":" + fvjson::quote(name) + ",\"message\":" + fvjson::quote(msg) + "}"
+}
+
+fn idb_rpc_err_json(err : IdbRpcErr) -> String {
+  match err {
+    IdbRpcErr::Dom(n, m) => idb_err_json(n, m)
+  }
+}
+
+fn col_text(st : sqlite::Stmt, idx : Int) -> Result[String, IdbRpcErr] {
+  match st.column_text(idx) {
+    Result::Ok(v) => Result::Ok(v)
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+}
+
+fn col_blob(st : sqlite::Stmt, idx : Int) -> Result[Bytes, IdbRpcErr] {
+  match st.column_blob(idx) {
+    Result::Ok(v) => Result::Ok(v)
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+}
+
+fn col_i64(st : sqlite::Stmt, idx : Int) -> Result[Int64, IdbRpcErr] {
+  match st.column_int64(idx) {
+    Result::Ok(v) => Result::Ok(v)
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+}
+
+fn with_read_tx(db : sqlite::Db, f : (sqlite::Db) -> Result[String, IdbRpcErr]) -> Result[String, IdbRpcErr] {
+  match db.exec("BEGIN;") {
+    Result::Ok(_) => ()
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  let res = f(db)
+  match res {
+    Result::Ok(out) => match db.exec("COMMIT;") {
+      Result::Ok(_) => Result::Ok(out)
+      Result::Err(e) => {
+        let _ = db.exec("ROLLBACK;")
+        Result::Err(idb_err_from_sql(e))
+      }
+    }
+    Result::Err(err) => {
+      let _ = db.exec("ROLLBACK;")
+      Result::Err(err)
+    }
+  }
+}
+
+fn idb_hex_digit(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else {
+    -1
+  }
+}
+
+fn idb_hex_decode(s : String) -> Result[Bytes, IdbRpcErr] {
+  let n = s.length()
+  if (n & 1) != 0 {
+    return Result::Err(IdbRpcErr::Dom("DataError", "odd hex key length"))
+  }
+  let out = Bytes::new(n >> 1)
+  let mut i = 0
+  while i < n {
+    let hi = idb_hex_digit(s.code_unit_at(i).to_int())
+    let lo = idb_hex_digit(s.code_unit_at(i + 1).to_int())
+    if hi < 0 || lo < 0 {
+      return Result::Err(IdbRpcErr::Dom("DataError", "invalid hex key byte"))
+    }
+    out[i >> 1] = ((hi << 4) | lo).to_byte()
+    i = i + 2
+  }
+  Result::Ok(out)
+}
+
+fn idb_hex_encode(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int() & 0xFF
+    let hi = (v >> 4) & 15
+    let lo = v & 15
+    sb.write_substring(digits, hi, hi + 1)
+    sb.write_substring(digits, lo, lo + 1)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+enum SqlParam {
+  Text(String)
+  Blob(Bytes)
+  Int(Int64)
+}
+
+fn bind_params(st : sqlite::Stmt, params : Array[SqlParam]) -> Result[Unit, IdbRpcErr] {
+  let mut i = 0
+  while i < params.length() {
+    let idx = i + 1
+    let r = match params[i] {
+      SqlParam::Text(t) => st.bind_text(idx, t)
+      SqlParam::Blob(b) => st.bind_blob(idx, b)
+      SqlParam::Int(v) => st.bind_int64(idx, v)
+    }
+    match r {
+      Result::Ok(_) => ()
+      Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+    }
+    i = i + 1
+  }
+  Result::Ok(())
+}
+
+fn exec_params(db : sqlite::Db, sql : String, params : Array[SqlParam]) -> Result[Unit, IdbRpcErr] {
+  let st = match db.prepare(sql) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+  let res = match st.step() {
+    Result::Ok(_) => Result::Ok(())
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+  let _ = st.finalize()
+  res
+}
+
+fn row_exists(db : sqlite::Db, sql : String, params : Array[SqlParam]) -> Result[Bool, IdbRpcErr] {
+  let st = match db.prepare(sql) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+  let res = match st.step() {
+    Result::Ok(sqlite::StepResult::Row) => Result::Ok(true)
+    Result::Ok(sqlite::StepResult::Done) => Result::Ok(false)
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+  let _ = st.finalize()
+  res
+}
+
+fn query_one_i64(db : sqlite::Db, sql : String, params : Array[SqlParam]) -> Result[Option[Int64], IdbRpcErr] {
+  let st = match db.prepare(sql) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+  let res = match st.step() {
+    Result::Ok(sqlite::StepResult::Row) => match col_i64(st, 0) {
+      Result::Ok(v) => Result::Ok(Option::Some(v))
+      Result::Err(e) => Result::Err(e)
+    }
+    Result::Ok(sqlite::StepResult::Done) => Result::Ok(Option::None)
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+  let _ = st.finalize()
+  res
+}
+
+fn query_one_blob(db : sqlite::Db, sql : String, params : Array[SqlParam]) -> Result[Option[Bytes], IdbRpcErr] {
+  let st = match db.prepare(sql) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+  let res = match st.step() {
+    Result::Ok(sqlite::StepResult::Row) => match col_blob(st, 0) {
+      Result::Ok(b) => Result::Ok(Option::Some(b))
+      Result::Err(e) => Result::Err(e)
+    }
+    Result::Ok(sqlite::StepResult::Done) => Result::Ok(Option::None)
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+  let _ = st.finalize()
+  res
+}
+
+fn query_db_ver_gen(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  db_name : String,
+) -> Result[(Int64, Int64), IdbRpcErr] {
+  let st = match db.prepare(
+    "SELECT version, db_gen FROM idb_databases WHERE partition_key=?1 AND origin=?2 AND db_name=?3 LIMIT 1;",
+  ) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name)]) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+  let res : Result[(Int64, Int64), IdbRpcErr] = match st.step() {
+    Result::Ok(sqlite::StepResult::Row) => match (col_i64(st, 0), col_i64(st, 1)) {
+      (Result::Ok(v), Result::Ok(g)) => Result::Ok((v, g))
+      (Result::Err(e), _) => Result::Err(e)
+      (_, Result::Err(e)) => Result::Err(e)
+    }
+    Result::Ok(sqlite::StepResult::Done) => Result::Ok((0L, 0L))
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+  let _ = st.finalize()
+  res
+}
+
+fn query_stores_json(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  db_name : String,
+) -> Result[String, IdbRpcErr] {
+  let st = match db.prepare(
+    "SELECT store_name, key_path_json, auto_increment, seq, indexes_json " +
+    "FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 ORDER BY store_name ASC;",
+  ) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name)]) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+  let sb = StringBuilder::new()
+  sb.write_char('[')
+  let mut first = true
+  while true {
+    match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => {
+        let sname = match col_text(st, 0) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        let kp = match col_text(st, 1) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        let ai = match col_i64(st, 2) {
+          Result::Ok(v) => v != 0L
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        let seq = match col_i64(st, 3) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        let ix = match col_text(st, 4) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        if !first {
+          sb.write_char(',')
+        }
+        first = false
+        sb.write_string("{\"name\":")
+        sb.write_string(fvjson::quote(sname))
+        sb.write_string(",\"keyPathJson\":")
+        sb.write_string(fvjson::quote(kp))
+        sb.write_string(",\"autoIncrement\":")
+        sb.write_string(if ai { "true" } else { "false" })
+        sb.write_string(",\"seq\":")
+        sb.write_string(seq.to_string())
+        sb.write_string(",\"indexesJson\":")
+        sb.write_string(fvjson::quote(ix))
+        sb.write_char('}')
+      }
+      Result::Ok(sqlite::StepResult::Done) => break
+      Result::Err(e) => {
+        let _ = st.finalize()
+        return Result::Err(idb_err_from_sql(e))
+      }
+    }
+  }
+  let _ = st.finalize()
+  sb.write_char(']')
+  Result::Ok(sb.to_string())
+}
+
+fn alloc_db_gen(tx : sqlite::Db) -> Result[Int64, IdbRpcErr] {
+  match query_one_i64(tx, "SELECT val FROM idb_seq WHERE k='db_gen' LIMIT 1;", [])? {
+    Option::Some(v) => {
+      let nv = v + 1L
+      exec_params(tx, "UPDATE idb_seq SET val=?1 WHERE k='db_gen';", [SqlParam::Int(nv)])?
+      Result::Ok(nv)
+    }
+    Option::None => {
+      let mx = query_one_i64(tx, "SELECT COALESCE(MAX(db_gen), 0) FROM idb_databases;", [])?.unwrap_or(0L)
+      let nv = if mx < 1L { 2L } else { mx + 1L }
+      exec_params(tx, "INSERT INTO idb_seq (k, val) VALUES ('db_gen', ?1);", [SqlParam::Int(nv)])?
+      Result::Ok(nv)
+    }
+  }
+}
+
+fn cleanup_stale_locks(
+  tx : sqlite::Db,
+  is_disk : Bool,
+  my_holder : String,
+  part : String,
+  origin : String,
+  db_name : String,
+  now_ms : Int64,
+) -> Result[Unit, IdbRpcErr] {
+  exec_params(
+    tx,
+    "DELETE FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND expires_at<=?4;",
+    [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Int(now_ms)],
+  )?
+  if !is_disk {
+    return Result::Ok(())
+  }
+  let st = match tx.prepare(
+    "SELECT DISTINCT holder_file FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND holder_file!='';",
+  ) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name)]) {
+    Result::Ok(_) => ()
+    Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+  }
+  let dead_holders : Array[String] = []
+  while true {
+    match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => {
+        let hf = match col_text(st, 0) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        if hf != "" && hf != my_holder && idb_lock_probe_dead(hf) {
+          dead_holders.push(hf)
+        }
+      }
+      Result::Ok(sqlite::StepResult::Done) => break
+      Result::Err(e) => {
+        let _ = st.finalize()
+        return Result::Err(idb_err_from_sql(e))
+      }
+    }
+  }
+  let _ = st.finalize()
+  for hf in dead_holders {
+    exec_params(tx, "DELETE FROM idb_tx_locks WHERE holder_file=?1;", [SqlParam::Text(hf)])?
+    let _ = idb_unlink_file(hf)
+  }
+  Result::Ok(())
+}
+
+fn has_live_versionchange_lock(
+  tx : sqlite::Db,
+  is_disk : Bool,
+  my_holder : String,
+  part : String,
+  origin : String,
+  db_name : String,
+  now_ms : Int64,
+) -> Result[Bool, IdbRpcErr] {
+  let st = match tx.prepare(
+    "SELECT holder_file FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND mode='versionchange' AND expires_at>?4;",
+  ) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Int(now_ms)]) {
+    Result::Ok(_) => ()
+    Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+  }
+  let mut busy = false
+  while true {
+    match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => {
+        let hf = match col_text(st, 0) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        if !is_disk || hf == "" || hf == my_holder || !idb_lock_probe_dead(hf) {
+          busy = true
+          break
+        }
+      }
+      Result::Ok(sqlite::StepResult::Done) => break
+      Result::Err(e) => {
+        let _ = st.finalize()
+        return Result::Err(idb_err_from_sql(e))
+      }
+    }
+  }
+  let _ = st.finalize()
+  Result::Ok(busy)
+}
+
+fn lock_holder_blocks(
+  tx : sqlite::Db,
+  is_disk : Bool,
+  my_holder : String,
+  part : String,
+  origin : String,
+  db_name : String,
+  owner_id : String,
+  mode : String,
+  now_ms : Int64,
+) -> Result[Bool, IdbRpcErr] {
+  cleanup_stale_locks(tx, is_disk, my_holder, part, origin, db_name, now_ms)?
+  // Readers yield to active writers AND queued `write_wait` intentions (prevents writer starvation).
+  // Writers ignore other `write_wait` rows so two waiting writers never deadlock each other.
+  let sql = if mode == "readonly" {
+    "SELECT 1 FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND owner_id!=?4 AND mode!='readonly' LIMIT 1;"
+  } else {
+    "SELECT 1 FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND owner_id!=?4 AND mode!='write_wait' LIMIT 1;"
+  }
+  row_exists(
+    tx,
+    sql,
+    [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(owner_id)],
+  )
+}
+
+fn lock_owned_by(
+  tx : sqlite::Db,
+  part : String,
+  origin : String,
+  db_name : String,
+  owner_id : String,
+) -> Result[Bool, IdbRpcErr] {
+  if owner_id == "" {
+    return Result::Ok(false)
+  }
+  row_exists(
+    tx,
+    "SELECT 1 FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND owner_id=?4 AND mode!='write_wait' LIMIT 1;",
+    [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(owner_id)],
+  )
+}
+
+fn query_record_by_pk(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  db_name : String,
+  store_name : String,
+  pk : Bytes,
+  with_value : Bool,
+) -> Result[Option[(String, String)], IdbRpcErr] {
+  let sql = if with_value {
+    "SELECT key_json, val_blob FROM idb_records WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 AND key_enc=?5 LIMIT 1;"
+  } else {
+    "SELECT key_json FROM idb_records WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 AND key_enc=?5 LIMIT 1;"
+  }
+  let st = match db.prepare(sql) {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  let params : Array[SqlParam] = [
+    SqlParam::Text(part),
+    SqlParam::Text(origin),
+    SqlParam::Text(db_name),
+    SqlParam::Text(store_name),
+    SqlParam::Blob(pk),
+  ]
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+  let res = match st.step() {
+    Result::Ok(sqlite::StepResult::Row) => {
+      let kj = match col_text(st, 0) {
+        Result::Ok(t) => t
+        Result::Err(e) => {
+          let _ = st.finalize()
+          return Result::Err(e)
+        }
+      }
+      if with_value {
+        match col_blob(st, 1) {
+          Result::Ok(vb) => Result::Ok(Option::Some((kj, vb.to_string())))
+          Result::Err(e) => Result::Err(e)
+        }
+      } else {
+        Result::Ok(Option::Some((kj, "")))
+      }
+    }
+    Result::Ok(sqlite::StepResult::Done) => Result::Ok(Option::None)
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+  let _ = st.finalize()
+  res
+}
+
+fn idb_is_opaque_origin(origin : String) -> Bool {
+  origin.starts_with("__opaque__")
+}
+
+fn idb_open_target_db(profile_dir : String, origin : String) -> Result[(sqlite::Db, Bool), IdbRpcErr] {
+  if profile_dir == "" || !storage_sqlite_available() || idb_is_opaque_origin(origin) {
+    match ensure_idb_mem_db() {
+      Result::Ok(d) => Result::Ok((d, false))
+      Result::Err(msg) => Result::Err(IdbRpcErr::Dom("UnknownError", msg))
+    }
+  } else {
+    match ensure_db_err(profile_dir) {
+      Result::Ok(d) => Result::Ok((d, true))
+      Result::Err(msg) => Result::Err(IdbRpcErr::Dom("UnknownError", msg))
+    }
+  }
+}
+
+fn check_legacy_migration(
+  db : sqlite::Db,
+  is_disk : Bool,
+  profile_dir : String,
+  part : String,
+  origin : String,
+) -> Result[Option[String], IdbRpcErr] {
+  let migrated = row_exists(
+    db,
+    "SELECT 1 FROM idb_migrations WHERE partition_key=?1 AND origin=?2 LIMIT 1;",
+    [SqlParam::Text(part), SqlParam::Text(origin)],
+  )?
+  if migrated {
+    return Result::Ok(Option::None)
+  }
+  match query_one_blob(
+    db,
+    "SELECT val_blob FROM idb_kv WHERE partition_key=?1 AND origin=?2 AND store_key='__snapshot__' LIMIT 1;",
+    [SqlParam::Text(part), SqlParam::Text(origin)],
+  )? {
+    Option::Some(b) => return Result::Ok(Option::Some(b.to_string()))
+    Option::None => ()
+  }
+  if is_disk && part == "default" && profile_dir != "" {
+    match storage_world() {
+      Option::Some(w) => {
+        let path = st_normalize_dir(profile_dir) + "/idb/" + sha256_hex(origin) + ".json"
+        match fs::read_to_string(w, path) {
+          Result::Ok(txt) => return Result::Ok(Option::Some(txt))
+          Result::Err(e) => if ioerr::is_not_found(e) {
+            ()
+          } else {
+            return Result::Err(IdbRpcErr::Dom("UnknownError", e.to_string()))
+          }
+        }
+      }
+      Option::None => ()
+    }
+  }
+  Result::Ok(Option::None)
+}
+
+fn needs_migration_json(raw : String) -> String {
+  "{\"ok\":true,\"needsMigration\":true,\"legacy\":" + fvjson::quote(raw) + "}"
+}
+
+fn val_opt_nonempty_str(v : fvjson::Val, key : String) -> Option[String] {
+  match v.get(key) {
+    fvjson::Val::Str(s) if s != "" => Option::Some(s)
+    _ => Option::None
+  }
+}
+
+fn req_str_exact(v : fvjson::Val, key : String) -> Result[String, IdbRpcErr] {
+  match v.get(key) {
+    fvjson::Val::Str(s) => Result::Ok(s)
+    _ => Result::Err(IdbRpcErr::Dom("DataError", "missing string field: " + key))
+  }
+}
+
+fn append_range_conds(
+  sb : StringBuilder,
+  params : Array[SqlParam],
+  col : String,
+  req : fvjson::Val,
+) -> Result[Unit, IdbRpcErr] {
+  match val_opt_nonempty_str(req, "lowerHex") {
+    Option::Some(hx) => {
+      let b = idb_hex_decode(hx)?
+      let op = if req.bool("lowerOpen") { ">" } else { ">=" }
+      sb.write_string(" AND " + col + " " + op + " ?")
+      params.push(SqlParam::Blob(b))
+    }
+    Option::None => ()
+  }
+  match val_opt_nonempty_str(req, "upperHex") {
+    Option::Some(hx) => {
+      let b = idb_hex_decode(hx)?
+      let op = if req.bool("upperOpen") { "<" } else { "<=" }
+      sb.write_string(" AND " + col + " " + op + " ?")
+      params.push(SqlParam::Blob(b))
+    }
+    Option::None => ()
+  }
+  Result::Ok(())
+}
+
+fn idb_sql_databases(
+  db : sqlite::Db,
+  is_disk : Bool,
+  profile_dir : String,
+  part : String,
+  origin : String,
+) -> Result[String, IdbRpcErr] {
+  with_read_tx(db, fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+    match check_legacy_migration(tx, is_disk, profile_dir, part, origin)? {
+      Option::Some(raw) => return Result::Ok(needs_migration_json(raw))
+      Option::None => ()
+    }
+    let st = match tx.prepare("SELECT db_name, version FROM idb_databases WHERE partition_key=?1 AND origin=?2 ORDER BY db_name ASC;") {
+      Result::Ok(s) => s
+      Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+    }
+    match bind_params(st, [SqlParam::Text(part), SqlParam::Text(origin)]) {
+      Result::Ok(_) => ()
+      Result::Err(e) => {
+        let _ = st.finalize()
+        return Result::Err(e)
+      }
+    }
+    let sb = StringBuilder::new()
+    sb.write_string("{\"ok\":true,\"databases\":[")
+    let mut first = true
+    while true {
+      match st.step() {
+        Result::Ok(sqlite::StepResult::Row) => {
+          let name = match col_text(st, 0) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          let ver = match col_i64(st, 1) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          if !first {
+            sb.write_char(',')
+          }
+          first = false
+          sb.write_string("{\"name\":")
+          sb.write_string(fvjson::quote(name))
+          sb.write_string(",\"version\":")
+          sb.write_string(ver.to_string())
+          sb.write_char('}')
+        }
+        Result::Ok(sqlite::StepResult::Done) => break
+        Result::Err(e) => {
+          let _ = st.finalize()
+          return Result::Err(idb_err_from_sql(e))
+        }
+      }
+    }
+    let _ = st.finalize()
+    sb.write_string("]}")
+    Result::Ok(sb.to_string())
+  })
+}
+
+fn idb_sql_open_meta(
+  db : sqlite::Db,
+  is_disk : Bool,
+  profile_dir : String,
+  part : String,
+  origin : String,
+  req : fvjson::Val,
+) -> Result[String, IdbRpcErr] {
+  let db_name = req_str_exact(req, "db")?
+  let skip_mig = req.bool("skipMigration")
+  let my_holder = if is_disk { idb_holder_file_for(profile_dir) } else { "" }
+  let now_ms = storage_now_ms()
+  with_read_tx(db, fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+    if !skip_mig {
+      match check_legacy_migration(tx, is_disk, profile_dir, part, origin)? {
+        Option::Some(raw) => return Result::Ok(needs_migration_json(raw))
+        Option::None => ()
+      }
+    }
+    if has_live_versionchange_lock(tx, is_disk, my_holder, part, origin, db_name, now_ms)? {
+      idb_mark_lock_wait()
+      return Result::Ok("{\"ok\":true,\"busy\":true}")
+    }
+    idb_clear_lock_wait()
+    let (ver, gen) = query_db_ver_gen(tx, part, origin, db_name)?
+    if ver <= 0L {
+      return Result::Ok("{\"ok\":true,\"busy\":false,\"version\":0,\"dbGen\":0,\"stores\":[]}")
+    }
+    let stores_json = query_stores_json(tx, part, origin, db_name)?
+    Result::Ok("{\"ok\":true,\"busy\":false,\"version\":" + ver.to_string() + ",\"dbGen\":" + gen.to_string() + ",\"stores\":" + stores_json + "}")
+  })
+}
+
+fn idb_sql_migrate(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  req : fvjson::Val,
+) -> Result[String, IdbRpcErr] {
+  let dbs = req.items("dbs")
+  db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+      let already = row_exists(
+        tx,
+        "SELECT 1 FROM idb_migrations WHERE partition_key=?1 AND origin=?2 LIMIT 1;",
+        [SqlParam::Text(part), SqlParam::Text(origin)],
+      )?
+      if already {
+        return Result::Ok("{\"ok\":true,\"alreadyMigrated\":true}")
+      }
+      for db_obj in dbs {
+        let db_name = req_str_exact(db_obj, "name")?
+        let ver = db_obj.int64("version")
+        if ver <= 0L {
+          return Result::Err(IdbRpcErr::Dom("UnknownError", "invalid legacy database version"))
+        }
+        // Never overwrite a database that already exists in per-record tables.
+        let exists = row_exists(
+          tx,
+          "SELECT 1 FROM idb_databases WHERE partition_key=?1 AND origin=?2 AND db_name=?3 LIMIT 1;",
+          [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name)],
+        )?
+        if exists {
+          continue
+        }
+        let gen = alloc_db_gen(tx)?
+        exec_params(
+          tx,
+          "INSERT OR IGNORE INTO idb_databases (partition_key, origin, db_name, version, db_gen) VALUES (?1, ?2, ?3, ?4, ?5);",
+          [
+            SqlParam::Text(part),
+            SqlParam::Text(origin),
+            SqlParam::Text(db_name),
+            SqlParam::Int(ver),
+            SqlParam::Int(gen),
+          ],
+        )?
+        for st_obj in db_obj.items("stores") {
+          let sname = req_str_exact(st_obj, "name")?
+          let kp_json = req_str_exact(st_obj, "keyPathJson")?
+          let ai : Int64 = if st_obj.bool("autoIncrement") { 1L } else { 0L }
+          let seq_raw = st_obj.int64("seq")
+          let seq = if seq_raw < 0L { 0L } else if seq_raw > k_max_idb_seq { k_max_idb_seq } else { seq_raw }
+          let ix_json = req_str_exact(st_obj, "indexesJson")?
+          exec_params(
+            tx,
+            "INSERT OR IGNORE INTO idb_stores (partition_key, origin, db_name, store_name, key_path_json, auto_increment, seq, indexes_json) " +
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            [
+              SqlParam::Text(part),
+              SqlParam::Text(origin),
+              SqlParam::Text(db_name),
+              SqlParam::Text(sname),
+              SqlParam::Text(kp_json),
+              SqlParam::Int(ai),
+              SqlParam::Int(seq),
+              SqlParam::Text(ix_json),
+            ],
+          )?
+          for rec in st_obj.items("rows") {
+            let k_bytes = idb_hex_decode(req_str_exact(rec, "keyHex")?)?
+            let k_json = req_str_exact(rec, "keyJson")?
+            let v_bytes = req_str_exact(rec, "value")?.to_bytes()
+            exec_params(
+              tx,
+              "INSERT OR IGNORE INTO idb_records (partition_key, origin, db_name, store_name, key_enc, key_json, val_blob) " +
+              "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+              [
+                SqlParam::Text(part),
+                SqlParam::Text(origin),
+                SqlParam::Text(db_name),
+                SqlParam::Text(sname),
+                SqlParam::Blob(k_bytes),
+                SqlParam::Text(k_json),
+                SqlParam::Blob(v_bytes),
+              ],
+            )?
+          }
+          for ie in st_obj.items("indexEntries") {
+            let ix_name = req_str_exact(ie, "index")?
+            let ik_bytes = idb_hex_decode(req_str_exact(ie, "indexKeyHex")?)?
+            let pk_bytes = idb_hex_decode(req_str_exact(ie, "pkHex")?)?
+            exec_params(
+              tx,
+              "INSERT OR IGNORE INTO idb_index_entries (partition_key, origin, db_name, store_name, index_name, index_key_enc, primary_key_enc) " +
+              "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+              [
+                SqlParam::Text(part),
+                SqlParam::Text(origin),
+                SqlParam::Text(db_name),
+                SqlParam::Text(sname),
+                SqlParam::Text(ix_name),
+                SqlParam::Blob(ik_bytes),
+                SqlParam::Blob(pk_bytes),
+              ],
+            )?
+          }
+        }
+      }
+      let remaining = match req.get("remainingLegacy") {
+        fvjson::Val::Str(s) => s
+        _ => ""
+      }
+      if remaining != "" {
+        exec_params(
+          tx,
+          "INSERT INTO idb_kv (partition_key, origin, store_key, val_blob, updated_at) " +
+          "VALUES (?1, ?2, '__snapshot__', ?3, ?4) " +
+          "ON CONFLICT(partition_key, origin, store_key) DO UPDATE SET " +
+          "val_blob=excluded.val_blob, updated_at=excluded.updated_at;",
+          [
+            SqlParam::Text(part),
+            SqlParam::Text(origin),
+            SqlParam::Blob(remaining.to_bytes()),
+            SqlParam::Int(storage_now_unix()),
+          ],
+        )?
+        Result::Ok("{\"ok\":true,\"alreadyMigrated\":false,\"partial\":true}")
+      } else {
+        exec_params(
+          tx,
+          "DELETE FROM idb_kv WHERE partition_key=?1 AND origin=?2 AND store_key='__snapshot__';",
+          [SqlParam::Text(part), SqlParam::Text(origin)],
+        )?
+        exec_params(
+          tx,
+          "INSERT INTO idb_migrations (partition_key, origin, migrated_at) VALUES (?1, ?2, ?3);",
+          [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Int(storage_now_unix())],
+        )?
+        Result::Ok("{\"ok\":true,\"alreadyMigrated\":false}")
+      }
+    },
+    idb_err_from_sql,
+  )
+}
+
+fn idb_sql_acquire_tx(
+  db : sqlite::Db,
+  is_disk : Bool,
+  profile_dir : String,
+  part : String,
+  origin : String,
+  ctx_id : Int,
+  req : fvjson::Val,
+) -> Result[String, IdbRpcErr] {
+  let db_name = req_str_exact(req, "db")?
+  let mode = req.str("mode")
+  if mode != "readonly" && mode != "readwrite" && mode != "versionchange" {
+    return Result::Err(IdbRpcErr::Dom("DataError", "invalid tx mode: " + mode))
+  }
+  let owner_id = req_str_exact(req, "ownerId")?
+  if owner_id == "" {
+    return Result::Err(IdbRpcErr::Dom("DataError", "empty ownerId"))
+  }
+  let my_holder = if is_disk { ensure_holder_file(profile_dir)? } else { "" }
+  let expected_ver = req.int64("expectedVersion")
+  let expected_gen = req.int64("expectedGen")
+  let lease_raw = req.int64("leaseMs")
+  let lease_ms = if lease_raw > 0L { lease_raw } else { k_default_lease_ms }
+  let now_ms = storage_now_ms()
+  let expires_at = now_ms + lease_ms
+  let eff_ctx = if ctx_id >= 0 { ctx_id.to_int64() } else { req.int64("ctxId") }
+  let req_stores = req.items("requiredStores")
+  db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+      if lock_holder_blocks(tx, is_disk, my_holder, part, origin, db_name, owner_id, mode, now_ms)? {
+        if mode != "readonly" {
+          exec_params(
+            tx,
+            "INSERT INTO idb_tx_locks (partition_key, origin, db_name, owner_id, mode, holder_file, ctx_id, expires_at) " +
+            "VALUES (?1, ?2, ?3, ?4, 'write_wait', ?5, ?6, ?7) " +
+            "ON CONFLICT(partition_key, origin, db_name, owner_id) DO UPDATE SET " +
+            "mode='write_wait', holder_file=excluded.holder_file, ctx_id=excluded.ctx_id, expires_at=excluded.expires_at;",
+            [
+              SqlParam::Text(part),
+              SqlParam::Text(origin),
+              SqlParam::Text(db_name),
+              SqlParam::Text(owner_id),
+              SqlParam::Text(my_holder),
+              SqlParam::Int(eff_ctx),
+              SqlParam::Int(now_ms + k_write_wait_ttl_ms),
+            ],
+          )?
+        }
+        idb_mark_lock_wait()
+        return Result::Ok("{\"ok\":true,\"acquired\":false}")
+      }
+      let (cur_ver, cur_gen) = query_db_ver_gen(tx, part, origin, db_name)?
+      if mode == "versionchange" {
+        if cur_ver != expected_ver || (expected_ver > 0L && expected_gen > 0L && cur_gen != expected_gen) {
+          idb_clear_lock_wait()
+          return Result::Err(IdbRpcErr::Dom("VersionError", "database version changed concurrently"))
+        }
+      } else {
+        if cur_ver <= 0L || cur_ver != expected_ver || (expected_gen > 0L && cur_gen != expected_gen) {
+          idb_clear_lock_wait()
+          return Result::Err(IdbRpcErr::Dom("AbortError", "database version or generation changed"))
+        }
+        for sv in req_stores {
+          let sname = match sv {
+            fvjson::Val::Str(s) => s
+            _ => continue
+          }
+          let exists = row_exists(
+            tx,
+            "SELECT 1 FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 LIMIT 1;",
+            [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname)],
+          )?
+          if !exists {
+            idb_clear_lock_wait()
+            return Result::Err(IdbRpcErr::Dom("NotFoundError", "no store " + sname))
+          }
+        }
+      }
+      exec_params(
+        tx,
+        "INSERT INTO idb_tx_locks (partition_key, origin, db_name, owner_id, mode, holder_file, ctx_id, expires_at) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) " +
+        "ON CONFLICT(partition_key, origin, db_name, owner_id) DO UPDATE SET " +
+        "mode=excluded.mode, holder_file=excluded.holder_file, ctx_id=excluded.ctx_id, expires_at=excluded.expires_at;",
+        [
+          SqlParam::Text(part),
+          SqlParam::Text(origin),
+          SqlParam::Text(db_name),
+          SqlParam::Text(owner_id),
+          SqlParam::Text(mode),
+          SqlParam::Text(my_holder),
+          SqlParam::Int(eff_ctx),
+          SqlParam::Int(expires_at),
+        ],
+      )?
+      idb_clear_lock_wait()
+      let stores_json = query_stores_json(tx, part, origin, db_name)?
+      Result::Ok(
+        "{\"ok\":true,\"acquired\":true,\"version\":" + cur_ver.to_string() +
+        ",\"dbGen\":" + cur_gen.to_string() +
+        ",\"stores\":" + stores_json + "}",
+      )
+    },
+    idb_err_from_sql,
+  )
+}
+
+fn idb_sql_renew_tx(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  req : fvjson::Val,
+) -> Result[String, IdbRpcErr] {
+  let db_name = req_str_exact(req, "db")?
+  let owner_id = req_str_exact(req, "ownerId")?
+  let lease_raw = req.int64("leaseMs")
+  let lease_ms = if lease_raw > 0L { lease_raw } else { k_default_lease_ms }
+  let expires_at = storage_now_ms() + lease_ms
+  db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+      exec_params(
+        tx,
+        "UPDATE idb_tx_locks SET expires_at=?1 WHERE partition_key=?2 AND origin=?3 AND db_name=?4 AND owner_id=?5;",
+        [
+          SqlParam::Int(expires_at),
+          SqlParam::Text(part),
+          SqlParam::Text(origin),
+          SqlParam::Text(db_name),
+          SqlParam::Text(owner_id),
+        ],
+      )?
+      Result::Ok("{\"ok\":true}")
+    },
+    idb_err_from_sql,
+  )
+}
+
+fn idb_sql_release_tx(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  req : fvjson::Val,
+) -> Result[String, IdbRpcErr] {
+  let db_name = req_str_exact(req, "db")?
+  let owner_id = req_str_exact(req, "ownerId")?
+  db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+      exec_params(
+        tx,
+        "DELETE FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND owner_id=?4;",
+        [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(owner_id)],
+      )?
+      Result::Ok("{\"ok\":true}")
+    },
+    idb_err_from_sql,
+  )
+}
+
+fn idb_sql_delete_db(
+  db : sqlite::Db,
+  is_disk : Bool,
+  profile_dir : String,
+  part : String,
+  origin : String,
+  req : fvjson::Val,
+) -> Result[String, IdbRpcErr] {
+  let db_name = req_str_exact(req, "db")?
+  let skip_mig = req.bool("skipMigration")
+  let my_holder = if is_disk { idb_holder_file_for(profile_dir) } else { "" }
+  let now_ms = storage_now_ms()
+  db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+      if !skip_mig {
+        match check_legacy_migration(tx, is_disk, profile_dir, part, origin)? {
+          Option::Some(raw) => return Result::Ok(needs_migration_json(raw))
+          Option::None => ()
+        }
+      }
+      if lock_holder_blocks(tx, is_disk, my_holder, part, origin, db_name, "", "versionchange", now_ms)? {
+        idb_mark_lock_wait()
+        return Result::Ok("{\"ok\":true,\"busy\":true}")
+      }
+      let (old, _) = query_db_ver_gen(tx, part, origin, db_name)?
+      let p : Array[SqlParam] = [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name)]
+      exec_params(tx, "DELETE FROM idb_index_entries WHERE partition_key=?1 AND origin=?2 AND db_name=?3;", p)?
+      exec_params(tx, "DELETE FROM idb_records WHERE partition_key=?1 AND origin=?2 AND db_name=?3;", p)?
+      exec_params(tx, "DELETE FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3;", p)?
+      exec_params(tx, "DELETE FROM idb_databases WHERE partition_key=?1 AND origin=?2 AND db_name=?3;", p)?
+      exec_params(tx, "DELETE FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3;", p)?
+      idb_clear_lock_wait()
+      Result::Ok("{\"ok\":true,\"busy\":false,\"oldVersion\":" + old.to_string() + "}")
+    },
+    idb_err_from_sql,
+  )
+}
+
+fn idb_sql_query_store(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  db_name : String,
+  store_name : String,
+  qop : String,
+  req : fvjson::Val,
+  dir : String,
+  limit : Int64,
+  with_value : Bool,
+) -> Result[String, IdbRpcErr] {
+  let desc = dir == "prev" || dir == "prevunique"
+  let sb_where = StringBuilder::new()
+  let params : Array[SqlParam] = [
+    SqlParam::Text(part),
+    SqlParam::Text(origin),
+    SqlParam::Text(db_name),
+    SqlParam::Text(store_name),
+  ]
+  sb_where.write_string("WHERE partition_key=? AND origin=? AND db_name=? AND store_name=?")
+  append_range_conds(sb_where, params, "key_enc", req)?
+  match val_opt_nonempty_str(req, "seekKeyHex") {
+    Option::Some(hx) => {
+      let sk = idb_hex_decode(hx)?
+      let op = if desc { "<=" } else { ">=" }
+      sb_where.write_string(" AND key_enc " + op + " ?")
+      params.push(SqlParam::Blob(sk))
+    }
+    Option::None => ()
+  }
+  match val_opt_nonempty_str(req, "afterKeyHex") {
+    Option::Some(hx) => {
+      let ak = idb_hex_decode(hx)?
+      let op = if desc { "<" } else { ">" }
+      sb_where.write_string(" AND key_enc " + op + " ?")
+      params.push(SqlParam::Blob(ak))
+    }
+    Option::None => ()
+  }
+  let where_sql = sb_where.to_string()
+  let order_sql = if desc { " ORDER BY key_enc DESC" } else { " ORDER BY key_enc ASC" }
+
+  if qop == "count" {
+    let n = query_one_i64(db, "SELECT COUNT(*) FROM idb_records " + where_sql + ";", params)?.unwrap_or(0L)
+    return Result::Ok("{\"ok\":true,\"count\":" + n.to_string() + "}")
+  }
+
+  let sql_lim = if qop == "get" || qop == "getKey" {
+    " LIMIT 1"
+  } else if limit > 0L {
+    params.push(SqlParam::Int(limit))
+    " LIMIT ?"
+  } else {
+    ""
+  }
+
+  let sel_cols = if qop == "get" || qop == "getAll" {
+    "val_blob"
+  } else if qop == "getKey" || qop == "getAllKeys" {
+    "key_json"
+  } else if with_value {
+    "key_enc, key_json, val_blob"
+  } else {
+    "key_enc, key_json"
+  }
+
+  let st = match db.prepare("SELECT " + sel_cols + " FROM idb_records " + where_sql + order_sql + sql_lim + ";") {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+
+  if qop == "get" {
+    let res = match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => match col_blob(st, 0) {
+        Result::Ok(b) => Result::Ok("{\"ok\":true,\"found\":true,\"value\":" + fvjson::quote(b.to_string()) + "}")
+        Result::Err(e) => Result::Err(e)
+      }
+      Result::Ok(sqlite::StepResult::Done) => Result::Ok("{\"ok\":true,\"found\":false}")
+      Result::Err(e) => Result::Err(idb_err_from_sql(e))
+    }
+    let _ = st.finalize()
+    return res
+  }
+
+  if qop == "getKey" {
+    let res = match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => match col_text(st, 0) {
+        Result::Ok(t) => Result::Ok("{\"ok\":true,\"found\":true,\"keyJson\":" + fvjson::quote(t) + "}")
+        Result::Err(e) => Result::Err(e)
+      }
+      Result::Ok(sqlite::StepResult::Done) => Result::Ok("{\"ok\":true,\"found\":false}")
+      Result::Err(e) => Result::Err(idb_err_from_sql(e))
+    }
+    let _ = st.finalize()
+    return res
+  }
+
+  if qop == "getAll" {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"ok\":true,\"values\":[")
+    let mut first = true
+    while true {
+      match st.step() {
+        Result::Ok(sqlite::StepResult::Row) => {
+          let b = match col_blob(st, 0) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          if !first {
+            sb.write_char(',')
+          }
+          first = false
+          sb.write_string(fvjson::quote(b.to_string()))
+        }
+        Result::Ok(sqlite::StepResult::Done) => break
+        Result::Err(e) => {
+          let _ = st.finalize()
+          return Result::Err(idb_err_from_sql(e))
+        }
+      }
+    }
+    let _ = st.finalize()
+    sb.write_string("]}")
+    return Result::Ok(sb.to_string())
+  }
+
+  if qop == "getAllKeys" {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"ok\":true,\"keysJson\":[")
+    let mut first = true
+    while true {
+      match st.step() {
+        Result::Ok(sqlite::StepResult::Row) => {
+          let t = match col_text(st, 0) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          if !first {
+            sb.write_char(',')
+          }
+          first = false
+          sb.write_string(fvjson::quote(t))
+        }
+        Result::Ok(sqlite::StepResult::Done) => break
+        Result::Err(e) => {
+          let _ = st.finalize()
+          return Result::Err(idb_err_from_sql(e))
+        }
+      }
+    }
+    let _ = st.finalize()
+    sb.write_string("]}")
+    return Result::Ok(sb.to_string())
+  }
+
+  let sb = StringBuilder::new()
+  sb.write_string("{\"ok\":true,\"rows\":[")
+  let mut first = true
+  while true {
+    match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => {
+        let kb = match col_blob(st, 0) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        let khx = idb_hex_encode(kb)
+        let kj = match col_text(st, 1) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        if !first {
+          sb.write_char(',')
+        }
+        first = false
+        sb.write_string("{\"keyHex\":")
+        sb.write_string(fvjson::quote(khx))
+        sb.write_string(",\"pkHex\":")
+        sb.write_string(fvjson::quote(khx))
+        sb.write_string(",\"keyJson\":")
+        sb.write_string(fvjson::quote(kj))
+        sb.write_string(",\"pkJson\":")
+        sb.write_string(fvjson::quote(kj))
+        if with_value {
+          let vb = match col_blob(st, 2) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          sb.write_string(",\"value\":")
+          sb.write_string(fvjson::quote(vb.to_string()))
+        }
+        sb.write_char('}')
+      }
+      Result::Ok(sqlite::StepResult::Done) => break
+      Result::Err(e) => {
+        let _ = st.finalize()
+        return Result::Err(idb_err_from_sql(e))
+      }
+    }
+  }
+  let _ = st.finalize()
+  sb.write_string("]}")
+  Result::Ok(sb.to_string())
+}
+
+fn idb_sql_query_index(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  db_name : String,
+  store_name : String,
+  index_name : String,
+  qop : String,
+  req : fvjson::Val,
+  dir : String,
+  limit : Int64,
+  with_value : Bool,
+) -> Result[String, IdbRpcErr] {
+  let desc = dir == "prev" || dir == "prevunique"
+  let unique_dir = dir == "nextunique" || dir == "prevunique"
+  let join_sql = " FROM idb_index_entries i INNER JOIN idb_records r " +
+  "ON r.partition_key=i.partition_key AND r.origin=i.origin AND r.db_name=i.db_name AND r.store_name=i.store_name AND r.key_enc=i.primary_key_enc "
+
+  // P0-3A: Split composite (index_key_enc, primary_key_enc) cursor/seek into TWO pure prefix B-tree
+  // range queries instead of SQL OR, eliminating O(N^2) full-index scans on duplicate index keys.
+  let split_seek_k = if !unique_dir && (qop == "cursor" || qop == "getAllEntries") {
+    val_opt_nonempty_str(req, "seekKeyHex")
+  } else {
+    Option::None
+  }
+  let split_seek_pk = if split_seek_k is Option::Some(_) {
+    val_opt_nonempty_str(req, "seekPkHex")
+  } else {
+    Option::None
+  }
+  let split_after_k = if !unique_dir && (qop == "cursor" || qop == "getAllEntries") && split_seek_k is Option::None {
+    val_opt_nonempty_str(req, "afterKeyHex")
+  } else {
+    Option::None
+  }
+  let split_after_pk = if split_after_k is Option::Some(_) {
+    val_opt_nonempty_str(req, "afterPkHex")
+  } else {
+    Option::None
+  }
+  let has_split = (split_seek_k is Option::Some(_) && split_seek_pk is Option::Some(_)) ||
+  (split_after_k is Option::Some(_) && split_after_pk is Option::Some(_))
+  if has_split {
+    let (pivot_k_hex, pivot_pk_hex, pk_op, k_op) = match (split_seek_k, split_seek_pk) {
+      (Option::Some(kh), Option::Some(ph)) => (kh, ph, if desc { "<=" } else { ">=" }, if desc { "<" } else { ">" })
+      _ => match (split_after_k, split_after_pk) {
+        (Option::Some(kh), Option::Some(ph)) => (kh, ph, if desc { "<" } else { ">" }, if desc { "<" } else { ">" })
+        _ => ("", "", ">", ">")
+      }
+    }
+    let pivot_k = idb_hex_decode(pivot_k_hex)?
+    let pivot_pk = idb_hex_decode(pivot_pk_hex)?
+    let sel_cols = if with_value {
+      "i.index_key_enc, i.primary_key_enc, r.key_json, r.val_blob"
+    } else {
+      "i.index_key_enc, i.primary_key_enc, r.key_json"
+    }
+    let base_sb = StringBuilder::new()
+    let base_params : Array[SqlParam] = [
+      SqlParam::Text(part),
+      SqlParam::Text(origin),
+      SqlParam::Text(db_name),
+      SqlParam::Text(store_name),
+      SqlParam::Text(index_name),
+    ]
+    base_sb.write_string("WHERE i.partition_key=? AND i.origin=? AND i.db_name=? AND i.store_name=? AND i.index_name=?")
+    append_range_conds(base_sb, base_params, "i.index_key_enc", req)?
+    let base_where = base_sb.to_string()
+
+    let out_sb = StringBuilder::new()
+    out_sb.write_string("{\"ok\":true,\"rows\":[")
+    let mut first = true
+    let mut got : Int64 = 0L
+
+    // Query 1: same index_key_enc, advancing primary_key_enc
+    let p1 : Array[SqlParam] = []
+    for bp in base_params { p1.push(bp) }
+    p1.push(SqlParam::Blob(pivot_k))
+    p1.push(SqlParam::Blob(pivot_pk))
+    let lim1 = if limit > 0L { p1.push(SqlParam::Int(limit)); " LIMIT ?" } else { "" }
+    let ord1 = if desc { " ORDER BY i.primary_key_enc DESC" } else { " ORDER BY i.primary_key_enc ASC" }
+    let sql1 = "SELECT " + sel_cols + join_sql + base_where + " AND i.index_key_enc = ? AND i.primary_key_enc " + pk_op + " ?" + ord1 + lim1 + ";"
+    let st1 = match db.prepare(sql1) {
+      Result::Ok(s) => s
+      Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+    }
+    match bind_params(st1, p1) {
+      Result::Ok(_) => ()
+      Result::Err(e) => { let _ = st1.finalize(); return Result::Err(e) }
+    }
+    while true {
+      match st1.step() {
+        Result::Ok(sqlite::StepResult::Row) => {
+          let ik = match col_blob(st1, 0) { Result::Ok(v) => v, Result::Err(e) => { let _ = st1.finalize(); return Result::Err(e) } }
+          let pk = match col_blob(st1, 1) { Result::Ok(v) => v, Result::Err(e) => { let _ = st1.finalize(); return Result::Err(e) } }
+          let pk_json = match col_text(st1, 2) { Result::Ok(v) => v, Result::Err(e) => { let _ = st1.finalize(); return Result::Err(e) } }
+          if !first { out_sb.write_char(',') }
+          first = false
+          out_sb.write_string("{\"keyHex\":")
+          out_sb.write_string(fvjson::quote(idb_hex_encode(ik)))
+          out_sb.write_string(",\"pkHex\":")
+          out_sb.write_string(fvjson::quote(idb_hex_encode(pk)))
+          out_sb.write_string(",\"pkJson\":")
+          out_sb.write_string(fvjson::quote(pk_json))
+          if with_value {
+            let vb = match col_blob(st1, 3) { Result::Ok(v) => v, Result::Err(e) => { let _ = st1.finalize(); return Result::Err(e) } }
+            out_sb.write_string(",\"value\":")
+            out_sb.write_string(fvjson::quote(vb.to_string()))
+          }
+          out_sb.write_char('}')
+          got = got + 1L
+        }
+        Result::Ok(sqlite::StepResult::Done) => break
+        Result::Err(e) => { let _ = st1.finalize(); return Result::Err(idb_err_from_sql(e)) }
+      }
+    }
+    let _ = st1.finalize()
+
+    // Query 2: strictly ahead index_key_enc (only if limit not yet reached)
+    if limit <= 0L || got < limit {
+      let p2 : Array[SqlParam] = []
+      for bp in base_params { p2.push(bp) }
+      p2.push(SqlParam::Blob(pivot_k))
+      let lim2 = if limit > 0L { p2.push(SqlParam::Int(limit - got)); " LIMIT ?" } else { "" }
+      let ord2 = if desc { " ORDER BY i.index_key_enc DESC, i.primary_key_enc DESC" } else { " ORDER BY i.index_key_enc ASC, i.primary_key_enc ASC" }
+      let sql2 = "SELECT " + sel_cols + join_sql + base_where + " AND i.index_key_enc " + k_op + " ?" + ord2 + lim2 + ";"
+      let st2 = match db.prepare(sql2) {
+        Result::Ok(s) => s
+        Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+      }
+      match bind_params(st2, p2) {
+        Result::Ok(_) => ()
+        Result::Err(e) => { let _ = st2.finalize(); return Result::Err(e) }
+      }
+      while true {
+        match st2.step() {
+          Result::Ok(sqlite::StepResult::Row) => {
+            let ik = match col_blob(st2, 0) { Result::Ok(v) => v, Result::Err(e) => { let _ = st2.finalize(); return Result::Err(e) } }
+            let pk = match col_blob(st2, 1) { Result::Ok(v) => v, Result::Err(e) => { let _ = st2.finalize(); return Result::Err(e) } }
+            let pk_json = match col_text(st2, 2) { Result::Ok(v) => v, Result::Err(e) => { let _ = st2.finalize(); return Result::Err(e) } }
+            if !first { out_sb.write_char(',') }
+            first = false
+            out_sb.write_string("{\"keyHex\":")
+            out_sb.write_string(fvjson::quote(idb_hex_encode(ik)))
+            out_sb.write_string(",\"pkHex\":")
+            out_sb.write_string(fvjson::quote(idb_hex_encode(pk)))
+            out_sb.write_string(",\"pkJson\":")
+            out_sb.write_string(fvjson::quote(pk_json))
+            if with_value {
+              let vb = match col_blob(st2, 3) { Result::Ok(v) => v, Result::Err(e) => { let _ = st2.finalize(); return Result::Err(e) } }
+              out_sb.write_string(",\"value\":")
+              out_sb.write_string(fvjson::quote(vb.to_string()))
+            }
+            out_sb.write_char('}')
+          }
+          Result::Ok(sqlite::StepResult::Done) => break
+          Result::Err(e) => { let _ = st2.finalize(); return Result::Err(idb_err_from_sql(e)) }
+        }
+      }
+      let _ = st2.finalize()
+    }
+    out_sb.write_string("]}")
+    return Result::Ok(out_sb.to_string())
+  }
+
+  let sb_where = StringBuilder::new()
+  let params : Array[SqlParam] = [
+    SqlParam::Text(part),
+    SqlParam::Text(origin),
+    SqlParam::Text(db_name),
+    SqlParam::Text(store_name),
+    SqlParam::Text(index_name),
+  ]
+  sb_where.write_string("WHERE i.partition_key=? AND i.origin=? AND i.db_name=? AND i.store_name=? AND i.index_name=?")
+  append_range_conds(sb_where, params, "i.index_key_enc", req)?
+
+  match val_opt_nonempty_str(req, "seekKeyHex") {
+    Option::Some(khx) => {
+      let sk = idb_hex_decode(khx)?
+      let op = if desc { "<=" } else { ">=" }
+      sb_where.write_string(" AND i.index_key_enc " + op + " ?")
+      params.push(SqlParam::Blob(sk))
+    }
+    Option::None => ()
+  }
+
+  match val_opt_nonempty_str(req, "afterKeyHex") {
+    Option::Some(khx) => {
+      let ak = idb_hex_decode(khx)?
+      let op = if desc { "<" } else { ">" }
+      sb_where.write_string(" AND i.index_key_enc " + op + " ?")
+      params.push(SqlParam::Blob(ak))
+    }
+    Option::None => ()
+  }
+  let where_sql = sb_where.to_string()
+
+  if qop == "count" {
+    let n = query_one_i64(db, "SELECT COUNT(*) FROM idb_index_entries i " + where_sql + ";", params)?.unwrap_or(0L)
+    return Result::Ok("{\"ok\":true,\"count\":" + n.to_string() + "}")
+  }
+
+  let sql_lim = if qop == "get" || qop == "getKey" {
+    " LIMIT 1"
+  } else if limit > 0L {
+    params.push(SqlParam::Int(limit))
+    " LIMIT ?"
+  } else {
+    ""
+  }
+
+  // IndexedDB 3: nextunique and prevunique pick the lowest primary key for each distinct index key.
+  if unique_dir && (qop == "cursor" || qop == "getAllEntries") {
+    let order_sql = if desc { " ORDER BY i.index_key_enc DESC" } else { " ORDER BY i.index_key_enc ASC" }
+    let sql = "SELECT i.index_key_enc, MIN(i.primary_key_enc) FROM idb_index_entries i " + where_sql + " GROUP BY i.index_key_enc" + order_sql + sql_lim + ";"
+    let st = match db.prepare(sql) {
+      Result::Ok(s) => s
+      Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+    }
+    match bind_params(st, params) {
+      Result::Ok(_) => ()
+      Result::Err(e) => {
+        let _ = st.finalize()
+        return Result::Err(e)
+      }
+    }
+    let pairs : Array[(Bytes, Bytes)] = []
+    while true {
+      match st.step() {
+        Result::Ok(sqlite::StepResult::Row) => {
+          let ik = match col_blob(st, 0) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          let pk = match col_blob(st, 1) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          pairs.push((ik, pk))
+        }
+        Result::Ok(sqlite::StepResult::Done) => break
+        Result::Err(e) => {
+          let _ = st.finalize()
+          return Result::Err(idb_err_from_sql(e))
+        }
+      }
+    }
+    let _ = st.finalize()
+    let sb = StringBuilder::new()
+    sb.write_string("{\"ok\":true,\"rows\":[")
+    let mut first = true
+    for pair_item in pairs {
+      let (ik, pk) = pair_item
+      match query_record_by_pk(db, part, origin, db_name, store_name, pk, with_value)? {
+        Option::Some((pk_json, val_str)) => {
+          if !first {
+            sb.write_char(',')
+          }
+          first = false
+          sb.write_string("{\"keyHex\":")
+          sb.write_string(fvjson::quote(idb_hex_encode(ik)))
+          sb.write_string(",\"pkHex\":")
+          sb.write_string(fvjson::quote(idb_hex_encode(pk)))
+          sb.write_string(",\"pkJson\":")
+          sb.write_string(fvjson::quote(pk_json))
+          if with_value {
+            sb.write_string(",\"value\":")
+            sb.write_string(fvjson::quote(val_str))
+          }
+          sb.write_char('}')
+        }
+        Option::None => ()
+      }
+    }
+    sb.write_string("]}")
+    return Result::Ok(sb.to_string())
+  }
+
+  let order_sql = if desc {
+    " ORDER BY i.index_key_enc DESC, i.primary_key_enc DESC"
+  } else {
+    " ORDER BY i.index_key_enc ASC, i.primary_key_enc ASC"
+  }
+  let sel_cols = if qop == "get" || qop == "getAll" {
+    "r.val_blob"
+  } else if qop == "getKey" || qop == "getAllKeys" {
+    "r.key_json"
+  } else if with_value {
+    "i.index_key_enc, i.primary_key_enc, r.key_json, r.val_blob"
+  } else {
+    "i.index_key_enc, i.primary_key_enc, r.key_json"
+  }
+  let st = match db.prepare("SELECT " + sel_cols + join_sql + where_sql + order_sql + sql_lim + ";") {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+  }
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.finalize()
+      return Result::Err(e)
+    }
+  }
+
+  if qop == "get" {
+    let res = match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => match col_blob(st, 0) {
+        Result::Ok(b) => Result::Ok("{\"ok\":true,\"found\":true,\"value\":" + fvjson::quote(b.to_string()) + "}")
+        Result::Err(e) => Result::Err(e)
+      }
+      Result::Ok(sqlite::StepResult::Done) => Result::Ok("{\"ok\":true,\"found\":false}")
+      Result::Err(e) => Result::Err(idb_err_from_sql(e))
+    }
+    let _ = st.finalize()
+    return res
+  }
+
+  if qop == "getKey" {
+    let res = match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => match col_text(st, 0) {
+        Result::Ok(t) => Result::Ok("{\"ok\":true,\"found\":true,\"keyJson\":" + fvjson::quote(t) + "}")
+        Result::Err(e) => Result::Err(e)
+      }
+      Result::Ok(sqlite::StepResult::Done) => Result::Ok("{\"ok\":true,\"found\":false}")
+      Result::Err(e) => Result::Err(idb_err_from_sql(e))
+    }
+    let _ = st.finalize()
+    return res
+  }
+
+  if qop == "getAll" {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"ok\":true,\"values\":[")
+    let mut first = true
+    while true {
+      match st.step() {
+        Result::Ok(sqlite::StepResult::Row) => {
+          let b = match col_blob(st, 0) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          if !first {
+            sb.write_char(',')
+          }
+          first = false
+          sb.write_string(fvjson::quote(b.to_string()))
+        }
+        Result::Ok(sqlite::StepResult::Done) => break
+        Result::Err(e) => {
+          let _ = st.finalize()
+          return Result::Err(idb_err_from_sql(e))
+        }
+      }
+    }
+    let _ = st.finalize()
+    sb.write_string("]}")
+    return Result::Ok(sb.to_string())
+  }
+
+  if qop == "getAllKeys" {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"ok\":true,\"keysJson\":[")
+    let mut first = true
+    while true {
+      match st.step() {
+        Result::Ok(sqlite::StepResult::Row) => {
+          let t = match col_text(st, 0) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          if !first {
+            sb.write_char(',')
+          }
+          first = false
+          sb.write_string(fvjson::quote(t))
+        }
+        Result::Ok(sqlite::StepResult::Done) => break
+        Result::Err(e) => {
+          let _ = st.finalize()
+          return Result::Err(idb_err_from_sql(e))
+        }
+      }
+    }
+    let _ = st.finalize()
+    sb.write_string("]}")
+    return Result::Ok(sb.to_string())
+  }
+
+  let sb = StringBuilder::new()
+  sb.write_string("{\"ok\":true,\"rows\":[")
+  let mut first = true
+  while true {
+    match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => {
+        let ik = match col_blob(st, 0) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        let pk = match col_blob(st, 1) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        let pk_json = match col_text(st, 2) {
+          Result::Ok(v) => v
+          Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+        }
+        if !first {
+          sb.write_char(',')
+        }
+        first = false
+        sb.write_string("{\"keyHex\":")
+        sb.write_string(fvjson::quote(idb_hex_encode(ik)))
+        sb.write_string(",\"pkHex\":")
+        sb.write_string(fvjson::quote(idb_hex_encode(pk)))
+        sb.write_string(",\"pkJson\":")
+        sb.write_string(fvjson::quote(pk_json))
+        if with_value {
+          let vb = match col_blob(st, 3) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = st.finalize(); return Result::Err(e) }
+          }
+          sb.write_string(",\"value\":")
+          sb.write_string(fvjson::quote(vb.to_string()))
+        }
+        sb.write_char('}')
+      }
+      Result::Ok(sqlite::StepResult::Done) => break
+      Result::Err(e) => {
+        let _ = st.finalize()
+        return Result::Err(idb_err_from_sql(e))
+      }
+    }
+  }
+  let _ = st.finalize()
+  sb.write_string("]}")
+  Result::Ok(sb.to_string())
+}
+
+fn idb_sql_query(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  req : fvjson::Val,
+) -> Result[String, IdbRpcErr] {
+  let db_name = req_str_exact(req, "db")?
+  let store_name = req_str_exact(req, "store")?
+  let use_index = match req.get("useIndex") {
+    fvjson::Val::Bool(b) => b
+    _ => match val_opt_nonempty_str(req, "index") {
+      Option::Some(_) => true
+      Option::None => false
+    }
+  }
+  let index_name = match req.get("index") {
+    fvjson::Val::Str(s) => s
+    _ => ""
+  }
+  let qop = req.str("qop")
+  let op_name = if qop != "" { qop } else { req.str("op") }
+  let dir = match val_opt_nonempty_str(req, "dir") {
+    Option::Some(d) => d
+    Option::None => "next"
+  }
+  let limit = req.int64("limit")
+  let with_value = match req.get("withValue") {
+    fvjson::Val::Bool(b) => b
+    _ => true
+  }
+  let expected_ver = req.int64("expectedVersion")
+  let expected_gen = req.int64("expectedGen")
+  with_read_tx(db, fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+    if expected_ver > 0L {
+      let (cur_ver, cur_gen) = query_db_ver_gen(tx, part, origin, db_name)?
+      if cur_ver != expected_ver || (expected_gen > 0L && cur_gen != expected_gen) {
+        return Result::Err(IdbRpcErr::Dom("AbortError", "database version or generation changed"))
+      }
+      let store_ok = row_exists(
+        tx,
+        "SELECT 1 FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 LIMIT 1;",
+        [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(store_name)],
+      )?
+      if !store_ok {
+        return Result::Err(IdbRpcErr::Dom("NotFoundError", "no store " + store_name))
+      }
+    }
+    if use_index {
+      idb_sql_query_index(tx, part, origin, db_name, store_name, index_name, op_name, req, dir, limit, with_value)
+    } else {
+      idb_sql_query_store(tx, part, origin, db_name, store_name, op_name, req, dir, limit, with_value)
+    }
+  })
+}
+
+fn read_pair_strings(v : fvjson::Val, k1 : String, k2 : String) -> Result[(String, String), IdbRpcErr] {
+  match v {
+    fvjson::Val::Arr(arr) if arr.length() >= 2 => {
+      let a = match arr[0] {
+        fvjson::Val::Str(s) => s
+        _ => return Result::Err(IdbRpcErr::Dom("DataError", "invalid pair element 0"))
+      }
+      let b = match arr[1] {
+        fvjson::Val::Str(s) => s
+        _ => return Result::Err(IdbRpcErr::Dom("DataError", "invalid pair element 1"))
+      }
+      Result::Ok((a, b))
+    }
+    _ => Result::Ok((req_str_exact(v, k1)?, req_str_exact(v, k2)?))
+  }
+}
+
+struct CommitStmts {
+  mut rec_ins_ign : Option[sqlite::Stmt]
+  mut rec_upd : Option[sqlite::Stmt]
+  mut uniq_chk : Option[sqlite::Stmt]
+  mut ix_del : Option[sqlite::Stmt]
+  mut ix_ins : Option[sqlite::Stmt]
+  mut seq_upd : Option[sqlite::Stmt]
+}
+
+fn CommitStmts::new() -> CommitStmts {
+  CommitStmts::{
+    rec_ins_ign: Option::None,
+    rec_upd: Option::None,
+    uniq_chk: Option::None,
+    ix_del: Option::None,
+    ix_ins: Option::None,
+    seq_upd: Option::None,
+  }
+}
+
+fn finalize_opt_stmt(opt : Option[sqlite::Stmt]) -> Unit {
+  match opt {
+    Option::Some(st) => {
+      let _ = st.finalize()
+    }
+    Option::None => ()
+  }
+}
+
+fn CommitStmts::finalize_all(self : CommitStmts) -> Unit {
+  finalize_opt_stmt(self.rec_ins_ign)
+  self.rec_ins_ign = Option::None
+  finalize_opt_stmt(self.rec_upd)
+  self.rec_upd = Option::None
+  finalize_opt_stmt(self.uniq_chk)
+  self.uniq_chk = Option::None
+  finalize_opt_stmt(self.ix_del)
+  self.ix_del = Option::None
+  finalize_opt_stmt(self.ix_ins)
+  self.ix_ins = Option::None
+  finalize_opt_stmt(self.seq_upd)
+  self.seq_upd = Option::None
+}
+
+fn exec_reused(st : sqlite::Stmt, params : Array[SqlParam]) -> Result[Unit, IdbRpcErr] {
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.reset()
+      let _ = st.clear_bindings()
+      return Result::Err(e)
+    }
+  }
+  let res = match st.step() {
+    Result::Ok(_) => Result::Ok(())
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+  let _ = st.reset()
+  let _ = st.clear_bindings()
+  res
+}
+
+fn row_exists_reused(st : sqlite::Stmt, params : Array[SqlParam]) -> Result[Bool, IdbRpcErr] {
+  match bind_params(st, params) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = st.reset()
+      let _ = st.clear_bindings()
+      return Result::Err(e)
+    }
+  }
+  let res = match st.step() {
+    Result::Ok(sqlite::StepResult::Row) => Result::Ok(true)
+    Result::Ok(sqlite::StepResult::Done) => Result::Ok(false)
+    Result::Err(e) => Result::Err(idb_err_from_sql(e))
+  }
+  let _ = st.reset()
+  let _ = st.clear_bindings()
+  res
+}
+
+fn get_or_prepare(tx : sqlite::Db, slot : Option[sqlite::Stmt], sql : String) -> Result[sqlite::Stmt, IdbRpcErr] {
+  match slot {
+    Option::Some(st) => Result::Ok(st)
+    Option::None =>
+    match tx.prepare(sql) {
+      Result::Ok(st) => Result::Ok(st)
+      Result::Err(e) => Result::Err(idb_err_from_sql(e))
+    }
+  }
+}
+
+fn idb_sql_commit_op(
+  tx : sqlite::Db,
+  stmts : CommitStmts,
+  part : String,
+  origin : String,
+  db_name : String,
+  item : fvjson::Val,
+) -> Result[Unit, IdbRpcErr] {
+  let kind = item.str("op")
+  if kind == "createStore" {
+    let sname = req_str_exact(item, "store")?
+    let kp_json = req_str_exact(item, "keyPathJson")?
+    let ai : Int64 = if item.bool("autoIncrement") { 1L } else { 0L }
+    let seq_raw = item.int64("seq")
+    let seq = if seq_raw < 0L { 0L } else if seq_raw > k_max_idb_seq { k_max_idb_seq } else { seq_raw }
+    let ix_json = req_str_exact(item, "indexesJson")?
+    let exists = row_exists(
+      tx,
+      "SELECT 1 FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 LIMIT 1;",
+      [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname)],
+    )?
+    if exists {
+      return Result::Err(IdbRpcErr::Dom("ConstraintError", "a store has that name"))
+    }
+    exec_params(
+      tx,
+      "INSERT INTO idb_stores (partition_key, origin, db_name, store_name, key_path_json, auto_increment, seq, indexes_json) " +
+      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+      [
+        SqlParam::Text(part),
+        SqlParam::Text(origin),
+        SqlParam::Text(db_name),
+        SqlParam::Text(sname),
+        SqlParam::Text(kp_json),
+        SqlParam::Int(ai),
+        SqlParam::Int(seq),
+        SqlParam::Text(ix_json),
+      ],
+    )?
+  } else if kind == "deleteStore" {
+    let sname = req_str_exact(item, "store")?
+    let exists = row_exists(
+      tx,
+      "SELECT 1 FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 LIMIT 1;",
+      [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname)],
+    )?
+    if !exists {
+      return Result::Err(IdbRpcErr::Dom("NotFoundError", "no store " + sname))
+    }
+    let p : Array[SqlParam] = [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname)]
+    exec_params(tx, "DELETE FROM idb_index_entries WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4;", p)?
+    exec_params(tx, "DELETE FROM idb_records WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4;", p)?
+    exec_params(tx, "DELETE FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4;", p)?
+  } else if kind == "renameStore" {
+    let old_name = req_str_exact(item, "oldName")?
+    let new_name = req_str_exact(item, "newName")?
+    if old_name != new_name {
+      let old_exists = row_exists(
+        tx,
+        "SELECT 1 FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 LIMIT 1;",
+        [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(old_name)],
+      )?
+      if !old_exists {
+        return Result::Err(IdbRpcErr::Dom("NotFoundError", "no store " + old_name))
+      }
+      let new_exists = row_exists(
+        tx,
+        "SELECT 1 FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 LIMIT 1;",
+        [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(new_name)],
+      )?
+      if new_exists {
+        return Result::Err(IdbRpcErr::Dom("ConstraintError", "taken"))
+      }
+      let p : Array[SqlParam] = [SqlParam::Text(new_name), SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(old_name)]
+      exec_params(tx, "UPDATE idb_stores SET store_name=?1 WHERE partition_key=?2 AND origin=?3 AND db_name=?4 AND store_name=?5;", p)?
+      exec_params(tx, "UPDATE idb_records SET store_name=?1 WHERE partition_key=?2 AND origin=?3 AND db_name=?4 AND store_name=?5;", p)?
+      exec_params(tx, "UPDATE idb_index_entries SET store_name=?1 WHERE partition_key=?2 AND origin=?3 AND db_name=?4 AND store_name=?5;", p)?
+    }
+  } else if kind == "createIndex" {
+    let sname = req_str_exact(item, "store")?
+    let ix_name = req_str_exact(item, "name")?
+    let is_unique = item.bool("unique")
+    let ix_json = req_str_exact(item, "indexesJson")?
+    exec_params(
+      tx,
+      "UPDATE idb_stores SET indexes_json=?1 WHERE partition_key=?2 AND origin=?3 AND db_name=?4 AND store_name=?5;",
+      [SqlParam::Text(ix_json), SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname)],
+    )?
+    let seen_unique : Map[String, Bool] = Map::new()
+    for pair in item.items("entries") {
+      let (ik_hex, pk_hex) = read_pair_strings(pair, "indexKeyHex", "pkHex")?
+      let ik_bytes = idb_hex_decode(ik_hex)?
+      let pk_bytes = idb_hex_decode(pk_hex)?
+      if is_unique {
+        if seen_unique.contains(ik_hex) {
+          return Result::Err(IdbRpcErr::Dom("ConstraintError", "an index's key is taken"))
+        }
+        let clash = row_exists(
+          tx,
+          "SELECT 1 FROM idb_index_entries WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 AND index_name=?5 AND index_key_enc=?6 AND primary_key_enc!=?7 LIMIT 1;",
+          [
+            SqlParam::Text(part),
+            SqlParam::Text(origin),
+            SqlParam::Text(db_name),
+            SqlParam::Text(sname),
+            SqlParam::Text(ix_name),
+            SqlParam::Blob(ik_bytes),
+            SqlParam::Blob(pk_bytes),
+          ],
+        )?
+        if clash {
+          return Result::Err(IdbRpcErr::Dom("ConstraintError", "an index's key is taken"))
+        }
+        seen_unique.set(ik_hex, true)
+      }
+      exec_params(
+        tx,
+        "INSERT OR IGNORE INTO idb_index_entries (partition_key, origin, db_name, store_name, index_name, index_key_enc, primary_key_enc) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        [
+          SqlParam::Text(part),
+          SqlParam::Text(origin),
+          SqlParam::Text(db_name),
+          SqlParam::Text(sname),
+          SqlParam::Text(ix_name),
+          SqlParam::Blob(ik_bytes),
+          SqlParam::Blob(pk_bytes),
+        ],
+      )?
+    }
+  } else if kind == "deleteIndex" {
+    let sname = req_str_exact(item, "store")?
+    let ix_name = req_str_exact(item, "name")?
+    let ix_json = req_str_exact(item, "indexesJson")?
+    exec_params(
+      tx,
+      "DELETE FROM idb_index_entries WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 AND index_name=?5;",
+      [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname), SqlParam::Text(ix_name)],
+    )?
+    exec_params(
+      tx,
+      "UPDATE idb_stores SET indexes_json=?1 WHERE partition_key=?2 AND origin=?3 AND db_name=?4 AND store_name=?5;",
+      [SqlParam::Text(ix_json), SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname)],
+    )?
+  } else if kind == "clear" {
+    let sname = req_str_exact(item, "store")?
+    let p : Array[SqlParam] = [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname)]
+    exec_params(tx, "DELETE FROM idb_index_entries WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4;", p)?
+    exec_params(tx, "DELETE FROM idb_records WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4;", p)?
+  } else if kind == "deleteRange" {
+    let sname = req_str_exact(item, "store")?
+    let sb_cond = StringBuilder::new()
+    let params_ix : Array[SqlParam] = [
+      SqlParam::Text(part),
+      SqlParam::Text(origin),
+      SqlParam::Text(db_name),
+      SqlParam::Text(sname),
+    ]
+    sb_cond.write_string("WHERE partition_key=? AND origin=? AND db_name=? AND store_name=?")
+    append_range_conds(sb_cond, params_ix, "key_enc", item)?
+    let sub_where = sb_cond.to_string()
+    let sel_pks = match tx.prepare("SELECT key_enc FROM idb_records " + sub_where + ";") {
+      Result::Ok(s) => s
+      Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+    }
+    match bind_params(sel_pks, params_ix) {
+      Result::Ok(_) => ()
+      Result::Err(e) => {
+        let _ = sel_pks.finalize()
+        return Result::Err(e)
+      }
+    }
+    let pks : Array[Bytes] = []
+    while true {
+      match sel_pks.step() {
+        Result::Ok(sqlite::StepResult::Row) => {
+          let kb = match col_blob(sel_pks, 0) {
+            Result::Ok(v) => v
+            Result::Err(e) => { let _ = sel_pks.finalize(); return Result::Err(e) }
+          }
+          pks.push(kb)
+        }
+        Result::Ok(sqlite::StepResult::Done) => break
+        Result::Err(e) => {
+          let _ = sel_pks.finalize()
+          return Result::Err(idb_err_from_sql(e))
+        }
+      }
+    }
+    let _ = sel_pks.finalize()
+    for pk in pks {
+      exec_params(
+        tx,
+        "DELETE FROM idb_index_entries WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 AND primary_key_enc=?5;",
+        [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname), SqlParam::Blob(pk)],
+      )?
+    }
+    exec_params(tx, "DELETE FROM idb_records " + sub_where + ";", params_ix)?
+  } else if kind == "put" {
+    let sname = req_str_exact(item, "store")?
+    let k_bytes = idb_hex_decode(req_str_exact(item, "keyHex")?)?
+    let k_json = req_str_exact(item, "keyJson")?
+    let v_bytes = req_str_exact(item, "value")?.to_bytes()
+    let no_overwrite = item.bool("noOverwrite")
+    let seq_raw = item.int64("seqAfter")
+    let seq_after = if seq_raw < 0L { 0L } else if seq_raw > k_max_idb_seq { k_max_idb_seq } else { seq_raw }
+    let unique_checks = item.items("uniqueChecks")
+    if unique_checks.length() > 0 {
+      let st_uniq = get_or_prepare(
+        tx,
+        stmts.uniq_chk,
+        "SELECT 1 FROM idb_index_entries WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 AND index_name=?5 AND index_key_enc=?6 AND primary_key_enc!=?7 LIMIT 1;",
+      )?
+      stmts.uniq_chk = Option::Some(st_uniq)
+      for uc in unique_checks {
+        let (ix_name, ik_hex) = read_pair_strings(uc, "index", "indexKeyHex")?
+        let ik_bytes = idb_hex_decode(ik_hex)?
+        let clash = row_exists_reused(
+          st_uniq,
+          [
+            SqlParam::Text(part),
+            SqlParam::Text(origin),
+            SqlParam::Text(db_name),
+            SqlParam::Text(sname),
+            SqlParam::Text(ix_name),
+            SqlParam::Blob(ik_bytes),
+            SqlParam::Blob(k_bytes),
+          ],
+        )?
+        if clash {
+          return Result::Err(IdbRpcErr::Dom("ConstraintError", "an index's key is taken"))
+        }
+      }
+    }
+    let st_ins = get_or_prepare(
+      tx,
+      stmts.rec_ins_ign,
+      "INSERT OR IGNORE INTO idb_records (partition_key, origin, db_name, store_name, key_enc, key_json, val_blob) " +
+      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+    )?
+    stmts.rec_ins_ign = Option::Some(st_ins)
+    exec_reused(
+      st_ins,
+      [
+        SqlParam::Text(part),
+        SqlParam::Text(origin),
+        SqlParam::Text(db_name),
+        SqlParam::Text(sname),
+        SqlParam::Blob(k_bytes),
+        SqlParam::Text(k_json),
+        SqlParam::Blob(v_bytes),
+      ],
+    )?
+    let inserted = match tx.changes() {
+      Result::Ok(n) => n
+      Result::Err(e) => return Result::Err(idb_err_from_sql(e))
+    }
+    if inserted == 0L {
+      if no_overwrite {
+        return Result::Err(IdbRpcErr::Dom("ConstraintError", "a record has that key"))
+      }
+      let st_del = get_or_prepare(
+        tx,
+        stmts.ix_del,
+        "DELETE FROM idb_index_entries WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 AND primary_key_enc=?5;",
+      )?
+      stmts.ix_del = Option::Some(st_del)
+      exec_reused(
+        st_del,
+        [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname), SqlParam::Blob(k_bytes)],
+      )?
+      let st_upd = get_or_prepare(
+        tx,
+        stmts.rec_upd,
+        "UPDATE idb_records SET key_json=?6, val_blob=?7 WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 AND key_enc=?5;",
+      )?
+      stmts.rec_upd = Option::Some(st_upd)
+      exec_reused(
+        st_upd,
+        [
+          SqlParam::Text(part),
+          SqlParam::Text(origin),
+          SqlParam::Text(db_name),
+          SqlParam::Text(sname),
+          SqlParam::Blob(k_bytes),
+          SqlParam::Text(k_json),
+          SqlParam::Blob(v_bytes),
+        ],
+      )?
+    }
+    let ix_entries = item.items("indexEntries")
+    if ix_entries.length() > 0 {
+      let st_ix = get_or_prepare(
+        tx,
+        stmts.ix_ins,
+        "INSERT OR IGNORE INTO idb_index_entries (partition_key, origin, db_name, store_name, index_name, index_key_enc, primary_key_enc) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+      )?
+      stmts.ix_ins = Option::Some(st_ix)
+      for ie in ix_entries {
+        let (ix_name, ik_hex) = read_pair_strings(ie, "index", "indexKeyHex")?
+        let ik_bytes = idb_hex_decode(ik_hex)?
+        exec_reused(
+          st_ix,
+          [
+            SqlParam::Text(part),
+            SqlParam::Text(origin),
+            SqlParam::Text(db_name),
+            SqlParam::Text(sname),
+            SqlParam::Text(ix_name),
+            SqlParam::Blob(ik_bytes),
+            SqlParam::Blob(k_bytes),
+          ],
+        )?
+      }
+    }
+    if seq_after > 0L {
+      let st_seq = get_or_prepare(
+        tx,
+        stmts.seq_upd,
+        "UPDATE idb_stores SET seq = ?1 WHERE partition_key=?2 AND origin=?3 AND db_name=?4 AND store_name=?5 AND seq < ?1;",
+      )?
+      stmts.seq_upd = Option::Some(st_seq)
+      exec_reused(
+        st_seq,
+        [
+          SqlParam::Int(seq_after),
+          SqlParam::Text(part),
+          SqlParam::Text(origin),
+          SqlParam::Text(db_name),
+          SqlParam::Text(sname),
+        ],
+      )?
+    }
+  } else {
+    return Result::Err(IdbRpcErr::Dom("DataError", "unknown commit op: " + kind))
+  }
+  Result::Ok(())
+}
+
+fn idb_sql_commit(
+  db : sqlite::Db,
+  part : String,
+  origin : String,
+  req : fvjson::Val,
+) -> Result[String, IdbRpcErr] {
+  let db_name = req_str_exact(req, "db")?
+  let mode = req.str("mode")
+  let owner_id = req_str_exact(req, "ownerId")?
+  let old_ver = req.int64("oldVersion")
+  let new_ver = req.int64("newVersion")
+  let expected_ver = req.int64("expectedVersion")
+  let expected_gen = req.int64("expectedGen")
+  let req_stores = req.items("requiredStores")
+  let ops = req.items("ops")
+  db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[String, IdbRpcErr] {
+      if !lock_owned_by(tx, part, origin, db_name, owner_id)? {
+        return Result::Err(IdbRpcErr::Dom("AbortError", "transaction lock lost"))
+      }
+      let (cur_ver, cur_gen) = query_db_ver_gen(tx, part, origin, db_name)?
+      let mut final_gen = cur_gen
+      if mode == "versionchange" {
+        if cur_ver != old_ver || (old_ver > 0L && expected_gen > 0L && cur_gen != expected_gen) {
+          return Result::Err(IdbRpcErr::Dom("VersionError", "database version changed concurrently"))
+        }
+        if old_ver == 0L {
+          final_gen = alloc_db_gen(tx)?
+        }
+        exec_params(
+          tx,
+          "INSERT INTO idb_databases (partition_key, origin, db_name, version, db_gen) VALUES (?1, ?2, ?3, ?4, ?5) " +
+          "ON CONFLICT(partition_key, origin, db_name) DO UPDATE SET version=excluded.version, db_gen=excluded.db_gen;",
+          [
+            SqlParam::Text(part),
+            SqlParam::Text(origin),
+            SqlParam::Text(db_name),
+            SqlParam::Int(new_ver),
+            SqlParam::Int(final_gen),
+          ],
+        )?
+      } else {
+        let want_ver = if expected_ver > 0L { expected_ver } else { cur_ver }
+        if cur_ver <= 0L || cur_ver != want_ver || (expected_gen > 0L && cur_gen != expected_gen) {
+          return Result::Err(IdbRpcErr::Dom("AbortError", "database version or generation changed"))
+        }
+        for sv in req_stores {
+          let sname = match sv {
+            fvjson::Val::Str(s) => s
+            _ => continue
+          }
+          let exists = row_exists(
+            tx,
+            "SELECT 1 FROM idb_stores WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND store_name=?4 LIMIT 1;",
+            [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(sname)],
+          )?
+          if !exists {
+            return Result::Err(IdbRpcErr::Dom("NotFoundError", "no store " + sname))
+          }
+        }
+      }
+      let stmts = CommitStmts::new()
+      for item in ops {
+        match idb_sql_commit_op(tx, stmts, part, origin, db_name, item) {
+          Result::Ok(_) => ()
+          Result::Err(e) => {
+            stmts.finalize_all()
+            return Result::Err(e)
+          }
+        }
+      }
+      stmts.finalize_all()
+      exec_params(
+        tx,
+        "DELETE FROM idb_tx_locks WHERE partition_key=?1 AND origin=?2 AND db_name=?3 AND owner_id=?4;",
+        [SqlParam::Text(part), SqlParam::Text(origin), SqlParam::Text(db_name), SqlParam::Text(owner_id)],
+      )?
+      Result::Ok("{\"ok\":true,\"dbGen\":" + final_gen.to_string() + "}")
+    },
+    idb_err_from_sql,
+  )
+}
+
+///| Releases all IDB locks held by this process for the given JS context id (P0-2).
+pub fn idb_release_ctx_locks(profile_dir : String, _part : String, ctx_id : Int) -> Unit {
+  if ctx_id < 0 {
+    return
+  }
+  match g_idb_mem.db {
+    Option::Some(d) => {
+      let _ = d.transaction_err(
+        fn(tx : sqlite::Db) -> Result[Unit, IdbRpcErr] {
+          exec_params(tx, "DELETE FROM idb_tx_locks WHERE ctx_id=?1;", [SqlParam::Int(ctx_id.to_int64())])
+        },
+        idb_err_from_sql,
+      )
+    }
+    Option::None => ()
+  }
+  if profile_dir != "" && storage_sqlite_available() {
+    let hf = idb_holder_file_for(profile_dir)
+    if hf != "" {
+      if ensure_db_err(profile_dir) is Result::Ok(db) {
+        let _ = db.transaction_err(
+          fn(tx : sqlite::Db) -> Result[Unit, IdbRpcErr] {
+            exec_params(
+              tx,
+              "DELETE FROM idb_tx_locks WHERE holder_file=?1 AND ctx_id=?2;",
+              [SqlParam::Text(hf), SqlParam::Int(ctx_id.to_int64())],
+            )
+          },
+          idb_err_from_sql,
+        )
+      }
+    }
+  }
+}
+
+///| Releases all IDB locks held by this process (called on full page reload/navigation reset).
+pub fn idb_release_all_holder_locks(profile_dir : String) -> Unit {
+  match g_idb_mem.db {
+    Option::Some(d) => {
+      let _ = d.transaction_err(
+        fn(tx : sqlite::Db) -> Result[Unit, IdbRpcErr] {
+          exec_params(tx, "DELETE FROM idb_tx_locks;", [])
+        },
+        idb_err_from_sql,
+      )
+    }
+    Option::None => ()
+  }
+  if profile_dir != "" && storage_sqlite_available() {
+    let hf = idb_holder_file_for(profile_dir)
+    if hf != "" {
+      if ensure_db_err(profile_dir) is Result::Ok(db) {
+        let _ = db.transaction_err(
+          fn(tx : sqlite::Db) -> Result[Unit, IdbRpcErr] {
+            exec_params(tx, "DELETE FROM idb_tx_locks WHERE holder_file=?1;", [SqlParam::Text(hf)])
+          },
+          idb_err_from_sql,
+        )
+      }
+    }
+  }
+  idb_clear_lock_wait()
+}
+
+///| Entrypoint for op 121 kind 10 JSON-RPC requests with explicit JS context id.
+pub fn idb_sql_rpc_ctx(profile_dir : String, part : String, origin : String, req_json : String, ctx_id : Int) -> String {
+  if origin == "" || origin == "null" {
+    return idb_err_json("SecurityError", "opaque origin requires unique key")
+  }
+  let part_key = if part == "" { "default" } else { part }
+  let (db, is_disk) = match idb_open_target_db(profile_dir, origin) {
+    Result::Ok(pair) => pair
+    Result::Err(err) => return idb_rpc_err_json(err)
+  }
+  let req = match fvjson::parse_obj(req_json) {
+    Option::Some(v) => v
+    Option::None => return idb_err_json("DataError", "invalid idb rpc json")
+  }
+  let op = req.str("op")
+  let res = if op == "databases" {
+    idb_sql_databases(db, is_disk, profile_dir, part_key, origin)
+  } else if op == "open_meta" {
+    idb_sql_open_meta(db, is_disk, profile_dir, part_key, origin, req)
+  } else if op == "migrate" {
+    idb_sql_migrate(db, part_key, origin, req)
+  } else if op == "acquire_tx" {
+    idb_sql_acquire_tx(db, is_disk, profile_dir, part_key, origin, ctx_id, req)
+  } else if op == "renew_tx" {
+    idb_sql_renew_tx(db, part_key, origin, req)
+  } else if op == "release_tx" {
+    idb_sql_release_tx(db, part_key, origin, req)
+  } else if op == "delete_db" {
+    idb_sql_delete_db(db, is_disk, profile_dir, part_key, origin, req)
+  } else if op == "query" {
+    idb_sql_query(db, part_key, origin, req)
+  } else if op == "commit" {
+    idb_sql_commit(db, part_key, origin, req)
+  } else {
+    Result::Err(IdbRpcErr::Dom("DataError", "unknown idb rpc op: " + op))
+  }
+  match res {
+    Result::Ok(out) => out
+    Result::Err(err) => idb_rpc_err_json(err)
+  }
+}
+
+///| Entrypoint for op 121 kind 10 JSON-RPC requests.
+pub fn idb_sql_rpc(profile_dir : String, part : String, origin : String, req_json : String) -> String {
+  idb_sql_rpc_ctx(profile_dir, part, origin, req_json, -1)
+}

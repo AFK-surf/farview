@@ -505,12 +505,36 @@ static inline const char* arg_utf8(const FunctionCallbackInfo<Value>& a, int i,
   return hb->data();
 }
 
+// A script that runs too long (a page's loop that never ends) is stopped, as a browser offers to: the outermost run
+// has a deadline (FV_SCRIPT_MS, 10 s), and a watcher thread ends the script past it.
+static std::atomic<int64_t> deadline{0};
+
+static int64_t now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static std::atomic<int64_t> g_script_limit_ms{-1};
+
+extern "C" void fv_js_set_script_ms(int32_t ms) {
+  g_script_limit_ms.store((int64_t)ms, std::memory_order_relaxed);
+}
+
+static int64_t script_limit_ms() {
+  int64_t cached = g_script_limit_ms.load(std::memory_order_relaxed);
+  if (cached >= 0) return cached;
+  const char* limit = getenv("FV_SCRIPT_MS");
+  int64_t v = limit ? atoll(limit) : 10000;
+  g_script_limit_ms.store(v, std::memory_order_relaxed);
+  return v;
+}
+
 static int host_call_depth = 0;
 static std::string host_call_sh;
 static std::string host_call_th;
 
 static void host_call(const FunctionCallbackInfo<Value>& a) {
   Isolate* iso = a.GetIsolate();
+  int32_t op = arg_int(a, 0);
   if (host_utf8_fn) {
     char sb[1024], tb[1024];
     std::unique_ptr<std::string> local_sh, local_th;
@@ -520,7 +544,9 @@ static void host_call(const FunctionCallbackInfo<Value>& a) {
     const char* sp = arg_utf8(a, 3, sb, (int)sizeof(sb), top ? &host_call_sh : nullptr, local_sh, slen);
     const char* tp = arg_utf8(a, 4, tb, (int)sizeof(tb), top ? &host_call_th : nullptr, local_th, tlen);
     Utf8EmitCtx ctx{ iso, Local<String>() };
-    host_utf8_fn(arg_int(a, 0), arg_int(a, 1), arg_int(a, 2), sp, slen, tp, tlen, emit_v8_utf8, &ctx);
+    int64_t saved_dl = (op == 121) ? deadline.exchange(0) : 0;
+    host_utf8_fn(op, arg_int(a, 1), arg_int(a, 2), sp, slen, tp, tlen, emit_v8_utf8, &ctx);
+    if (saved_dl != 0) deadline.store(now_ms() + script_limit_ms());
     host_call_depth--;
     if (top) {
       if (host_call_sh.capacity() > 262144) { std::string().swap(host_call_sh); }
@@ -529,7 +555,9 @@ static void host_call(const FunctionCallbackInfo<Value>& a) {
     a.GetReturnValue().Set(ctx.out.IsEmpty() ? String::Empty(iso) : ctx.out);
     return;
   }
-  moonbit_string_t r = call_host(arg_int(a, 0), arg_int(a, 1), arg_int(a, 2), arg_str(a, 3), arg_str(a, 4));
+  int64_t saved_dl = (op == 121) ? deadline.exchange(0) : 0;
+  moonbit_string_t r = call_host(op, arg_int(a, 1), arg_int(a, 2), arg_str(a, 3), arg_str(a, 4));
+  if (saved_dl != 0) deadline.store(now_ms() + script_limit_ms());
   int n = Moonbit_array_length(r);
   Local<String> s = String::NewFromTwoByte(iso, reinterpret_cast<const uint16_t*>(r), NewStringType::kNormal, n).ToLocalChecked();
   moonbit_decref(r);
@@ -1556,29 +1584,7 @@ extern "C" void fv_js_set_origin(int32_t i, moonbit_string_t origin) {
   moonbit_decref(origin);
 }
 
-// A script that runs too long (a page's loop that never ends) is stopped, as a browser offers to: the outermost run
-// has a deadline (FV_SCRIPT_MS, 10 s), and a watcher thread ends the script past it.
-static std::atomic<int64_t> deadline{0};
 static int depth = 0;
-
-static int64_t now_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-static std::atomic<int64_t> g_script_limit_ms{-1};
-
-extern "C" void fv_js_set_script_ms(int32_t ms) {
-  g_script_limit_ms.store((int64_t)ms, std::memory_order_relaxed);
-}
-
-static int64_t script_limit_ms() {
-  int64_t cached = g_script_limit_ms.load(std::memory_order_relaxed);
-  if (cached >= 0) return cached;
-  const char* limit = getenv("FV_SCRIPT_MS");
-  int64_t v = limit ? atoll(limit) : 10000;
-  g_script_limit_ms.store(v, std::memory_order_relaxed);
-  return v;
-}
 
 static void task_call(const FunctionCallbackInfo<Value>& a) {
   if (deadline.load() != 0) deadline.store(now_ms() + script_limit_ms());
