@@ -5860,7 +5860,18 @@
   // the browsing context's name ("" unless a frame's iframe gives one, or a script sets it)
   if (typeof global.name !== "string") global.name = "";
   // the window's interface, so `w instanceof Window` holds for it
-  if (typeof global.Window === "undefined") { const W = function Window() { throw new TypeError("Illegal constructor"); }; const proto = Object.create(Object.getPrototypeOf(global)); Object.defineProperty(proto, "constructor", { value: W, configurable: true, writable: true }); W.prototype = proto; try { Object.setPrototypeOf(global, proto); } catch (e) {} defGlobal("Window", W); }
+  if (typeof global.Window === "undefined") {
+    const W = function Window() { throw new TypeError("Illegal constructor"); };
+    let wproto = Object.create(Object.getPrototypeOf(global));
+    try { Object.setPrototypeOf(global, wproto); } catch (e) {}
+    if (Object.getPrototypeOf(global) !== wproto) {
+      const gp = Object.getPrototypeOf(global);
+      if (gp && gp !== Object.prototype) wproto = gp;
+    }
+    Object.defineProperty(wproto, "constructor", { value: W, configurable: true, writable: true });
+    W.prototype = wproto;
+    defGlobal("Window", W);
+  }
   // touch handlers only where the tab is a phone's: a desktop browser has none, and pages read their presence as a touch
   // screen (Proton offers its phone app)
   // and the same on elements and the document (Proton reads "ontouchend" in document, with a Mac UA, as an iPad)
@@ -6024,19 +6035,26 @@
     Object.defineProperty(DP, k, d);
   }
   touchProtos = phone => { for (const [P, k, d] of keptTouch) { if (phone) { if (!Object.prototype.hasOwnProperty.call(P, k)) Object.defineProperty(P, k, d); } else if (Object.prototype.hasOwnProperty.call(P, k)) delete P[k]; } };
-  // the window has every handler property too, its own and null until set (GlobalEventHandlers and its own)
+  // the window has every handler property directly as an own property (WebIDL [Global=Window]), null until set
   {
-    const wp = global.Window && global.Window.prototype;
-    const target = wp && wp !== Object.prototype ? wp : global;
-    const onMap = Object.create(null);
+    const _winOn = Object.create(null);
+    const defineWinOn = k => {
+      if (Object.prototype.hasOwnProperty.call(global, k)) return;
+      _winOn[k] = null;
+      Object.defineProperty(global, k, {
+        get() { return _winOn[k]; },
+        set(v) { _winOn[k] = handlerValue(v); },
+        enumerable: true,
+        configurable: true,
+      });
+    };
     for (let i = 0; i < handlerNames.length; i++) {
       const name = handlerNames[i];
       if (!isPhoneNow && touchSet.has(name)) continue;
-      onMap["on" + name] = null;
+      defineWinOn("on" + name);
     }
-    for (let i = 0; i < windowHandlers.length; i++) onMap["on" + windowHandlers[i]] = null;
-    for (let i = 0; i < extraWinHandlers.length; i++) onMap["on" + extraWinHandlers[i]] = null;
-    Object.assign(target, onMap);
+    for (let i = 0; i < windowHandlers.length; i++) defineWinOn("on" + windowHandlers[i]);
+    for (let i = 0; i < extraWinHandlers.length; i++) defineWinOn("on" + extraWinHandlers[i]);
   }
   for (const C of [HTMLBodyElement]) if (C) for (const name of windowHandlers) { const k = "on" + name; Object.defineProperty(C.prototype, k, { get() { const v = global[k]; return v === undefined || v === null ? fromAttribute(this, k) : v; }, set(v) { global[k] = handlerValue(v); }, enumerable: true, configurable: true }); }
 
@@ -10291,22 +10309,114 @@
       for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
       return btoa(bin);
     };
-    const buildSwBootstrap = (scope, scriptURL, origin, pageUrl) => {
+    const buildSwBootstrap = (scope, scriptURL, origin, pageUrl, navInfo) => {
+      const navJson = JSON.stringify(navInfo || { userAgent: "", language: "en-US", languages: ["en-US", "en"], hardwareConcurrency: 4, platform: "", appVersion: "", vendor: "" });
       return "(function(self) {\n" +
         "  if (self.__fvSwBooted) return 'ok';\n" +
-        "  const raw = self.__fv; delete self.__fv; delete self.__fvi; delete self.__fvVer; delete self.__fvIntBuf; delete self.__fvDrain;\n" +
+        "  const raw = self.__fv;\n" +
+        "  const _crypto = typeof self.__fvCrypto === 'function' ? self.__fvCrypto : null;\n" +
+        "  const _mono = typeof self.__fvMonotonicNowMs === 'function' ? self.__fvMonotonicNowMs : null;\n" +
+        "  for (const _k of ['__fv', '__fvi', '__fvVer', '__fvIntBuf', '__fvDrain', '__fvCrypto', '__fvMonotonicNowMs', '__fvTask', '__fvPump', '__fvModule', '__fvModulesReset', '__fvImportMap', '__fvDigest', '__fvZlib', '__fvScript', '__fvHand', '__fvTake', '__fvWithCaller', '__fvMakeHTMLAll']) { try { delete self[_k]; } catch (_) {} }\n" +
         "  const op = (n, a, b, s, t) => raw(n | 0, a | 0, b | 0, s === undefined ? '' : String(s), t === undefined ? '' : String(t));\n" +
         "  const SW_ORIG = " + JSON.stringify(origin) + ";\n" +
         "  const SW_SCOPE = " + JSON.stringify(scope) + ";\n" +
         "  const SW_URL = " + JSON.stringify(scriptURL) + ";\n" +
         "  const PAGE_URL = " + JSON.stringify(pageUrl) + ";\n" +
+        "  const NAV_INFO = " + navJson + ";\n" +
         "  const CACHE_PFX = '__fvcache_v1__/';\n" +
         "  const CACHE_NAMES_KEY = '__fvcache_v1_names__';\n" +
         "  const _b64Enc = (u8) => { const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; let out = ''; for (let i = 0; i < u8.length; i += 3) { const a = u8[i], b = i + 1 < u8.length ? u8[i + 1] : 0, c = i + 2 < u8.length ? u8[i + 2] : 0; out += chars[a >> 2] + chars[((a & 3) << 4) | (b >> 4)] + (i + 1 < u8.length ? chars[((b & 15) << 2) | (c >> 6)] : '=') + (i + 2 < u8.length ? chars[c & 63] : '='); } return out; };\n" +
         "  const _b64Dec = (str) => { if (!str) return new Uint8Array(0); const map = new Int16Array(128).fill(-1); const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; for (let i = 0; i < 64; i++) map[chars.charCodeAt(i)] = i; const clean = String(str).replace(/=+$/, ''); const out = new Uint8Array((clean.length * 3) >> 2); let o = 0; for (let i = 0; i < clean.length; i += 4) { const a = map[clean.charCodeAt(i)], b = map[clean.charCodeAt(i + 1)], c = i + 2 < clean.length ? map[clean.charCodeAt(i + 2)] : 0, d = i + 3 < clean.length ? map[clean.charCodeAt(i + 3)] : 0; out[o++] = (a << 2) | (b >> 4); if (i + 2 < clean.length) out[o++] = ((b & 15) << 4) | (c >> 2); if (i + 3 < clean.length) out[o++] = ((c & 3) << 6) | d; } return out.subarray(0, o); };\n" +
         "  const _utf8Enc = (s) => { const str = String(s); const out = []; for (let i = 0; i < str.length; i++) { let cp = str.charCodeAt(i); if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < str.length) { const lo = str.charCodeAt(++i); cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00)); } if (cp < 0x80) out.push(cp); else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 63)); else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); } return new Uint8Array(out); };\n" +
         "  const _utf8Dec = (u8) => { let s = ''; for (let i = 0; i < u8.length;) { const c = u8[i++]; if (c < 0x80) s += String.fromCharCode(c); else if ((c & 0xE0) === 0xC0) s += String.fromCharCode(((c & 31) << 6) | (u8[i++] & 63)); else if ((c & 0xF0) === 0xE0) s += String.fromCharCode(((c & 15) << 12) | ((u8[i++] & 63) << 6) | (u8[i++] & 63)); else { const cp = (((c & 7) << 18) | ((u8[i++] & 63) << 12) | ((u8[i++] & 63) << 6) | (u8[i++] & 63)) - 0x10000; s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); } } return s; };\n" +
-        "  const _resolveUrl = (u) => { const s = String(u); if (/^https?:\\/\\//i.test(s)) return s; if (s.startsWith('//')) return (SW_ORIG.startsWith('https:') ? 'https:' : 'http:') + s; if (s.startsWith('/')) return SW_ORIG + s; const base = SW_SCOPE.endsWith('/') ? SW_SCOPE : SW_SCOPE.slice(0, SW_SCOPE.lastIndexOf('/') + 1); return base + s.replace(/^\\.\\//, ''); };\n" +
+        "  const _DOM_CODES = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25 };\n" +
+        "  class DOMException extends Error { constructor(msg, name) { super(msg === undefined ? '' : String(msg)); this.name = name === undefined ? 'Error' : String(name); this.code = _DOM_CODES[this.name] || 0; } }\n" +
+        "  class TextEncoder {\n" +
+        "    get encoding() { return 'utf-8'; }\n" +
+        "    encode(s) { return _utf8Enc(s === undefined ? '' : s); }\n" +
+        "    encodeInto(s, dst) { const u = this.encode(s); const n = Math.min(u.length, dst.length); dst.set(u.subarray(0, n)); return { read: String(s === undefined ? '' : s).length, written: n }; }\n" +
+        "  }\n" +
+        "  class TextDecoder {\n" +
+        "    constructor(label, o) { const l = String(label === undefined ? 'utf-8' : label).trim().toLowerCase(); if (l !== 'utf-8' && l !== 'utf8' && l !== 'unicode-1-1-utf-8' && l !== 'ascii' && l !== 'us-ascii' && l !== 'latin1' && l !== 'iso-8859-1') this._enc = l; else this._enc = 'utf-8'; this._fatal = !!(o && o.fatal); this._ignoreBOM = !!(o && o.ignoreBOM); }\n" +
+        "    get encoding() { return this._enc; } get fatal() { return this._fatal; } get ignoreBOM() { return this._ignoreBOM; }\n" +
+        "    decode(a) { if (a == null) return ''; const u = a instanceof ArrayBuffer ? new Uint8Array(a) : ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(0); let s = _utf8Dec(u); if (!this._ignoreBOM && s.charCodeAt(0) === 0xFEFF) s = s.slice(1); return s; }\n" +
+        "  }\n" +
+        "  const _usv = (v) => { v = String(v); return v.toWellFormed ? v.toWellFormed() : v; };\n" +
+        "  const _formDec = (s) => { const bytes = []; const str = String(s).replace(/\\+/g, ' '); for (let i = 0; i < str.length; i++) { if (str[i] === '%' && /^[0-9a-fA-F]{2}/.test(str.slice(i + 1, i + 3))) { bytes.push(parseInt(str.slice(i + 1, i + 3), 16)); i += 2; } else { const enc = _utf8Enc(str[i]); for (let j = 0; j < enc.length; j++) bytes.push(enc[j]); } } return _utf8Dec(new Uint8Array(bytes)); };\n" +
+        "  const _formEnc = (s) => { let o = ''; const u = _utf8Enc(_usv(s)); for (let i = 0; i < u.length; i++) { const x = u[i]; if (x === 32) o += '+'; else if ((x >= 48 && x <= 57) || (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || x === 42 || x === 45 || x === 46 || x === 95) o += String.fromCharCode(x); else o += '%' + (x < 16 ? '0' : '') + x.toString(16).toUpperCase(); } return o; };\n" +
+        "  class URLSearchParams {\n" +
+        "    constructor(q) { this._p = []; if (q === undefined) q = ''; if (q instanceof URLSearchParams) this._p = q._p.map(x => [x[0], x[1]]); else if (q !== null && (typeof q === 'object' || typeof q === 'function')) { if (typeof q[Symbol.iterator] === 'function') { for (const kv of q) { const a = [...kv]; if (a.length !== 2) throw new TypeError('Each pair must have two items'); this._p.push([_usv(a[0]), _usv(a[1])]); } } else for (const k of Object.keys(q)) this._p.push([_usv(k), _usv(q[k])]); } else this._read(_usv(q).replace(/^\\?/, '')); }\n" +
+        "    _read(s) { this._p = []; if (!s) return; for (const kv of s.split('&')) { if (!kv) continue; const i = kv.indexOf('='); this._p.push(i < 0 ? [_formDec(kv), ''] : [_formDec(kv.slice(0, i)), _formDec(kv.slice(i + 1))]); } }\n" +
+        "    _changed() { if (this._url) { this._url._fromParams = true; this._url._set('search', this.toString()); this._url._fromParams = false; } }\n" +
+        "    get size() { return this._p.length; }\n" +
+        "    get(k) { k = _usv(k); const f = this._p.find(x => x[0] === k); return f ? f[1] : null; }\n" +
+        "    getAll(k) { k = _usv(k); return this._p.filter(x => x[0] === k).map(x => x[1]); }\n" +
+        "    has(k, v) { k = _usv(k); return this._p.some(x => x[0] === k && (v === undefined || x[1] === _usv(v))); }\n" +
+        "    set(k, v) { k = _usv(k); v = _usv(v); const i = this._p.findIndex(x => x[0] === k); if (i < 0) this._p.push([k, v]); else { this._p[i][1] = v; this._p = this._p.filter((x, j) => j <= i || x[0] !== k); } this._changed(); }\n" +
+        "    append(k, v) { this._p.push([_usv(k), _usv(v)]); this._changed(); }\n" +
+        "    delete(k, v) { k = _usv(k); this._p = this._p.filter(x => !(x[0] === k && (v === undefined || x[1] === _usv(v)))); this._changed(); }\n" +
+        "    sort() { const a = this._p.map((x, i) => [x, i]); a.sort((x, y) => x[0][0] < y[0][0] ? -1 : x[0][0] > y[0][0] ? 1 : x[1] - y[1]); this._p = a.map(x => x[0]); this._changed(); }\n" +
+        "    forEach(f, t) { for (let i = 0; i < this._p.length; i++) f.call(t, this._p[i][1], this._p[i][0], this); }\n" +
+        "    *entries() { for (let i = 0; i < this._p.length; i++) yield [this._p[i][0], this._p[i][1]]; }\n" +
+        "    *keys() { for (const [k] of this.entries()) yield k; }\n" +
+        "    *values() { for (const [, v] of this.entries()) yield v; }\n" +
+        "    [Symbol.iterator]() { return this.entries(); }\n" +
+        "    toString() { return this._p.map(([k, v]) => _formEnc(k) + '=' + _formEnc(v)).join('&'); }\n" +
+        "    get [Symbol.toStringTag]() { return 'URLSearchParams'; }\n" +
+        "  }\n" +
+        "  const _urlParts = ['_href', '_protocol', '_username', '_password', '_host', '_hostname', '_port', '_pathname', '_search', '_hash', '_origin'];\n" +
+        "  class URL {\n" +
+        "    constructor(u, base) { const r = op(24, 3, 0, _usv(u), base === undefined ? '\\u0000' : _usv(base)); if (r === '\\u0000') throw new TypeError('Invalid URL: ' + u); this._take(r); }\n" +
+        "    _take(r) { const p = r.split('\\u0001'); for (let i = 0; i < _urlParts.length; i++) this[_urlParts[i]] = p[i]; if (this._sp && !this._fromParams) this._sp._read(this._search.slice(1)); }\n" +
+        "    _set(part, v) { const r = op(24, 4, 0, this._href, part + '\\u0001' + _usv(v)); if (r !== '\\u0000') this._take(r); }\n" +
+        "    get href() { return this._href; } set href(v) { const r = op(24, 3, 0, _usv(v), '\\u0000'); if (r === '\\u0000') throw new TypeError('Invalid URL'); this._take(r); }\n" +
+        "    get protocol() { return this._protocol; } set protocol(v) { this._set('protocol', v); }\n" +
+        "    get username() { return this._username; } set username(v) { this._set('username', v); }\n" +
+        "    get password() { return this._password; } set password(v) { this._set('password', v); }\n" +
+        "    get host() { return this._host; } set host(v) { this._set('host', v); }\n" +
+        "    get hostname() { return this._hostname; } set hostname(v) { this._set('hostname', v); }\n" +
+        "    get port() { return this._port; } set port(v) { this._set('port', v); }\n" +
+        "    get pathname() { return this._pathname; } set pathname(v) { this._set('pathname', v); }\n" +
+        "    get search() { return this._search; } set search(v) { this._set('search', v); }\n" +
+        "    get hash() { return this._hash; } set hash(v) { this._set('hash', v); }\n" +
+        "    get origin() { return this._origin; }\n" +
+        "    get searchParams() { if (!this._sp) { this._sp = new URLSearchParams(); this._sp._read(this._search.slice(1)); this._sp._url = this; } return this._sp; }\n" +
+        "    toString() { return this._href; } toJSON() { return this._href; }\n" +
+        "    get [Symbol.toStringTag]() { return 'URL'; }\n" +
+        "    static canParse(u, b) { return op(24, 3, 0, _usv(u), b === undefined ? '\\u0000' : _usv(b)) !== '\\u0000'; }\n" +
+        "    static parse(u, b) { try { return new URL(u, b); } catch (_) { return null; } }\n" +
+        "  }\n" +
+        "  const _resolveUrl = (u) => { const s = String(u); try { return new URL(s, SW_URL).href; } catch (_) { if (/^https?:\\/\\//i.test(s)) return s; if (s.startsWith('//')) return (SW_ORIG.startsWith('https:') ? 'https:' : 'http:') + s; if (s.startsWith('/')) return SW_ORIG + s; const base = SW_URL.slice(0, SW_URL.lastIndexOf('/') + 1) || SW_SCOPE; return base + s.replace(/^\\.\\//, ''); } };\n" +
+        "  const _btoa = (s) => { s = String(s); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) throw new DOMException('The string to be encoded contains characters outside of the Latin1 range.', 'InvalidCharacterError'); u[i] = c; } return _b64Enc(u); };\n" +
+        "  const _atob = (s) => { const clean = String(s).replace(/[\\t\\n\\f\\r ]+/g, ''); if (clean.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) throw new DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); const u = _b64Dec(clean); let out = ''; for (let i = 0; i < u.length; i++) out += String.fromCharCode(u[i]); return out; };\n" +
+        "  const _t0 = Date.now();\n" +
+        "  const _mono0 = _mono ? _mono() : 0;\n" +
+        "  const _perf = { timeOrigin: _t0, now() { return _mono ? Math.max(0, _mono() - _mono0) : Math.max(0, Date.now() - _t0); } };\n" +
+        "  const _uuidHex = Array.from({ length: 256 }, (_, i) => (i < 16 ? '0' : '') + i.toString(16));\n" +
+        "  const _uuidBuf = new Uint8Array(16);\n" +
+        "  const _intArrs = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];\n" +
+        "  const _fillRand = (u) => { if (_crypto) _crypto('random', u); else for (let i = 0; i < u.length; i++) u[i] = (Math.random() * 256) | 0; };\n" +
+        "  const _cryptoObj = {\n" +
+        "    getRandomValues(a) { if (!ArrayBuffer.isView(a) || !_intArrs.some(C => a instanceof C)) throw new DOMException('not an integer array', 'TypeMismatchError'); if (a.byteLength > 65536) throw new DOMException('more than 65536 bytes', 'QuotaExceededError'); _fillRand(new Uint8Array(a.buffer, a.byteOffset, a.byteLength)); return a; },\n" +
+        "    randomUUID() { _fillRand(_uuidBuf); const b = _uuidBuf; b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; return _uuidHex[b[0]] + _uuidHex[b[1]] + _uuidHex[b[2]] + _uuidHex[b[3]] + '-' + _uuidHex[b[4]] + _uuidHex[b[5]] + '-' + _uuidHex[b[6]] + _uuidHex[b[7]] + '-' + _uuidHex[b[8]] + _uuidHex[b[9]] + '-' + _uuidHex[b[10]] + _uuidHex[b[11]] + _uuidHex[b[12]] + _uuidHex[b[13]] + _uuidHex[b[14]] + _uuidHex[b[15]]; }\n" +
+        "  };\n" +
+        "  const _sClone = (v, seen) => {\n" +
+        "    if (v === null || typeof v !== 'object') return v;\n" +
+        "    if (!seen) seen = new WeakMap();\n" +
+        "    if (seen.has(v)) return seen.get(v);\n" +
+        "    if (v instanceof Date) return new Date(v.getTime());\n" +
+        "    if (v instanceof RegExp) return new RegExp(v.source, v.flags);\n" +
+        "    if (v instanceof ArrayBuffer) return v.slice(0);\n" +
+        "    if (ArrayBuffer.isView(v)) return v instanceof DataView ? new DataView(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)) : new v.constructor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));\n" +
+        "    if (Array.isArray(v)) { const out = new Array(v.length); seen.set(v, out); for (let i = 0; i < v.length; i++) if (i in v) out[i] = _sClone(v[i], seen); return out; }\n" +
+        "    if (v instanceof Map) { const out = new Map(); seen.set(v, out); v.forEach((val, key) => out.set(_sClone(key, seen), _sClone(val, seen))); return out; }\n" +
+        "    if (v instanceof Set) { const out = new Set(); seen.set(v, out); v.forEach(val => out.add(_sClone(val, seen))); return out; }\n" +
+        "    const out = {}; seen.set(v, out); for (const k of Object.keys(v)) out[k] = _sClone(v[k], seen); return out;\n" +
+        "  };\n" +
+        "  const _timers = new Map(); let _timerSeq = 1;\n" +
+        "  const _setTimer = (fn, delay, interval, args) => { if (typeof fn !== 'function') return 0; const id = _timerSeq++; const ms = Math.max(0, Number(delay) || 0); _timers.set(id, { fn, args, ms, interval, at: Date.now() + ms }); return id; };\n" +
+        "  const _clearTimer = (id) => { _timers.delete(id | 0); };\n" +
+        "  self.__fvPumpTimers = () => { const now = Date.now(); let ran = 0; for (const [id, t] of [..._timers.entries()]) { if (ran >= 64) break; if (!_timers.has(id) || t.at > now) continue; ran++; if (t.interval) t.at = now + Math.max(1, t.ms); else _timers.delete(id); try { t.fn.apply(self, t.args); } catch (e) { op(23, 2, 0, String(e)); } } return String(ran); };\n" +
         "  class Headers {\n" +
         "    constructor(init) { this._m = new Map(); if (init instanceof Headers) init.forEach((v, k) => this.append(k, v)); else if (Array.isArray(init)) { for (const p of init) if (p && p.length >= 2) this.append(p[0], p[1]); } else if (init && typeof init === 'object') { for (const k of Object.keys(init)) this.set(k, init[k]); } }\n" +
         "    get(k) { const v = this._m.get(String(k).toLowerCase()); return v === undefined ? null : v; }\n" +
@@ -10420,6 +10530,26 @@
         "    constructor(type) { this.type = String(type); this.defaultPrevented = false; }\n" +
         "    preventDefault() { this.defaultPrevented = true; }\n" +
         "  }\n" +
+        "  class EventTarget {\n" +
+        "    constructor() { this._l = new Map(); }\n" +
+        "    addEventListener(type, fn) { if (typeof fn !== 'function') return; let s = this._l.get(type); if (!s) { s = new Set(); this._l.set(type, s); } s.add(fn); }\n" +
+        "    removeEventListener(type, fn) { const s = this._l.get(type); if (s) s.delete(fn); }\n" +
+        "    dispatchEvent(ev) { const s = this._l.get(ev.type); if (s) for (const fn of [...s]) fn.call(this, ev); const h = this['on' + ev.type]; if (typeof h === 'function') h.call(this, ev); return !ev.defaultPrevented; }\n" +
+        "  }\n" +
+        "  class AbortSignal extends EventTarget {\n" +
+        "    constructor() { super(); this.aborted = false; this.reason = undefined; this.onabort = null; }\n" +
+        "    throwIfAborted() { if (this.aborted) throw this.reason; }\n" +
+        "    static abort(reason) { const s = new AbortSignal(); s.aborted = true; s.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason; return s; }\n" +
+        "    static any(signals) { const s = new AbortSignal(); for (const sig of signals || []) { if (sig && sig.aborted) { s.aborted = true; s.reason = sig.reason; return s; } if (sig && sig.addEventListener) sig.addEventListener('abort', () => { if (!s.aborted) { s.aborted = true; s.reason = sig.reason; s.dispatchEvent(new Event('abort')); } }); } return s; }\n" +
+        "    static timeout(ms) { const s = new AbortSignal(); _setTimer(() => { if (!s.aborted) { s.aborted = true; s.reason = new DOMException('signal timed out', 'TimeoutError'); s.dispatchEvent(new Event('abort')); } }, ms, false, []); return s; }\n" +
+        "  }\n" +
+        "  class AbortController {\n" +
+        "    constructor() { this.signal = new AbortSignal(); }\n" +
+        "    abort(reason) { if (this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason; this.signal.dispatchEvent(new Event('abort')); }\n" +
+        "  }\n" +
+        "  class WorkerGlobalScope extends EventTarget {}\n" +
+        "  class ServiceWorkerGlobalScope extends WorkerGlobalScope {}\n" +
+        "  for (const _C of [WorkerGlobalScope, ServiceWorkerGlobalScope, EventTarget]) Object.defineProperty(_C, Symbol.hasInstance, { configurable: true, value: o => o === self || Function.prototype[Symbol.hasInstance].call(_C, o) });\n" +
         "  class ExtendableEvent extends Event {\n" +
         "    constructor(type) { super(type); this._promises = []; }\n" +
         "    waitUntil(p) { this._promises.push(Promise.resolve(p)); }\n" +
@@ -10456,6 +10586,19 @@
         "    if (obj.error) p.reject(new TypeError(obj.error));\n" +
         "    else p.resolve(new Response(_b64Dec(obj.bodyB64 || ''), { status: obj.status || 200, statusText: obj.statusText || '', headers: obj.headers || [], url: obj.url || '' }));\n" +
         "  };\n" +
+        "  self.importScripts = (...urls) => {\n" +
+        "    for (let i = 0; i < urls.length; i++) {\n" +
+        "      let resolved;\n" +
+        "      try { resolved = new URL(String(urls[i]), SW_URL).href; } catch (_) { throw new DOMException(\"The URL '\" + urls[i] + \"' is invalid.\", 'SyntaxError'); }\n" +
+        "      const ans = String(op(62, 0, 0, 'GET\\u0001' + resolved, '\\u0002'));\n" +
+        "      const s1 = ans.indexOf('\\u0001');\n" +
+        "      const status = s1 > 0 ? parseInt(ans.slice(0, s1), 10) : 0;\n" +
+        "      const s2 = s1 >= 0 ? ans.indexOf('\\u0001', s1 + 1) : -1;\n" +
+        "      const s3 = s2 >= 0 ? ans.indexOf('\\u0001', s2 + 1) : -1;\n" +
+        "      if (!(status >= 200 && status < 300) || s3 < 0) throw new DOMException(\"Failed to load script '\" + resolved + \"' (HTTP \" + status + \")\", 'NetworkError');\n" +
+        "      (0, eval)(ans.slice(s3 + 1) + '\\n//# sourceURL=' + resolved);\n" +
+        "    }\n" +
+        "  };\n" +
         "  self.skipWaiting = () => { self.__fvSkipWaiting = true; return Promise.resolve(); };\n" +
         "  self.clients = {\n" +
         "    claim() { self.__fvClaimed = true; return Promise.resolve(); },\n" +
@@ -10463,9 +10606,41 @@
         "    get(id) { return id === 'client-0' ? Promise.resolve({ id: 'client-0', url: PAGE_URL, type: 'window', postMessage(d) { self.__fvClientOutbox.push(d); } }) : Promise.resolve(undefined); }\n" +
         "  };\n" +
         "  self.registration = { scope: SW_SCOPE, unregister() { return Promise.resolve(true); } };\n" +
-        "  self.location = { href: SW_URL, origin: SW_ORIG };\n" +
+        "  let _locObj = { href: SW_URL, origin: SW_ORIG, protocol: SW_ORIG.startsWith('https:') ? 'https:' : 'http:', host: '', hostname: '', port: '', pathname: '/', search: '', hash: '', toString() { return this.href; } };\n" +
+        "  try { const _lu = new URL(SW_URL); _locObj = { href: _lu.href, origin: _lu.origin, protocol: _lu.protocol, host: _lu.host, hostname: _lu.hostname, port: _lu.port, pathname: _lu.pathname, search: _lu.search, hash: _lu.hash, toString() { return this.href; } }; } catch (_) {}\n" +
+        "  self.location = _locObj;\n" +
+        "  self.origin = SW_ORIG;\n" +
+        "  self.isSecureContext = SW_ORIG.startsWith('https://') || /^http:\\/\\/(localhost|127\\.0\\.0\\.1)(:|$)/.test(SW_ORIG);\n" +
+        "  const _swNavLangs = Object.freeze(Array.isArray(NAV_INFO.languages) && NAV_INFO.languages.length ? NAV_INFO.languages.slice() : [NAV_INFO.language || 'en-US']);\n" +
+        "  self.navigator = {\n" +
+        "    userAgent: NAV_INFO.userAgent || '',\n" +
+        "    language: NAV_INFO.language || 'en-US',\n" +
+        "    languages: _swNavLangs,\n" +
+        "    onLine: true,\n" +
+        "    hardwareConcurrency: NAV_INFO.hardwareConcurrency || 4,\n" +
+        "    platform: NAV_INFO.platform || '',\n" +
+        "    appVersion: NAV_INFO.appVersion || '',\n" +
+        "    vendor: NAV_INFO.vendor || '',\n" +
+        "    permissions: { query() { return Promise.resolve({ state: 'denied', onchange: null, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } }); } },\n" +
+        "    locks: { request(name, opts, cb) { const fn = typeof opts === 'function' ? opts : cb; return Promise.resolve().then(() => fn ? fn({ name: String(name), mode: (opts && typeof opts === 'object' && opts.mode) || 'exclusive' }) : undefined); }, query() { return Promise.resolve({ held: [], pending: [] }); } },\n" +
+        "    storage: { getDirectory() { return Promise.reject(new DOMException('OPFS unavailable', 'NotSupportedError')); }, estimate() { return Promise.resolve({ quota: 0, usage: 0 }); }, persisted() { return Promise.resolve(false); }, persist() { return Promise.resolve(false); } }\n" +
+        "  };\n" +
         "  self.caches = cachesObj; self.Cache = Cache;\n" +
         "  self.Headers = Headers; self.Request = Request; self.Response = Response;\n" +
+        "  self.URL = URL; self.URLSearchParams = URLSearchParams;\n" +
+        "  self.TextEncoder = TextEncoder; self.TextDecoder = TextDecoder;\n" +
+        "  self.atob = _atob; self.btoa = _btoa;\n" +
+        "  self.DOMException = DOMException;\n" +
+        "  self.EventTarget = EventTarget;\n" +
+        "  self.AbortController = AbortController; self.AbortSignal = AbortSignal;\n" +
+        "  self.WorkerGlobalScope = WorkerGlobalScope; self.ServiceWorkerGlobalScope = ServiceWorkerGlobalScope;\n" +
+        "  self.performance = _perf; self.crypto = _cryptoObj;\n" +
+        "  self.structuredClone = (v) => _sClone(v);\n" +
+        "  self.queueMicrotask = (fn) => { Promise.resolve().then(() => { if (typeof fn === 'function') fn(); }); };\n" +
+        "  self.setTimeout = (fn, delay, ...args) => _setTimer(fn, delay, false, args);\n" +
+        "  self.clearTimeout = _clearTimer;\n" +
+        "  self.setInterval = (fn, delay, ...args) => _setTimer(fn, delay, true, args);\n" +
+        "  self.clearInterval = _clearTimer;\n" +
         "  self.Event = Event; self.ExtendableEvent = ExtendableEvent; self.FetchEvent = FetchEvent; self.MessageEvent = MessageEvent;\n" +
         "  self.console = { log(...a) { op(23, 0, 0, a.map(String).join(' ')); }, warn(...a) { op(23, 1, 0, a.map(String).join(' ')); }, error(...a) { op(23, 2, 0, a.map(String).join(' ')); } };\n" +
         "  self.self = self; self.globalThis = self;\n" +
@@ -10507,6 +10682,7 @@
     };
     const pumpSwFetches = (worldKey) => {
       if (!fvWorld) return false;
+      fvWorld("eval", worldKey, "__fvPumpTimers()");
       const reqsJson = fvWorld("eval", worldKey, "__fvTakeFetchReqs()");
       if (!reqsJson || reqsJson === "[]" || reqsJson.startsWith("!error:")) return false;
       let reqs = [];
@@ -10661,7 +10837,16 @@
       const orig = swOrig();
       fvWorld("destroy", worldKey);
       fvWorld("create", worldKey);
-      const bootRes = fvWorld("eval", worldKey, buildSwBootstrap(scope, scriptURL, orig, location.href));
+      const navInfo = {
+        userAgent: global.navigator ? global.navigator.userAgent : "",
+        language: global.navigator ? global.navigator.language : "en-US",
+        languages: global.navigator && global.navigator.languages ? [...global.navigator.languages] : ["en-US", "en"],
+        hardwareConcurrency: global.navigator ? (global.navigator.hardwareConcurrency || 4) : 4,
+        platform: global.navigator ? (global.navigator.platform || "") : "",
+        appVersion: global.navigator ? (global.navigator.appVersion || "") : "",
+        vendor: global.navigator ? (global.navigator.vendor || "") : "",
+      };
+      const bootRes = fvWorld("eval", worldKey, buildSwBootstrap(scope, scriptURL, orig, location.href, navInfo));
       if (bootRes && bootRes.startsWith("!error:")) {
         fvWorld("destroy", worldKey);
         return Promise.reject(new TypeError("ServiceWorker bootstrap failed: " + bootRes));
@@ -10841,6 +11026,139 @@
   }
   defGlobal("Navigator", Navigator);
   global.navigator = Object.create(Navigator.prototype);
+  // WHATWG Cookie Store API (window.cookieStore, CookieStore, CookieChangeEvent)
+  const _csKey = Symbol("cookieStore");
+  const _csNormSameSite = v => {
+    const s = String(v === undefined || v === null ? "lax" : v).toLowerCase();
+    return s === "strict" || s === "none" ? s : "lax";
+  };
+  const _csParseAll = () => {
+    const rawCookies = String(call(63, 0, 0, ""));
+    if (!rawCookies) return [];
+    const out = [];
+    const isSec = location.protocol === "https:";
+    const dom = location.hostname || "";
+    const parts = rawCookies.split(";");
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i].trim();
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      if (eq <= 0) continue;
+      const name = part.slice(0, eq).trim();
+      if (!name) continue;
+      out.push({
+        name,
+        value: part.slice(eq + 1),
+        domain: dom,
+        path: "/",
+        expires: null,
+        secure: isSec,
+        sameSite: "lax",
+        partitioned: false,
+      });
+    }
+    return out;
+  };
+  const _csValidName = name => typeof name === "string" && name.length > 0 && !/[;\r\n=]/.test(name);
+  class CookieChangeEvent extends Event {
+    constructor(type, init = {}) {
+      super(type);
+      const o = init && typeof init === "object" ? init : {};
+      this.changed = Object.freeze(Array.isArray(o.changed) ? o.changed.slice() : []);
+      this.deleted = Object.freeze(Array.isArray(o.deleted) ? o.deleted.slice() : []);
+    }
+  }
+  class CookieStore extends EventTarget {
+    constructor(k) {
+      if (k !== _csKey) throw new TypeError("Illegal constructor");
+      super();
+      this.onchange = null;
+    }
+    get(nameOrOptions) {
+      if (arguments.length === 0 || nameOrOptions === undefined) {
+        return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': 1 argument required"));
+      }
+      const name = typeof nameOrOptions === "string" ? nameOrOptions : (nameOrOptions && nameOrOptions.name !== undefined ? String(nameOrOptions.name) : undefined);
+      if (name === undefined) {
+        return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': name is required"));
+      }
+      const found = _csParseAll().find(c => c.name === name) || null;
+      return Promise.resolve(found);
+    }
+    getAll(nameOrOptions) {
+      const all = _csParseAll();
+      if (nameOrOptions === undefined || nameOrOptions === null) return Promise.resolve(all);
+      const name = typeof nameOrOptions === "string" ? nameOrOptions : (nameOrOptions.name !== undefined ? String(nameOrOptions.name) : undefined);
+      return Promise.resolve(name === undefined ? all : all.filter(c => c.name === name));
+    }
+    set(nameOrOptions, value) {
+      const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
+      const name = isObj ? nameOrOptions.name : (nameOrOptions === undefined ? "" : String(nameOrOptions));
+      const val = isObj ? (nameOrOptions.value === undefined ? "" : String(nameOrOptions.value)) : (value === undefined ? "" : String(value));
+      if (!_csValidName(name)) {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid cookie name"));
+      }
+      if (/[;\r\n]/.test(val)) {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid cookie value"));
+      }
+      const path = isObj && nameOrOptions.path !== undefined ? String(nameOrOptions.path) : "/";
+      const domain = isObj && nameOrOptions.domain !== undefined && nameOrOptions.domain !== null ? String(nameOrOptions.domain) : "";
+      const sameSite = _csNormSameSite(isObj ? nameOrOptions.sameSite : "lax");
+      const partitioned = !!(isObj && nameOrOptions.partitioned);
+      const expiresRaw = isObj ? nameOrOptions.expires : undefined;
+      const expiresMs = expiresRaw === undefined || expiresRaw === null ? null : Number(expiresRaw instanceof Date ? expiresRaw.getTime() : expiresRaw);
+      const prev = _csParseAll().find(c => c.name === name) || null;
+      const attrs = [name + "=" + val, "Path=" + path];
+      if (domain) attrs.push("Domain=" + domain);
+      if (expiresMs !== null && Number.isFinite(expiresMs)) attrs.push("Expires=" + new Date(expiresMs).toUTCString());
+      attrs.push("SameSite=" + (sameSite === "strict" ? "Strict" : sameSite === "none" ? "None" : "Lax"));
+      const isSec = location.protocol === "https:" || partitioned;
+      if (isSec) attrs.push("Secure");
+      if (partitioned) attrs.push("Partitioned");
+      call(64, 0, 0, attrs.join("; "));
+      const expired = expiresMs !== null && Number.isFinite(expiresMs) && expiresMs <= Date.now();
+      const after = _csParseAll().find(c => c.name === name) || null;
+      if (expired) {
+        if (prev) {
+          this.dispatchEvent(new CookieChangeEvent("change", {
+            changed: [],
+            deleted: [{ name, value: "", domain: domain || prev.domain, path, expires: null, secure: isSec, sameSite, partitioned }],
+          }));
+        }
+      } else if (after && (!prev || prev.value !== after.value)) {
+        this.dispatchEvent(new CookieChangeEvent("change", {
+          changed: [{ name, value: after.value, domain: domain || after.domain, path, expires: expiresMs !== null && Number.isFinite(expiresMs) ? expiresMs : null, secure: isSec, sameSite, partitioned }],
+          deleted: [],
+        }));
+      }
+      return Promise.resolve(undefined);
+    }
+    delete(nameOrOptions) {
+      const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
+      const name = isObj ? nameOrOptions.name : (nameOrOptions === undefined ? "" : String(nameOrOptions));
+      if (!_csValidName(name)) {
+        return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': invalid cookie name"));
+      }
+      const path = isObj && nameOrOptions.path !== undefined ? String(nameOrOptions.path) : "/";
+      const domain = isObj && nameOrOptions.domain !== undefined && nameOrOptions.domain !== null ? String(nameOrOptions.domain) : "";
+      const partitioned = !!(isObj && nameOrOptions.partitioned);
+      const prev = _csParseAll().find(c => c.name === name) || null;
+      const attrs = [name + "=", "Path=" + path];
+      if (domain) attrs.push("Domain=" + domain);
+      attrs.push("Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+      if (partitioned) attrs.push("Partitioned");
+      call(64, 0, 0, attrs.join("; "));
+      if (prev) {
+        this.dispatchEvent(new CookieChangeEvent("change", {
+          changed: [],
+          deleted: [{ name, value: "", domain: domain || prev.domain, path, expires: null, secure: location.protocol === "https:" || partitioned, sameSite: "lax", partitioned }],
+        }));
+      }
+      return Promise.resolve(undefined);
+    }
+  }
+  defGlobals({ CookieStore, CookieChangeEvent });
+  Object.defineProperty(global, "cookieStore", { value: new CookieStore(_csKey), writable: true, enumerable: true, configurable: true });
   class Screen {
     constructor() { throw new TypeError("Illegal constructor"); }
     get width() { return phoneTab() ? global.innerWidth : Math.max(1440, global.innerWidth); }
@@ -16661,6 +16979,9 @@
           const ev = new Event("datachannel");
           ev.channel = dc;
           _rtcFire(pc, "datachannel", ev);
+          Promise.resolve().then(() => {
+            if (dc.readyState === "open") _rtcFire(dc, "open", new Event("open"));
+          });
         }
       } else if (item.ev === "dcmsg") {
         const dc = pc._dcs.get(item.cid);
