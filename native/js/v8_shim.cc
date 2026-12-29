@@ -799,7 +799,7 @@ static std::string tc_message(Isolate* iso, Local<Context> c, TryCatch& tc) {
   return "error";
 }
 
-// __fvWorkerExecClassic(src, url): separates compile failure ("!loaderr:...") from runtime throw ("!runerr:...")
+// __fvWorkerExecClassic(src, url, onRunErr): separates compile failure ("!loaderr:...") from runtime throw
 static void worker_exec_classic_call(const FunctionCallbackInfo<Value>& a) {
   Isolate* iso = a.GetIsolate();
   Local<Context> c = iso->GetCurrentContext();
@@ -829,14 +829,21 @@ static void worker_exec_classic_call(const FunctionCallbackInfo<Value>& a) {
     TryCatch tc(iso);
     Local<Value> out;
     if (!script->Run(c).ToLocal(&out) || tc.HasCaught()) {
-      a.GetReturnValue().Set(v8str(iso, "!runerr:" + tc_message(iso, c, tc)));
+      if (a.Length() >= 3 && a[2]->IsFunction()) {
+        Local<Value> ex = tc.Exception();
+        TryCatch inner(iso);
+        (void)a[2].As<Function>()->Call(c, c->Global(), 1, &ex);
+        a.GetReturnValue().Set(v8str(iso, "ok"));
+      } else {
+        a.GetReturnValue().Set(v8str(iso, "!runerr:" + tc_message(iso, c, tc)));
+      }
       return;
     }
   }
   a.GetReturnValue().Set(v8str(iso, "ok"));
 }
 
-// __fvWorkerExecModule(codeOrNull, url): separates fetch/compile/link failure ("!loaderr:...") from evaluation throw ("!runerr:...")
+// __fvWorkerExecModule(codeOrNull, url, onRunErr): separates fetch/compile/link failure ("!loaderr:...") from evaluation throw
 static void worker_exec_module_call(const FunctionCallbackInfo<Value>& a) {
   Isolate* iso = a.GetIsolate();
   Local<Context> c = iso->GetCurrentContext();
@@ -867,24 +874,44 @@ static void worker_exec_module_call(const FunctionCallbackInfo<Value>& a) {
     }
   }
   {
+    bool has_cb = a.Length() >= 3 && a[2]->IsFunction();
     TryCatch tc(iso);
     if (m->GetStatus() == Module::kErrored) {
       Local<Value> ex = m->GetException();
-      Local<String> s;
-      std::string em = (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) ? utf8(iso, s) : "module error";
-      a.GetReturnValue().Set(v8str(iso, "!runerr:" + em));
+      if (has_cb) {
+        TryCatch inner(iso);
+        (void)a[2].As<Function>()->Call(c, c->Global(), 1, &ex);
+        a.GetReturnValue().Set(v8str(iso, "ok"));
+      } else {
+        Local<String> s;
+        std::string em = (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) ? utf8(iso, s) : "module error";
+        a.GetReturnValue().Set(v8str(iso, "!runerr:" + em));
+      }
       return;
     }
     Local<Value> p;
     if (!m->Evaluate(c).ToLocal(&p) || tc.HasCaught()) {
-      a.GetReturnValue().Set(v8str(iso, "!runerr:" + tc_message(iso, c, tc)));
+      if (has_cb) {
+        Local<Value> ex = tc.Exception();
+        TryCatch inner(iso);
+        (void)a[2].As<Function>()->Call(c, c->Global(), 1, &ex);
+        a.GetReturnValue().Set(v8str(iso, "ok"));
+      } else {
+        a.GetReturnValue().Set(v8str(iso, "!runerr:" + tc_message(iso, c, tc)));
+      }
       return;
     }
     if (!p.IsEmpty() && p->IsPromise() && p.As<Promise>()->State() == Promise::kRejected) {
       Local<Value> ex = p.As<Promise>()->Result();
-      Local<String> s;
-      std::string em = (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) ? utf8(iso, s) : "module rejected";
-      a.GetReturnValue().Set(v8str(iso, "!runerr:" + em));
+      if (has_cb) {
+        TryCatch inner(iso);
+        (void)a[2].As<Function>()->Call(c, c->Global(), 1, &ex);
+        a.GetReturnValue().Set(v8str(iso, "ok"));
+      } else {
+        Local<String> s;
+        std::string em = (!ex.IsEmpty() && ex->ToString(c).ToLocal(&s)) ? utf8(iso, s) : "module rejected";
+        a.GetReturnValue().Set(v8str(iso, "!runerr:" + em));
+      }
       return;
     }
   }

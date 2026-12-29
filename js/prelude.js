@@ -711,12 +711,15 @@
   const report = e => {
     if (reporting) return; reporting = true;
     try {
-      try { workerError(e); } catch (x) {}
       let t; try { t = (e && e.stack) || String(e); } catch (x) { t = "error"; } call(OP.LOG, 2, 0, t);
+      let canceled = false;
       if (global.ErrorEvent && global.dispatchEvent) {
         let msg = "error"; try { msg = e instanceof Error ? (e.name || "Error") + ": " + e.message : String(e); } catch (x) {}
         let file = "", line = 0, col = 0; try { const m = /\(?((?:https?|file|blob|data):[^\s)]*?):(\d+):(\d+)\)?/.exec(String(e && e.stack || "")); if (m) { file = m[1]; line = +m[2]; col = +m[3]; } } catch (x) {}
-        try { global.dispatchEvent(new ErrorEvent("error", { message: "Uncaught " + msg, filename: file, lineno: line, colno: col, error: e, cancelable: true })); } catch (x) {}
+        try { canceled = !global.dispatchEvent(new ErrorEvent("error", { message: "Uncaught " + msg, filename: file, lineno: line, colno: col, error: e, cancelable: true })); } catch (x) {}
+      }
+      if (!canceled) {
+        try { workerError(e); } catch (x) {}
       }
     } finally { reporting = false; }
   };
@@ -2384,19 +2387,39 @@
       return this._d;
     }
     get src() { return this.getAttribute("src") || ""; }
-    get srcdoc() { return this.getAttribute("srcdoc") || ""; } set srcdoc(v) { this.setAttribute("srcdoc", v); }
+    get srcdoc() { return this.getAttribute("srcdoc") || ""; } set srcdoc(v) { this.setAttribute("srcdoc", v); this._d = null; this._w = null; }
     // a new address: the frame's document made again from it, then its load event
     set src(v) { this.setAttribute("src", v); this._d = null; this._w = null; setTimeout(() => frameLoad(this), 0); }
-    get contentWindow() { if (!this.isConnected) return null; { const ci = +call(72, this._id); if (ci >= 0) return windowOf(ci); }
+    get contentWindow() { if (!this.isConnected) return null; { const ci = +call(72, this._id); if (ci >= 0) { const rw = windowOf(ci); if (this._w) { const pst = _winProxyMap.get(this._w); if (pst && !pst.temp && pst.target === rw) return this._w; } return rw; } }
       // a frame of another origin not loaded yet (it is fetched between tasks): the window it will be, which keeps
       // what is posted to it until its scripts have run
       { const src = this.getAttribute("src"), u = src ? new URL(src, location.href).href : ""; if (this.getAttribute("srcdoc") === null && u && !u.startsWith("about:") && !u.startsWith("javascript:") && !blobs.has(u) && new URL(u).origin !== location.origin) { if (!this._pw) this._pw = remoteWindow(-1); return this._pw; } }
-      if (!this._w) { const d = this.contentDocument; this._w = Object.create(global); Object.defineProperty(this._w, "document", { value: d }); for (const [k, v] of [["parent", global], ["top", global], ["frameElement", this]]) Object.defineProperty(this._w, k, { value: v, configurable: true, writable: true });
+      if (!this._w) {
+        const d = this.contentDocument;
+        const raw = Object.create(global);
+        Object.defineProperty(raw, "document", { value: d, configurable: true, writable: true });
+        for (const [k, v] of [["parent", global], ["top", global], ["frameElement", this]]) Object.defineProperty(raw, k, { value: v, configurable: true, writable: true });
         // its own frames are its document's, not the page's (a script walking every window's frames must reach an end)
-        const w = this._w, kids = () => (d ? [...d.querySelectorAll("iframe")] : []);
-        for (const k of ["frames", "self", "window"]) Object.defineProperty(w, k, { value: w, configurable: true, writable: true });
-        Object.defineProperty(w, "length", { get: () => kids().length, configurable: true });
-        for (let i = 0; i < 32; i++) Object.defineProperty(w, i, { get: () => { const f = kids()[i]; return f ? f.contentWindow : undefined; }, configurable: true }); } return this._w; }
+        const kids = () => (d ? [...d.querySelectorAll("iframe")] : []);
+        const pstate = { target: raw, temp: true };
+        const proxy = new Proxy(raw, {
+          get(t, k) { if (k === "frames" || k === "self" || k === "window") return proxy; return Reflect.get(pstate.target, k, pstate.target); },
+          set(t, k, v) { return Reflect.set(pstate.target, k, v, pstate.target); },
+          has(t, k) { return Reflect.has(pstate.target, k); },
+          deleteProperty(t, k) { return Reflect.deleteProperty(pstate.target, k); },
+          defineProperty(t, k, desc) { return Reflect.defineProperty(pstate.target, k, desc); },
+          getOwnPropertyDescriptor(t, k) { return Reflect.getOwnPropertyDescriptor(pstate.target, k); },
+          ownKeys() { return Reflect.ownKeys(pstate.target); },
+          getPrototypeOf() { return Reflect.getPrototypeOf(pstate.target); },
+        });
+        for (const k of ["frames", "self", "window"]) Object.defineProperty(raw, k, { value: proxy, configurable: true, writable: true });
+        Object.defineProperty(raw, "length", { get: () => kids().length, configurable: true });
+        for (let i = 0; i < 32; i++) Object.defineProperty(raw, i, { get: () => { const f = kids()[i]; return f ? f.contentWindow : undefined; }, configurable: true });
+        _winProxyMap.set(proxy, pstate);
+        this._w = proxy;
+      }
+      return this._w;
+    }
     get sandbox() { return this._sb || (this._sb = new DOMTokenList(this, "sandbox")); }
     set sandbox(v) { this.sandbox.value = v; }
     get allowFullscreen() { return this.hasAttribute("allowfullscreen"); }
@@ -4049,7 +4072,9 @@
       const ch = new MessageChannel();
       this.port = ch.port1;
       const code = blobs.has(url) ? String(blobs.get(url)) : "\u0000";
-      const ctx = +call(98, 1, type === "classic" ? 1 : 0, url, name + "\u0001" + code);
+      const creatorCtx = (global.__fvCtxId | 0);
+      const flags = (type === "classic" ? 1 : 0) | (creatorCtx << 1);
+      const ctx = +call(98, 1, flags, url, name + "\u0001" + code);
       this._ctx = ctx;
       let list = sharedWorkerCtxs.get(ctx);
       if (!list) { list = []; sharedWorkerCtxs.set(ctx, list); }
@@ -5886,6 +5911,7 @@
   // and the same on elements and the document (Proton reads "ontouchend" in document, with a Mac UA, as an iPad)
   let touchProtos = null;
   let _defineWinOn = null;
+  let _clearWinOn = null;
   const _engineTouch = new Map();
   { let iw = global.innerWidth; const keys = ["ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel"];
     Object.defineProperty(global, "innerWidth", { configurable: true, enumerable: true, get() { return iw; }, set(v) { iw = v; phoneKeys(); } });
@@ -5897,14 +5923,18 @@
             if (_defineWinOn) {
               _defineWinOn(k);
               const d = Object.getOwnPropertyDescriptor(global, k);
-              if (d && d.get) _engineTouch.set(k, d.get);
+              if (d) _engineTouch.set(k, { get: d.get, set: d.set, enumerable: d.enumerable, configurable: d.configurable });
             } else {
               global[k] = null;
             }
           }
         } else if (_engineTouch.has(k)) {
+          const saved = _engineTouch.get(k);
           const d = Object.getOwnPropertyDescriptor(global, k);
-          if (d && d.get === _engineTouch.get(k)) delete global[k];
+          if (d && d.get === saved.get && d.set === saved.set && d.enumerable === saved.enumerable && d.configurable === saved.configurable) {
+            delete global[k];
+            if (_clearWinOn) _clearWinOn(k);
+          }
           _engineTouch.delete(k);
         }
       }
@@ -6068,6 +6098,9 @@
   touchProtos = phone => { for (const [P, k, d] of keptTouch) { if (phone) { if (!Object.prototype.hasOwnProperty.call(P, k)) Object.defineProperty(P, k, d); } else if (Object.prototype.hasOwnProperty.call(P, k)) delete P[k]; } };
   // the window has every handler property directly as an own property (WebIDL [Global=Window]), null until set;
   // keyed per receiver via WeakMap so Object.create(global) temporary iframe windows never clobber parent handlers
+  const _winProxyMap = new WeakMap();
+  let _migrateWinOn = null;
+  global.__fvCtxId = 0;
   {
     const _winOnMap = new WeakMap();
     const _getOnMap = o => {
@@ -6075,6 +6108,15 @@
       let m = _winOnMap.get(t);
       if (!m) { m = Object.create(null); _winOnMap.set(t, m); }
       return m;
+    };
+    _clearWinOn = k => { const m = _winOnMap.get(global); if (m) delete m[k]; };
+    _migrateWinOn = (srcObj, dstWin) => {
+      const m = _winOnMap.get(srcObj);
+      if (!m) return;
+      for (const k of Object.keys(m)) {
+        try { dstWin[k] = m[k]; } catch (_) {}
+      }
+      _winOnMap.delete(srcObj);
     };
     const defineWinOn = k => {
       if (Object.prototype.hasOwnProperty.call(global, k)) return;
@@ -6095,7 +6137,7 @@
       defineWinOn("on" + name);
       if (isPhoneNow && touchSet.has(name)) {
         const d = Object.getOwnPropertyDescriptor(global, "on" + name);
-        if (d && d.get) _engineTouch.set("on" + name, d.get);
+        if (d) _engineTouch.set("on" + name, { get: d.get, set: d.set, enumerable: d.enumerable, configurable: d.configurable });
       }
     }
     for (let i = 0; i < windowHandlers.length; i++) defineWinOn("on" + windowHandlers[i]);
@@ -11068,7 +11110,7 @@
         src = x.responseText;
       }
       if (typeof __fvWorkerExecClassic === "function") {
-        const res = String(__fvWorkerExecClassic(src, url));
+        const res = String(__fvWorkerExecClassic(src, url, report));
         if (res.startsWith("!loaderr:")) return res;
         if (res.startsWith("!runerr:")) _reportRunErr(res.slice(8));
       } else {
@@ -11083,7 +11125,7 @@
         src = x.responseText;
       }
       if (typeof __fvWorkerExecModule === "function") {
-        const res = String(__fvWorkerExecModule(src, url));
+        const res = String(__fvWorkerExecModule(src, url, report));
         if (res.startsWith("!loaderr:")) return res;
         if (res.startsWith("!runerr:")) _reportRunErr(res.slice(8));
       } else {
@@ -11091,6 +11133,17 @@
       }
     }
     return "ok";
+  };
+  global.__frameAttach = (id, ci) => {
+    const f = wrap(id);
+    if (!f || !f._w) return;
+    const pst = _winProxyMap.get(f._w);
+    if (!pst || !pst.temp) return;
+    const realWin = windowOf(ci);
+    if (!realWin || !sameOriginGlobal(ci)) return;
+    if (_migrateWinOn) _migrateWinOn(pst.target, realWin);
+    pst.target = realWin;
+    pst.temp = false;
   };
   global.__frameLoaded = id => {
     const f = wrap(id); if (!f) return;
@@ -11103,6 +11156,7 @@
   };
   global.__deliver = (json, origin, from) => {
     if (json.charCodeAt(0) === 7) {
+      const isSelfClose = json.length > 1 && json.charCodeAt(1) === 49;
       const w = workerCtxs.get(from);
       if (w) { w._ctx = 0; w._terminated = true; workerCtxs.delete(from); }
       const sws = sharedWorkerCtxs.get(from);
@@ -11110,8 +11164,10 @@
         for (const sw of sws) {
           sw._ctx = 0;
           if (sw.port) {
-            sw.port._q.length = 0;
-            sw.port._closed = true;
+            if (!isSelfClose) {
+              sw.port._q.length = 0;
+              sw.port._closed = true;
+            }
             if (sw.port._other) {
               sw.port._other._q.length = 0;
               sw.port._other._closed = true;
@@ -19510,7 +19566,7 @@
   // here, given to the host's own calls only, which name them with its key: __fvH(key).__click(...)
   {
     const hostOnly = Object.create(null);
-    for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvSetLang", "__fvTabWidth", "__fvSetHidden", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty", "__fvIdbDropCtx"]) {
+    for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__frameAttach", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvSetLang", "__fvTabWidth", "__fvSetHidden", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty", "__fvIdbDropCtx"]) {
       const f = global[k]; if (typeof f === "function") { hostOnly[k] = f; delete global[k]; }
     }
     Object.freeze(hostOnly);
