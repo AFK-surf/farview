@@ -13,6 +13,7 @@ import "fvjson"
 
 ///|
 struct Frame {
+  inst_id : Int
   el : html::Node
   // what the iframe said to show when it was opened (its src, its srcdoc): saying another opens it anew
   said : String
@@ -57,6 +58,41 @@ fn origin_of(u : String) -> String {
       strs::to_ascii_lower(u.slice(0, i + 3 + end))
     }
     None => ""
+  }
+}
+
+let next_frame_inst : Ref[Int] = Ref::{ v: 1 }
+
+fn alloc_frame_inst() -> Int {
+  let id = next_frame_inst.v
+  next_frame_inst.v = id + 1
+  id
+}
+
+let dead_workers : intmap::IntMap[Bool] = intmap::IntMap::new()
+
+fn release_handed_in(data : String) -> Unit {
+  let mut s = data
+  if s.length() > 0 && s.code_unit_at(0) == 6 {
+    s = s.slice(1, s.length())
+  }
+  if s.length() > 0 && s.code_unit_at(0) == 2 {
+    match str_find(s.slice(1, s.length()), "\u{2}") {
+      Some(k) => {
+        let pid = cdp_parse_int(s.slice(1, k + 1))
+        if pid > 0 {
+          unsafe { js::hand_drop(pid) }
+        }
+        s = s.slice(k + 2, s.length())
+      }
+      None => ()
+    }
+  }
+  if s.length() > 0 && s.code_unit_at(0) == 4 {
+    let did = cdp_parse_int(s.slice(1, s.length()))
+    if did > 0 {
+      unsafe { js::hand_drop(did) }
+    }
   }
 }
 
@@ -156,6 +192,7 @@ fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
     _ => (html::parse("<!doctype html><html><head></head><body></body></html>"), "about:blank")
   }
   let f = Frame::{
+    inst_id: alloc_frame_inst(),
     el: el,
     said: said,
     doc: doc,
@@ -519,6 +556,8 @@ fn start_frame(f : Frame) -> Unit {
   in_context(i, fn() {
     run_prelude()
     if eval("typeof __tick === 'function' && typeof __fvH === 'function'") != "true" {
+      ignore(browsing.delete(i))
+      unsafe { js::drop_context(i) }
       return
     }
     match intmap::get(browsing, i) {
@@ -713,6 +752,7 @@ fn make_worker(
 fn start_worker(w : (Int, String, Int, String, Bool, Bool, String)) -> Unit {
   let (i, url, parent, code, is_classic, is_shared, name) = w
   guard browsing.contains(i) else { return }
+  let failed : Ref[Bool] = Ref::{ v: false }
   in_context(i, fn() {
     run_prelude()
     let mut booted_ok = eval("typeof __tick === 'function' && typeof __fvH === 'function'") == "true"
@@ -743,28 +783,39 @@ fn start_worker(w : (Int, String, Int, String, Bool, Bool, String)) -> Unit {
         Some(b) => b.booted = true
         None => ()
       }
-    } else if is_shared {
-      ignore(browsing.delete(i))
-      let mut k = 0
-      while k < shared_workers.length() {
-        if shared_workers[k].1 == i {
-          ignore(arr_remove_at(shared_workers, k))
-        } else {
-          k += 1
-        }
-      }
+    } else {
+      failed.v = true
     }
   })
+  if failed.v {
+    end_worker(i)
+  }
 }
 
 ///|
 /// A worker ended (terminate(), or close() in it): its timers and messages stop.
 fn end_worker(i : Int) -> Unit {
   if i > 0 {
+    dead_workers.set(i, true)
     idb_drop_ctx(i)
+    // Purge all queued messages to/from this worker and release any handed strong refs
+    let kept : Array[(Int, Int, String, String)] = []
+    for msg in messages {
+      if msg.0 == i || msg.1 == i {
+        release_handed_in(msg.2)
+      } else {
+        kept.push(msg)
+      }
+    }
+    messages.clear()
+    for msg in kept {
+      messages.push(msg)
+    }
   }
   if i > 0 && intmap::get(browsing, i) is Some(b) && b.el is None {
     ignore(browsing.delete(i))
+    ignore(throttled.delete(i))
+    ignore(started_at.delete(i))
     let mut k = 0
     while k < shared_workers.length() {
       if shared_workers[k].1 == i {
@@ -772,6 +823,9 @@ fn end_worker(i : Int) -> Unit {
       } else {
         k += 1
       }
+    }
+    if cur_ctx.v != i {
+      unsafe { js::drop_context(i) }
     }
   }
 }
@@ -860,21 +914,20 @@ let messages : Array[(Int, Int, String, String)] = []
 ///|
 fn deliver_messages() -> Unit {
   drop_gone_frames()
-  let batch_len = messages.length()
-  if batch_len == 0 {
+  if messages.length() == 0 {
     return
   }
   let batch : Array[(Int, Int, String, String)] = []
-  let mut k = 0
-  while k < batch_len {
-    batch.push(arr_remove_at(messages, 0))
-    k += 1
+  for msg in messages {
+    batch.push(msg)
   }
+  messages.clear()
   let later : Array[(Int, Int, String, String)] = []
   for msg in batch {
     let (to, from, data, origin) = msg
-    // (to a worker ended: dropped)
-    if to != 0 && !browsing.contains(to) {
+    // (to or from a worker ended: dropped and handed refs released)
+    if (to != 0 && !browsing.contains(to)) || (from != 0 && dead_workers.contains(from)) {
+      release_handed_in(data)
       continue
     }
     if to != 0 {
@@ -891,12 +944,13 @@ fn deliver_messages() -> Unit {
     }
     in_context(to, fn() { run("\{hk()}.__deliver(" + fvjson::quote(data) + ", " + fvjson::quote(origin) + ", \{from})") })
   }
-  // Prepend deferred unbooted messages ahead of any new messages posted during delivery (FIFO preserved)
+  // Prepend deferred unbooted messages ahead of any new messages posted during delivery (FIFO preserved, O(n))
   if later.length() > 0 {
     let fresh : Array[(Int, Int, String, String)] = []
-    while messages.length() > 0 {
-      fresh.push(arr_remove_at(messages, 0))
+    for msg in messages {
+      fresh.push(msg)
     }
+    messages.clear()
     for msg in later {
       messages.push(msg)
     }
@@ -1005,6 +1059,7 @@ fn navigate_frame(el : html::Node, method : String, url : String, ctype : String
   }
   let said = el.attr("srcdoc").unwrap_or("") + soh_str() + el.attr("src").unwrap_or("")
   let f = Frame::{
+    inst_id: alloc_frame_inst(),
     el: el,
     said: said,
     doc: doc,
@@ -1111,7 +1166,7 @@ let frames_gone : Array[Frame] = []
 fn let_go(f : Frame) -> Unit {
   let mut k = 0
   while k < to_start.length() {
-    if to_start[k].el.uid == f.el.uid {
+    if to_start[k].inst_id == f.inst_id {
       let _ = arr_remove_at(to_start, k)
       break
     }

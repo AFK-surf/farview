@@ -1217,6 +1217,20 @@ static void take_call(const FunctionCallbackInfo<Value>& a) {
   delete it->second;
   handed.erase(it);
 }
+extern "C" void fv_js_hand_drop(int32_t id) {
+  auto it = handed.find(id);
+  if (it == handed.end()) return;
+  it->second->Reset();
+  delete it->second;
+  handed.erase(it);
+}
+extern "C" void fv_js_hand_clear(void) {
+  for (auto& kv : handed) {
+    kv.second->Reset();
+    delete kv.second;
+  }
+  handed.clear();
+}
 
 // __fvWithCaller(f): a function that calls f with the global of the script calling it first, then its own arguments
 // (window.postMessage: a message's source is the window whose script posted it, which may be a same-origin frame's
@@ -1517,6 +1531,7 @@ static Local<ObjectTemplate> get_global_template(Isolate* iso) {
 extern "C" void fv_js_new_context(void) {
   Isolate::Scope is(isolate);
   HandleScope hs(isolate);
+  fv_js_hand_clear();
   destroy_worlds_for_ctx(-1);
   for (auto& kv : modules) delete kv.second;
   modules.clear();
