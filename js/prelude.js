@@ -1805,8 +1805,8 @@
   _makeEnum(EventTarget);
   _makeEnum(Node);
   _makeEnum(Element);
-  const handlerNames = ["abort", "animationend", "animationiteration", "animationstart", "auxclick", "beforeinput", "beforetoggle", "blur", "cancel", "canplay", "canplaythrough", "change", "click", "close", "compositionend", "compositionstart", "compositionupdate", "contextmenu", "copy", "cut", "dblclick", "drag", "dragend", "dragenter", "dragleave", "dragover", "dragstart", "drop", "durationchange", "emptied", "ended", "error", "focus", "focusin", "focusout", "formdata", "gotpointercapture", "input", "invalid", "keydown", "keypress", "keyup", "load", "loadeddata", "loadedmetadata", "loadstart", "lostpointercapture", "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout", "mouseover", "mouseup", "paste", "pause", "play", "playing", "pointercancel", "pointerdown", "pointerenter", "pointerleave", "pointermove", "pointerout", "pointerover", "pointerup", "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "securitypolicyviolation", "seeked", "seeking", "select", "selectionchange", "selectstart", "slotchange", "stalled", "submit", "suspend", "timeupdate", "toggle", "touchcancel", "touchend", "touchmove", "touchstart", "transitioncancel", "transitionend", "transitionrun", "transitionstart", "volumechange", "waiting", "wheel"];
-  const windowHandlers = ["blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "message", "messageerror", "offline", "online", "pagehide", "pageshow", "popstate", "rejectionhandled", "storage", "unhandledrejection", "unload"];
+  const handlerNames = ["abort", "animationend", "animationiteration", "animationstart", "auxclick", "beforeinput", "beforematch", "beforetoggle", "blur", "cancel", "canplay", "canplaythrough", "change", "click", "close", "command", "compositionend", "compositionstart", "compositionupdate", "contextmenu", "copy", "cut", "dblclick", "drag", "dragend", "dragenter", "dragleave", "dragover", "dragstart", "drop", "durationchange", "emptied", "ended", "error", "focus", "focusin", "focusout", "formdata", "gotpointercapture", "input", "invalid", "keydown", "keypress", "keyup", "load", "loadeddata", "loadedmetadata", "loadstart", "lostpointercapture", "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout", "mouseover", "mouseup", "paste", "pause", "play", "playing", "pointercancel", "pointerdown", "pointerenter", "pointerleave", "pointermove", "pointerout", "pointerover", "pointerup", "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "securitypolicyviolation", "seeked", "seeking", "select", "selectionchange", "selectstart", "slotchange", "stalled", "submit", "suspend", "timeupdate", "toggle", "touchcancel", "touchend", "touchmove", "touchstart", "transitioncancel", "transitionend", "transitionrun", "transitionstart", "volumechange", "waiting", "wheel"];
+  const windowHandlers = ["blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "message", "messageerror", "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate", "rejectionhandled", "storage", "unhandledrejection", "unload"];
   const extraWinHandlers = ["visibilitychange", "orientationchange", "devicemotion", "deviceorientation"];
   const handlerValue = v => typeof v === "function" || (typeof v === "object" && v !== null) ? v : null;
   const fromAttribute = (el, k) => { const code = el.getAttribute && el.getAttribute(k); if (code === null || code === undefined) return null; el._onAttr = el._onAttr || {}; const c = el._onAttr[k]; if (c && c.code === code) return c.fn; let fn = null; try { fn = new Function("event", el && el.nodeType === 1 && el !== document.body ? "with(document){with(this){" + code + "\n}}" : code); } catch (e) { report(e); } el._onAttr[k] = { code, fn }; return fn; };
@@ -2417,6 +2417,7 @@
       for (const ctx of _dirtyCanvasCtxs) ctx._flush();
       _dirtyCanvasCtxs.clear();
     }
+    if (_swPumpTimers) { try { _swPumpTimers(); } catch (e) { report(e); } }
     if (_dirtyGLCtxs && _dirtyGLCtxs.size > 0) {
       for (const ctx of _dirtyGLCtxs) ctx._flushGL();
       _dirtyGLCtxs.clear();
@@ -5876,9 +5877,21 @@
   // screen (Proton offers its phone app)
   // and the same on elements and the document (Proton reads "ontouchend" in document, with a Mac UA, as an iPad)
   let touchProtos = null;
+  let _defineWinOn = null;
   { let iw = global.innerWidth; const keys = ["ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel"];
     Object.defineProperty(global, "innerWidth", { configurable: true, enumerable: true, get() { return iw; }, set(v) { iw = v; phoneKeys(); } });
-    const phoneKeys = () => { const phone = phoneTab(); for (const k of keys) { if (phone) { if (!(k in global)) global[k] = null; } else if (global[k] === null) delete global[k]; } if (touchProtos) touchProtos(phone); };
+    const phoneKeys = () => {
+      const phone = phoneTab();
+      for (const k of keys) {
+        if (phone) {
+          if (_defineWinOn) _defineWinOn(k);
+          else if (!(k in global)) global[k] = null;
+        } else if (Object.prototype.hasOwnProperty.call(global, k)) {
+          delete global[k];
+        }
+      }
+      if (touchProtos) touchProtos(phone);
+    };
     global.__fvTabWidth = w => { fvTabW = w; phoneKeys(); }; }
   // notifications: there is no one to show them to, so they are denied, as a browser whose user said no (pages then
   // stop asking)
@@ -6048,6 +6061,7 @@
         configurable: true,
       });
     };
+    _defineWinOn = defineWinOn;
     for (let i = 0; i < handlerNames.length; i++) {
       const name = handlerNames[i];
       if (!isPhoneNow && touchSet.has(name)) continue;
@@ -9637,6 +9651,7 @@
       if (typeof __fvDrain === "function") __fvDrain();
       takeAnims();
     }
+    if (_swPumpTimers) { try { _swPumpTimers(); } catch (e) { report(e); } }
     if (_dirtyGLCtxs && _dirtyGLCtxs.size > 0) {
       for (const ctx of _dirtyGLCtxs) ctx._flushGL();
       _dirtyGLCtxs.clear();
@@ -10104,7 +10119,8 @@
     global.dispatchEvent(new global.HashChangeEvent("hashchange", { oldURL: oldUrl, newURL: newUrl }));
   };
 
-  global.__setUrl = u => { theLocation = new Location(u); theNavigation._initUrl(theLocation.href); };
+  let _syncCookieStore = null;
+  global.__setUrl = u => { theLocation = new Location(u); theNavigation._initUrl(theLocation.href); if (_syncCookieStore) _syncCookieStore(); };
   class History {
     constructor() { throw new TypeError("Illegal constructor"); }
     pushState(s, t, u) {
@@ -10290,6 +10306,7 @@
 
   let theClipboard = null, theSW = null;
   let _swInterceptFetch = null;
+  let _swPumpTimers = null;
   const makeSW = () => {
     const SW_REG_PFX = "__fvsw_reg_v1__/";
     const regs = new Map(); // scope -> { reg, worldKey, scriptURL, sw }
@@ -10328,18 +10345,52 @@
         "  const _b64Enc = (u8) => { const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; let out = ''; for (let i = 0; i < u8.length; i += 3) { const a = u8[i], b = i + 1 < u8.length ? u8[i + 1] : 0, c = i + 2 < u8.length ? u8[i + 2] : 0; out += chars[a >> 2] + chars[((a & 3) << 4) | (b >> 4)] + (i + 1 < u8.length ? chars[((b & 15) << 2) | (c >> 6)] : '=') + (i + 2 < u8.length ? chars[c & 63] : '='); } return out; };\n" +
         "  const _b64Dec = (str) => { if (!str) return new Uint8Array(0); const map = new Int16Array(128).fill(-1); const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; for (let i = 0; i < 64; i++) map[chars.charCodeAt(i)] = i; const clean = String(str).replace(/=+$/, ''); const out = new Uint8Array((clean.length * 3) >> 2); let o = 0; for (let i = 0; i < clean.length; i += 4) { const a = map[clean.charCodeAt(i)], b = map[clean.charCodeAt(i + 1)], c = i + 2 < clean.length ? map[clean.charCodeAt(i + 2)] : 0, d = i + 3 < clean.length ? map[clean.charCodeAt(i + 3)] : 0; out[o++] = (a << 2) | (b >> 4); if (i + 2 < clean.length) out[o++] = ((b & 15) << 4) | (c >> 2); if (i + 3 < clean.length) out[o++] = ((c & 3) << 6) | d; } return out.subarray(0, o); };\n" +
         "  const _utf8Enc = (s) => { const str = String(s); const out = []; for (let i = 0; i < str.length; i++) { let cp = str.charCodeAt(i); if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < str.length) { const lo = str.charCodeAt(++i); cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00)); } if (cp < 0x80) out.push(cp); else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 63)); else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); } return new Uint8Array(out); };\n" +
-        "  const _utf8Dec = (u8) => { let s = ''; for (let i = 0; i < u8.length;) { const c = u8[i++]; if (c < 0x80) s += String.fromCharCode(c); else if ((c & 0xE0) === 0xC0) s += String.fromCharCode(((c & 31) << 6) | (u8[i++] & 63)); else if ((c & 0xF0) === 0xE0) s += String.fromCharCode(((c & 15) << 12) | ((u8[i++] & 63) << 6) | (u8[i++] & 63)); else { const cp = (((c & 7) << 18) | ((u8[i++] & 63) << 12) | ((u8[i++] & 63) << 6) | (u8[i++] & 63)) - 0x10000; s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); } } return s; };\n" +
+        "  const _utf8Dec = (u8) => { let s = ''; for (let i = 0; i < u8.length;) { const c = u8[i]; if (c < 0x80) { s += String.fromCharCode(c); i++; } else if (c >= 0xC2 && c <= 0xDF && i + 1 < u8.length && (u8[i + 1] & 0xC0) === 0x80) { s += String.fromCharCode(((c & 31) << 6) | (u8[i + 1] & 63)); i += 2; } else if (c >= 0xE0 && c <= 0xEF && i + 2 < u8.length && (u8[i + 1] & 0xC0) === 0x80 && (u8[i + 2] & 0xC0) === 0x80 && !(c === 0xE0 && u8[i + 1] < 0xA0) && !(c === 0xED && u8[i + 1] >= 0xA0)) { s += String.fromCharCode(((c & 15) << 12) | ((u8[i + 1] & 63) << 6) | (u8[i + 2] & 63)); i += 3; } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < u8.length && (u8[i + 1] & 0xC0) === 0x80 && (u8[i + 2] & 0xC0) === 0x80 && (u8[i + 3] & 0xC0) === 0x80 && !(c === 0xF0 && u8[i + 1] < 0x90) && !(c === 0xF4 && u8[i + 1] >= 0x90)) { const cp = (((c & 7) << 18) | ((u8[i + 1] & 63) << 12) | ((u8[i + 2] & 63) << 6) | (u8[i + 3] & 63)) - 0x10000; s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); i += 4; } else { s += '\\uFFFD'; i++; } } return s; };\n" +
+        "  const _utf8DecFatal = (u8) => { let s = ''; for (let i = 0; i < u8.length;) { const c = u8[i]; if (c < 0x80) { s += String.fromCharCode(c); i++; } else if (c >= 0xC2 && c <= 0xDF && i + 1 < u8.length && (u8[i + 1] & 0xC0) === 0x80) { s += String.fromCharCode(((c & 31) << 6) | (u8[i + 1] & 63)); i += 2; } else if (c >= 0xE0 && c <= 0xEF && i + 2 < u8.length && (u8[i + 1] & 0xC0) === 0x80 && (u8[i + 2] & 0xC0) === 0x80 && !(c === 0xE0 && u8[i + 1] < 0xA0) && !(c === 0xED && u8[i + 1] >= 0xA0)) { s += String.fromCharCode(((c & 15) << 12) | ((u8[i + 1] & 63) << 6) | (u8[i + 2] & 63)); i += 3; } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < u8.length && (u8[i + 1] & 0xC0) === 0x80 && (u8[i + 2] & 0xC0) === 0x80 && (u8[i + 3] & 0xC0) === 0x80 && !(c === 0xF0 && u8[i + 1] < 0x90) && !(c === 0xF4 && u8[i + 1] >= 0x90)) { const cp = (((c & 7) << 18) | ((u8[i + 1] & 63) << 12) | ((u8[i + 2] & 63) << 6) | (u8[i + 3] & 63)) - 0x10000; s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); i += 4; } else { throw new TypeError('The encoded data was not valid.'); } } return s; };\n" +
         "  const _DOM_CODES = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25 };\n" +
         "  class DOMException extends Error { constructor(msg, name) { super(msg === undefined ? '' : String(msg)); this.name = name === undefined ? 'Error' : String(name); this.code = _DOM_CODES[this.name] || 0; } }\n" +
         "  class TextEncoder {\n" +
         "    get encoding() { return 'utf-8'; }\n" +
         "    encode(s) { return _utf8Enc(s === undefined ? '' : s); }\n" +
-        "    encodeInto(s, dst) { const u = this.encode(s); const n = Math.min(u.length, dst.length); dst.set(u.subarray(0, n)); return { read: String(s === undefined ? '' : s).length, written: n }; }\n" +
+        "    encodeInto(s, dst) {\n" +
+        "      const str = String(s === undefined ? '' : s);\n" +
+        "      let read = 0, written = 0;\n" +
+        "      while (read < str.length) {\n" +
+        "        let cp = str.charCodeAt(read), units = 1;\n" +
+        "        if (cp >= 0xD800 && cp <= 0xDBFF && read + 1 < str.length) {\n" +
+        "          const lo = str.charCodeAt(read + 1);\n" +
+        "          if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00)); units = 2; }\n" +
+        "          else cp = 0xFFFD;\n" +
+        "        } else if (cp >= 0xD800 && cp <= 0xDFFF) { cp = 0xFFFD; }\n" +
+        "        const need = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;\n" +
+        "        if (written + need > dst.length) break;\n" +
+        "        if (need === 1) dst[written++] = cp;\n" +
+        "        else if (need === 2) { dst[written++] = 0xC0 | (cp >> 6); dst[written++] = 0x80 | (cp & 63); }\n" +
+        "        else if (need === 3) { dst[written++] = 0xE0 | (cp >> 12); dst[written++] = 0x80 | ((cp >> 6) & 63); dst[written++] = 0x80 | (cp & 63); }\n" +
+        "        else { dst[written++] = 0xF0 | (cp >> 18); dst[written++] = 0x80 | ((cp >> 12) & 63); dst[written++] = 0x80 | ((cp >> 6) & 63); dst[written++] = 0x80 | (cp & 63); }\n" +
+        "        read += units;\n" +
+        "      }\n" +
+        "      return { read, written };\n" +
+        "    }\n" +
         "  }\n" +
         "  class TextDecoder {\n" +
-        "    constructor(label, o) { const l = String(label === undefined ? 'utf-8' : label).trim().toLowerCase(); if (l !== 'utf-8' && l !== 'utf8' && l !== 'unicode-1-1-utf-8' && l !== 'ascii' && l !== 'us-ascii' && l !== 'latin1' && l !== 'iso-8859-1') this._enc = l; else this._enc = 'utf-8'; this._fatal = !!(o && o.fatal); this._ignoreBOM = !!(o && o.ignoreBOM); }\n" +
+        "    constructor(label, o) {\n" +
+        "      const l = String(label === undefined ? 'utf-8' : label).trim().toLowerCase();\n" +
+        "      if (l === 'utf-8' || l === 'utf8' || l === 'unicode-1-1-utf-8') this._enc = 'utf-8';\n" +
+        "      else if (l === 'ascii' || l === 'us-ascii' || l === 'latin1' || l === 'iso-8859-1' || l === 'windows-1252') this._enc = 'windows-1252';\n" +
+        "      else throw new RangeError(\"Failed to construct 'TextDecoder': The encoding label provided ('\" + label + \"') is invalid.\");\n" +
+        "      this._fatal = !!(o && o.fatal); this._ignoreBOM = !!(o && o.ignoreBOM);\n" +
+        "    }\n" +
         "    get encoding() { return this._enc; } get fatal() { return this._fatal; } get ignoreBOM() { return this._ignoreBOM; }\n" +
-        "    decode(a) { if (a == null) return ''; const u = a instanceof ArrayBuffer ? new Uint8Array(a) : ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(0); let s = _utf8Dec(u); if (!this._ignoreBOM && s.charCodeAt(0) === 0xFEFF) s = s.slice(1); return s; }\n" +
+        "    decode(a) {\n" +
+        "      if (a == null) return '';\n" +
+        "      const u = a instanceof ArrayBuffer ? new Uint8Array(a) : ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(0);\n" +
+        "      let s;\n" +
+        "      if (this._enc === 'windows-1252') { s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return s; }\n" +
+        "      s = this._fatal ? _utf8DecFatal(u) : _utf8Dec(u);\n" +
+        "      if (!this._ignoreBOM && s.charCodeAt(0) === 0xFEFF) s = s.slice(1);\n" +
+        "      return s;\n" +
+        "    }\n" +
         "  }\n" +
         "  const _usv = (v) => { v = String(v); return v.toWellFormed ? v.toWellFormed() : v; };\n" +
         "  const _formDec = (s) => { const bytes = []; const str = String(s).replace(/\\+/g, ' '); for (let i = 0; i < str.length; i++) { if (str[i] === '%' && /^[0-9a-fA-F]{2}/.test(str.slice(i + 1, i + 3))) { bytes.push(parseInt(str.slice(i + 1, i + 3), 16)); i += 2; } else { const enc = _utf8Enc(str[i]); for (let j = 0; j < enc.length; j++) bytes.push(enc[j]); } } return _utf8Dec(new Uint8Array(bytes)); };\n" +
@@ -10388,7 +10439,13 @@
         "  }\n" +
         "  const _resolveUrl = (u) => { const s = String(u); try { return new URL(s, SW_URL).href; } catch (_) { if (/^https?:\\/\\//i.test(s)) return s; if (s.startsWith('//')) return (SW_ORIG.startsWith('https:') ? 'https:' : 'http:') + s; if (s.startsWith('/')) return SW_ORIG + s; const base = SW_URL.slice(0, SW_URL.lastIndexOf('/') + 1) || SW_SCOPE; return base + s.replace(/^\\.\\//, ''); } };\n" +
         "  const _btoa = (s) => { s = String(s); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) throw new DOMException('The string to be encoded contains characters outside of the Latin1 range.', 'InvalidCharacterError'); u[i] = c; } return _b64Enc(u); };\n" +
-        "  const _atob = (s) => { const clean = String(s).replace(/[\\t\\n\\f\\r ]+/g, ''); if (clean.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) throw new DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); const u = _b64Dec(clean); let out = ''; for (let i = 0; i < u.length; i++) out += String.fromCharCode(u[i]); return out; };\n" +
+        "  const _atob = (s) => {\n" +
+        "    let clean = String(s).replace(/[\\t\\n\\f\\r ]+/g, '');\n" +
+        "    if (clean.length % 4 === 0) { clean = clean.replace(/==?$/, ''); }\n" +
+        "    else if (clean.indexOf('=') >= 0 || clean.length % 4 === 1) throw new DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');\n" +
+        "    if (!/^[A-Za-z0-9+/]*$/.test(clean)) throw new DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');\n" +
+        "    const u = _b64Dec(clean); let out = ''; for (let i = 0; i < u.length; i++) out += String.fromCharCode(u[i]); return out;\n" +
+        "  };\n" +
         "  const _t0 = Date.now();\n" +
         "  const _mono0 = _mono ? _mono() : 0;\n" +
         "  const _perf = { timeOrigin: _t0, now() { return _mono ? Math.max(0, _mono() - _mono0) : Math.max(0, Date.now() - _t0); } };\n" +
@@ -10401,13 +10458,14 @@
         "    randomUUID() { _fillRand(_uuidBuf); const b = _uuidBuf; b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; return _uuidHex[b[0]] + _uuidHex[b[1]] + _uuidHex[b[2]] + _uuidHex[b[3]] + '-' + _uuidHex[b[4]] + _uuidHex[b[5]] + '-' + _uuidHex[b[6]] + _uuidHex[b[7]] + '-' + _uuidHex[b[8]] + _uuidHex[b[9]] + '-' + _uuidHex[b[10]] + _uuidHex[b[11]] + _uuidHex[b[12]] + _uuidHex[b[13]] + _uuidHex[b[14]] + _uuidHex[b[15]]; }\n" +
         "  };\n" +
         "  const _sClone = (v, seen) => {\n" +
+        "    if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException('could not be cloned', 'DataCloneError');\n" +
         "    if (v === null || typeof v !== 'object') return v;\n" +
         "    if (!seen) seen = new WeakMap();\n" +
         "    if (seen.has(v)) return seen.get(v);\n" +
         "    if (v instanceof Date) return new Date(v.getTime());\n" +
         "    if (v instanceof RegExp) return new RegExp(v.source, v.flags);\n" +
-        "    if (v instanceof ArrayBuffer) return v.slice(0);\n" +
-        "    if (ArrayBuffer.isView(v)) return v instanceof DataView ? new DataView(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)) : new v.constructor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));\n" +
+        "    if (v instanceof ArrayBuffer) { const out = v.slice(0); seen.set(v, out); return out; }\n" +
+        "    if (ArrayBuffer.isView(v)) { const buf = _sClone(v.buffer, seen); const out = v instanceof DataView ? new DataView(buf, v.byteOffset, v.byteLength) : new v.constructor(buf, v.byteOffset, v.length); seen.set(v, out); return out; }\n" +
         "    if (Array.isArray(v)) { const out = new Array(v.length); seen.set(v, out); for (let i = 0; i < v.length; i++) if (i in v) out[i] = _sClone(v[i], seen); return out; }\n" +
         "    if (v instanceof Map) { const out = new Map(); seen.set(v, out); v.forEach((val, key) => out.set(_sClone(key, seen), _sClone(val, seen))); return out; }\n" +
         "    if (v instanceof Set) { const out = new Set(); seen.set(v, out); v.forEach(val => out.add(_sClone(val, seen))); return out; }\n" +
@@ -10416,7 +10474,7 @@
         "  const _timers = new Map(); let _timerSeq = 1;\n" +
         "  const _setTimer = (fn, delay, interval, args) => { if (typeof fn !== 'function') return 0; const id = _timerSeq++; const ms = Math.max(0, Number(delay) || 0); _timers.set(id, { fn, args, ms, interval, at: Date.now() + ms }); return id; };\n" +
         "  const _clearTimer = (id) => { _timers.delete(id | 0); };\n" +
-        "  self.__fvPumpTimers = () => { const now = Date.now(); let ran = 0; for (const [id, t] of [..._timers.entries()]) { if (ran >= 64) break; if (!_timers.has(id) || t.at > now) continue; ran++; if (t.interval) t.at = now + Math.max(1, t.ms); else _timers.delete(id); try { t.fn.apply(self, t.args); } catch (e) { op(23, 2, 0, String(e)); } } return String(ran); };\n" +
+        "  Object.defineProperty(self, '__fvPumpTimers', { configurable: true, enumerable: false, writable: true, value: () => { const now = Date.now(); let ran = 0; for (const [id, t] of [..._timers.entries()]) { if (ran >= 64) break; if (!_timers.has(id) || t.at > now) continue; ran++; if (t.interval) t.at = now + Math.max(1, t.ms); else _timers.delete(id); try { t.fn.apply(self, t.args); } catch (e) { op(23, 2, 0, String(e)); } } return ran + ':' + _timers.size; } });\n" +
         "  class Headers {\n" +
         "    constructor(init) { this._m = new Map(); if (init instanceof Headers) init.forEach((v, k) => this.append(k, v)); else if (Array.isArray(init)) { for (const p of init) if (p && p.length >= 2) this.append(p[0], p[1]); } else if (init && typeof init === 'object') { for (const k of Object.keys(init)) this.set(k, init[k]); } }\n" +
         "    get(k) { const v = this._m.get(String(k).toLowerCase()); return v === undefined ? null : v; }\n" +
@@ -10549,7 +10607,7 @@
         "  }\n" +
         "  class WorkerGlobalScope extends EventTarget {}\n" +
         "  class ServiceWorkerGlobalScope extends WorkerGlobalScope {}\n" +
-        "  for (const _C of [WorkerGlobalScope, ServiceWorkerGlobalScope, EventTarget]) Object.defineProperty(_C, Symbol.hasInstance, { configurable: true, value: o => o === self || Function.prototype[Symbol.hasInstance].call(_C, o) });\n" +
+        "  for (const _C of [WorkerGlobalScope, ServiceWorkerGlobalScope]) Object.defineProperty(_C, Symbol.hasInstance, { configurable: true, value(o) { return (this === _C && o === self) || Function.prototype[Symbol.hasInstance].call(this, o); } });\n" +
         "  class ExtendableEvent extends Event {\n" +
         "    constructor(type) { super(type); this._promises = []; }\n" +
         "    waitUntil(p) { this._promises.push(Promise.resolve(p)); }\n" +
@@ -10571,13 +10629,19 @@
         "  self.__fvFetchReqs = [];\n" +
         "  const _pendingFetches = new Map();\n" +
         "  let _fetchSeq = 1;\n" +
-        "  self.fetch = (input, init) => new Promise((resolve, reject) => {\n" +
-        "    const req = input instanceof Request ? input : new Request(input, init);\n" +
-        "    const id = _fetchSeq++;\n" +
-        "    const hdrs = []; req.headers.forEach((v, k) => hdrs.push([k, v]));\n" +
-        "    _pendingFetches.set(id, { resolve, reject });\n" +
-        "    self.__fvFetchReqs.push({ id, url: req.url, method: req.method, headers: hdrs, body: req._body });\n" +
-        "  });\n" +
+        "  self.fetch = (input, init) => {\n" +
+        "    const sig = (init && init.signal) || (input && input.signal) || null;\n" +
+        "    if (sig && sig.aborted) return Promise.reject(sig.reason === undefined ? new DOMException('The operation was aborted.', 'AbortError') : sig.reason);\n" +
+        "    return new Promise((resolve, reject) => {\n" +
+        "      let settled = false;\n" +
+        "      const req = input instanceof Request ? input : new Request(input, init);\n" +
+        "      const id = _fetchSeq++;\n" +
+        "      const hdrs = []; req.headers.forEach((v, k) => hdrs.push([k, v]));\n" +
+        "      if (sig && typeof sig.addEventListener === 'function') sig.addEventListener('abort', () => { if (!settled) { settled = true; _pendingFetches.delete(id); reject(sig.reason === undefined ? new DOMException('The operation was aborted.', 'AbortError') : sig.reason); } });\n" +
+        "      _pendingFetches.set(id, { resolve: v => { if (!settled) { settled = true; resolve(v); } }, reject: e => { if (!settled) { settled = true; reject(e); } } });\n" +
+        "      self.__fvFetchReqs.push({ id, url: req.url, method: req.method, headers: hdrs, body: req._body });\n" +
+        "    });\n" +
+        "  };\n" +
         "  self.__fvTakeFetchReqs = () => JSON.stringify(self.__fvFetchReqs.splice(0));\n" +
         "  self.__fvResolveFetch = (id, jsonStr) => {\n" +
         "    const p = _pendingFetches.get(id); if (!p) return;\n" +
@@ -10586,16 +10650,34 @@
         "    if (obj.error) p.reject(new TypeError(obj.error));\n" +
         "    else p.resolve(new Response(_b64Dec(obj.bodyB64 || ''), { status: obj.status || 200, statusText: obj.statusText || '', headers: obj.headers || [], url: obj.url || '' }));\n" +
         "  };\n" +
+        "  const _JS_MIMES = new Set(['text/javascript', 'application/javascript', 'application/x-javascript', 'text/ecmascript', 'application/ecmascript', 'application/x-ecmascript', 'text/x-ecmascript', 'text/x-javascript', 'text/jscript', 'text/livescript', 'text/javascript1.0', 'text/javascript1.1', 'text/javascript1.2', 'text/javascript1.3', 'text/javascript1.4', 'text/javascript1.5']);\n" +
         "  self.importScripts = (...urls) => {\n" +
+        "    const resolvedList = [];\n" +
         "    for (let i = 0; i < urls.length; i++) {\n" +
-        "      let resolved;\n" +
-        "      try { resolved = new URL(String(urls[i]), SW_URL).href; } catch (_) { throw new DOMException(\"The URL '\" + urls[i] + \"' is invalid.\", 'SyntaxError'); }\n" +
-        "      const ans = String(op(62, 0, 0, 'GET\\u0001' + resolved, '\\u0002'));\n" +
+        "      let u;\n" +
+        "      try { u = new URL(String(urls[i]), SW_URL); } catch (_) { throw new DOMException(\"The URL '\" + urls[i] + \"' is invalid.\", 'SyntaxError'); }\n" +
+        "      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new DOMException(\"The script at '\" + u.href + \"' has an unsupported scheme.\", 'NetworkError');\n" +
+        "      resolvedList.push(u);\n" +
+        "    }\n" +
+        "    for (let i = 0; i < resolvedList.length; i++) {\n" +
+        "      const u = resolvedList[i];\n" +
+        "      const resolved = u.href;\n" +
+        "      const flags = u.origin !== SW_ORIG ? 4 : 0;\n" +
+        "      const ans = String(op(62, flags, 0, 'GET\\u0001' + resolved, '\\u0002'));\n" +
         "      const s1 = ans.indexOf('\\u0001');\n" +
         "      const status = s1 > 0 ? parseInt(ans.slice(0, s1), 10) : 0;\n" +
         "      const s2 = s1 >= 0 ? ans.indexOf('\\u0001', s1 + 1) : -1;\n" +
         "      const s3 = s2 >= 0 ? ans.indexOf('\\u0001', s2 + 1) : -1;\n" +
         "      if (!(status >= 200 && status < 300) || s3 < 0) throw new DOMException(\"Failed to load script '\" + resolved + \"' (HTTP \" + status + \")\", 'NetworkError');\n" +
+        "      const hdrRaw = ans.slice(s1 + 1, s2);\n" +
+        "      let mime = '';\n" +
+        "      for (const ln of hdrRaw.split(/\\r?\\n/)) {\n" +
+        "        const col = ln.indexOf(':');\n" +
+        "        if (col > 0 && ln.slice(0, col).trim().toLowerCase() === 'content-type') {\n" +
+        "          mime = ln.slice(col + 1).split(';')[0].trim().toLowerCase();\n" +
+        "        }\n" +
+        "      }\n" +
+        "      if (!_JS_MIMES.has(mime)) throw new DOMException(\"Refused to execute script '\" + resolved + \"' because its MIME type '\" + mime + \"' is not executable.\", 'NetworkError');\n" +
         "      (0, eval)(ans.slice(s3 + 1) + '\\n//# sourceURL=' + resolved);\n" +
         "    }\n" +
         "  };\n" +
@@ -10606,11 +10688,60 @@
         "    get(id) { return id === 'client-0' ? Promise.resolve({ id: 'client-0', url: PAGE_URL, type: 'window', postMessage(d) { self.__fvClientOutbox.push(d); } }) : Promise.resolve(undefined); }\n" +
         "  };\n" +
         "  self.registration = { scope: SW_SCOPE, unregister() { return Promise.resolve(true); } };\n" +
-        "  let _locObj = { href: SW_URL, origin: SW_ORIG, protocol: SW_ORIG.startsWith('https:') ? 'https:' : 'http:', host: '', hostname: '', port: '', pathname: '/', search: '', hash: '', toString() { return this.href; } };\n" +
-        "  try { const _lu = new URL(SW_URL); _locObj = { href: _lu.href, origin: _lu.origin, protocol: _lu.protocol, host: _lu.host, hostname: _lu.hostname, port: _lu.port, pathname: _lu.pathname, search: _lu.search, hash: _lu.hash, toString() { return this.href; } }; } catch (_) {}\n" +
+        "  let _lp = { href: SW_URL, origin: SW_ORIG, protocol: SW_ORIG.startsWith('https:') ? 'https:' : 'http:', host: '', hostname: '', port: '', pathname: '/', search: '', hash: '' };\n" +
+        "  try { const _lu = new URL(SW_URL); _lp = { href: _lu.href, origin: _lu.origin, protocol: _lu.protocol, host: _lu.host, hostname: _lu.hostname, port: _lu.port, pathname: _lu.pathname, search: _lu.search, hash: _lu.hash }; } catch (_) {}\n" +
+        "  const _locObj = { toString() { return _lp.href; } };\n" +
+        "  for (const _lk of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {\n" +
+        "    Object.defineProperty(_locObj, _lk, { enumerable: true, configurable: false, get() { return _lp[_lk]; } });\n" +
+        "  }\n" +
         "  self.location = _locObj;\n" +
         "  self.origin = SW_ORIG;\n" +
         "  self.isSecureContext = SW_ORIG.startsWith('https://') || /^http:\\/\\/(localhost|127\\.0\\.0\\.1)(:|$)/.test(SW_ORIG);\n" +
+        "  const _lockState = new Map();\n" +
+        "  const _lockPump = (name) => {\n" +
+        "    const st = _lockState.get(name); if (!st) return;\n" +
+        "    while (st.pending.length > 0) {\n" +
+        "      const next = st.pending[0];\n" +
+        "      const canRun = next.mode === 'shared' ? st.held.every(h => h.mode === 'shared') : st.held.length === 0;\n" +
+        "      if (!canRun) break;\n" +
+        "      st.pending.shift();\n" +
+        "      const lockObj = { name, mode: next.mode };\n" +
+        "      st.held.push(lockObj);\n" +
+        "      Promise.resolve().then(() => next.fn(lockObj)).then(\n" +
+        "        v => { const idx = st.held.indexOf(lockObj); if (idx >= 0) st.held.splice(idx, 1); next.resolve(v); _lockPump(name); },\n" +
+        "        e => { const idx = st.held.indexOf(lockObj); if (idx >= 0) st.held.splice(idx, 1); next.reject(e); _lockPump(name); }\n" +
+        "      );\n" +
+        "    }\n" +
+        "    if (st.held.length === 0 && st.pending.length === 0) _lockState.delete(name);\n" +
+        "  };\n" +
+        "  const _locksObj = {\n" +
+        "    request(name, optsOrCb, maybeCb) {\n" +
+        "      const hasOpts = typeof optsOrCb === 'object' && optsOrCb !== null;\n" +
+        "      const opts = hasOpts ? optsOrCb : {};\n" +
+        "      const fn = hasOpts ? maybeCb : optsOrCb;\n" +
+        "      if (typeof fn !== 'function') return Promise.reject(new TypeError('Lock callback must be a function'));\n" +
+        "      const nm = String(name);\n" +
+        "      const mode = opts.mode === 'shared' ? 'shared' : 'exclusive';\n" +
+        "      let st = _lockState.get(nm);\n" +
+        "      if (!st) { st = { held: [], pending: [] }; _lockState.set(nm, st); }\n" +
+        "      if (opts.ifAvailable) {\n" +
+        "        const avail = mode === 'shared' ? st.held.every(h => h.mode === 'shared') && st.pending.length === 0 : st.held.length === 0;\n" +
+        "        if (!avail) return Promise.resolve().then(() => fn(null));\n" +
+        "      }\n" +
+        "      return new Promise((resolve, reject) => {\n" +
+        "        st.pending.push({ name: nm, mode, fn, resolve, reject });\n" +
+        "        _lockPump(nm);\n" +
+        "      });\n" +
+        "    },\n" +
+        "    query() {\n" +
+        "      const held = [], pending = [];\n" +
+        "      for (const st of _lockState.values()) {\n" +
+        "        for (const h of st.held) held.push({ name: h.name, mode: h.mode });\n" +
+        "        for (const p of st.pending) pending.push({ name: p.name, mode: p.mode });\n" +
+        "      }\n" +
+        "      return Promise.resolve({ held, pending });\n" +
+        "    }\n" +
+        "  };\n" +
         "  const _swNavLangs = Object.freeze(Array.isArray(NAV_INFO.languages) && NAV_INFO.languages.length ? NAV_INFO.languages.slice() : [NAV_INFO.language || 'en-US']);\n" +
         "  self.navigator = {\n" +
         "    userAgent: NAV_INFO.userAgent || '',\n" +
@@ -10622,7 +10753,7 @@
         "    appVersion: NAV_INFO.appVersion || '',\n" +
         "    vendor: NAV_INFO.vendor || '',\n" +
         "    permissions: { query() { return Promise.resolve({ state: 'denied', onchange: null, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } }); } },\n" +
-        "    locks: { request(name, opts, cb) { const fn = typeof opts === 'function' ? opts : cb; return Promise.resolve().then(() => fn ? fn({ name: String(name), mode: (opts && typeof opts === 'object' && opts.mode) || 'exclusive' }) : undefined); }, query() { return Promise.resolve({ held: [], pending: [] }); } },\n" +
+        "    locks: _locksObj,\n" +
         "    storage: { getDirectory() { return Promise.reject(new DOMException('OPFS unavailable', 'NotSupportedError')); }, estimate() { return Promise.resolve({ quota: 0, usage: 0 }); }, persisted() { return Promise.resolve(false); }, persist() { return Promise.resolve(false); } }\n" +
         "  };\n" +
         "  self.caches = cachesObj; self.Cache = Cache;\n" +
@@ -10682,7 +10813,10 @@
     };
     const pumpSwFetches = (worldKey) => {
       if (!fvWorld) return false;
-      fvWorld("eval", worldKey, "__fvPumpTimers()");
+      const tRes = fvWorld("eval", worldKey, "__fvPumpTimers()");
+      if (tRes && tRes !== "0:0" && !tRes.startsWith("!error:")) {
+        deliverOutbox(worldKey, container);
+      }
       const reqsJson = fvWorld("eval", worldKey, "__fvTakeFetchReqs()");
       if (!reqsJson || reqsJson === "[]" || reqsJson.startsWith("!error:")) return false;
       let reqs = [];
@@ -10953,6 +11087,17 @@
         return new Response(b64ToU8(obj.bodyB64 || ""), { status: obj.status || 200, statusText: obj.statusText || "", headers: h, url: obj.url || url, _type: "basic" });
       });
     };
+    _swPumpTimers = () => {
+      if (!fvWorld || regs.size === 0) return;
+      for (const entry of regs.values()) {
+        const tRes = fvWorld("eval", entry.worldKey, "__fvPumpTimers()");
+        if (tRes && !tRes.startsWith("!error:")) {
+          const colon = tRes.indexOf(":");
+          const ran = colon > 0 ? parseInt(tRes.slice(0, colon), 10) : 0;
+          if (ran > 0) deliverOutbox(entry.worldKey, container);
+        }
+      }
+    };
     restorePersisted();
     return container;
   };
@@ -11028,9 +11173,13 @@
   global.navigator = Object.create(Navigator.prototype);
   // WHATWG Cookie Store API (window.cookieStore, CookieStore, CookieChangeEvent)
   const _csKey = Symbol("cookieStore");
-  const _csNormSameSite = v => {
-    const s = String(v === undefined || v === null ? "lax" : v).toLowerCase();
-    return s === "strict" || s === "none" ? s : "lax";
+  const _csCtrlRe = /[\x00-\x1f\x7f;\r\n]/;
+  const _csValidSameSite = new Set(["strict", "lax", "none"]);
+  const _csParseSameSite = v => {
+    if (v === undefined || v === null) return "strict";
+    const s = String(v).toLowerCase();
+    if (!_csValidSameSite.has(s)) throw new TypeError("Failed to execute cookieStore operation: invalid sameSite value '" + v + "'");
+    return s;
   };
   const _csParseAll = () => {
     const rawCookies = String(call(63, 0, 0, ""));
@@ -11043,29 +11192,56 @@
       const part = parts[i].trim();
       if (!part) continue;
       const eq = part.indexOf("=");
-      if (eq <= 0) continue;
-      const name = part.slice(0, eq).trim();
-      if (!name) continue;
+      const name = eq < 0 ? "" : part.slice(0, eq).trim();
+      const val = eq < 0 ? part : part.slice(eq + 1);
+      if (!name && !val) continue;
       out.push({
         name,
-        value: part.slice(eq + 1),
+        value: val,
         domain: dom,
         path: "/",
         expires: null,
         secure: isSec,
-        sameSite: "lax",
+        sameSite: "strict",
         partitioned: false,
       });
     }
     return out;
   };
-  const _csValidName = name => typeof name === "string" && name.length > 0 && !/[;\r\n=]/.test(name);
+  const _csValidName = name => typeof name === "string" && !_csCtrlRe.test(name) && name.indexOf("=") < 0;
+  const _csValidVal = val => typeof val === "string" && !_csCtrlRe.test(val);
+  const _csValidPath = p => typeof p === "string" && p.startsWith("/") && !_csCtrlRe.test(p);
+  const _csValidDomain = d => typeof d === "string" && (d === "" || (!d.startsWith(".") && !/\s/.test(d) && !_csCtrlRe.test(d)));
+  const _csNeedsSecure = (name, partitioned) => partitioned || location.protocol === "https:" || name.startsWith("__Host-") || name.startsWith("__Secure-");
+  const _csBuildAttrs = (name, val, path, domain, sameSite, partitioned, expiresMs, maxAge, isDelete) => {
+    const attrs = [name === "" ? val : name + "=" + val, "Path=" + path];
+    if (domain) attrs.push("Domain=" + domain);
+    if (isDelete) {
+      attrs.push("Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+    } else if (maxAge !== null) {
+      attrs.push("Max-Age=" + Math.trunc(maxAge));
+    } else if (expiresMs !== null) {
+      attrs.push("Expires=" + new Date(expiresMs).toUTCString());
+    }
+    if (!isDelete) attrs.push("SameSite=" + (sameSite === "strict" ? "Strict" : sameSite === "none" ? "None" : "Lax"));
+    if (_csNeedsSecure(name, partitioned)) attrs.push("Secure");
+    if (partitioned) attrs.push("Partitioned");
+    return attrs.join("; ");
+  };
+  const _csCheckQueryUrl = opts => {
+    if (!opts || typeof opts !== "object" || opts.url === undefined) return true;
+    let u;
+    try { u = new URL(String(opts.url), location.href); } catch (_) { return false; }
+    return u.origin === location.origin;
+  };
   class CookieChangeEvent extends Event {
     constructor(type, init = {}) {
-      super(type);
+      super(type, init);
       const o = init && typeof init === "object" ? init : {};
-      this.changed = Object.freeze(Array.isArray(o.changed) ? o.changed.slice() : []);
-      this.deleted = Object.freeze(Array.isArray(o.deleted) ? o.deleted.slice() : []);
+      const ch = Object.freeze(Array.isArray(o.changed) ? o.changed.slice() : []);
+      const dl = Object.freeze(Array.isArray(o.deleted) ? o.deleted.slice() : []);
+      Object.defineProperty(this, "changed", { get: () => ch, enumerable: true, configurable: false });
+      Object.defineProperty(this, "deleted", { get: () => dl, enumerable: true, configurable: false });
     }
   }
   class CookieStore extends EventTarget {
@@ -11078,14 +11254,24 @@
       if (arguments.length === 0 || nameOrOptions === undefined) {
         return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': 1 argument required"));
       }
-      const name = typeof nameOrOptions === "string" ? nameOrOptions : (nameOrOptions && nameOrOptions.name !== undefined ? String(nameOrOptions.name) : undefined);
-      if (name === undefined) {
-        return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': name is required"));
+      const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
+      if (isObj && !_csCheckQueryUrl(nameOrOptions)) {
+        return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': URL must match the document origin"));
       }
-      const found = _csParseAll().find(c => c.name === name) || null;
+      const hasUrl = isObj && nameOrOptions.url !== undefined;
+      const name = typeof nameOrOptions === "string" ? nameOrOptions : (isObj && nameOrOptions.name !== undefined ? String(nameOrOptions.name) : undefined);
+      if (name === undefined && !hasUrl) {
+        return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': name or url is required"));
+      }
+      const all = _csParseAll();
+      const found = name === undefined ? (all[0] || null) : (all.find(c => c.name === name) || null);
       return Promise.resolve(found);
     }
     getAll(nameOrOptions) {
+      const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
+      if (isObj && !_csCheckQueryUrl(nameOrOptions)) {
+        return Promise.reject(new TypeError("Failed to execute 'getAll' on 'CookieStore': URL must match the document origin"));
+      }
       const all = _csParseAll();
       if (nameOrOptions === undefined || nameOrOptions === null) return Promise.resolve(all);
       const name = typeof nameOrOptions === "string" ? nameOrOptions : (nameOrOptions.name !== undefined ? String(nameOrOptions.name) : undefined);
@@ -11093,41 +11279,72 @@
     }
     set(nameOrOptions, value) {
       const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
-      const name = isObj ? nameOrOptions.name : (nameOrOptions === undefined ? "" : String(nameOrOptions));
-      const val = isObj ? (nameOrOptions.value === undefined ? "" : String(nameOrOptions.value)) : (value === undefined ? "" : String(value));
+      if (isObj) {
+        if (nameOrOptions.name === undefined || nameOrOptions.value === undefined) {
+          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': name and value are required"));
+        }
+      } else if (arguments.length < 2 || nameOrOptions === undefined || value === undefined) {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': 2 arguments required"));
+      }
+      const name = isObj ? String(nameOrOptions.name) : String(nameOrOptions);
+      const val = isObj ? String(nameOrOptions.value) : String(value);
       if (!_csValidName(name)) {
         return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid cookie name"));
       }
-      if (/[;\r\n]/.test(val)) {
+      if (!_csValidVal(val)) {
         return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid cookie value"));
       }
+      if (name === "" && val === "") {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': cookie name and value cannot both be empty"));
+      }
       const path = isObj && nameOrOptions.path !== undefined ? String(nameOrOptions.path) : "/";
+      if (!_csValidPath(path)) {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': path must start with '/' and contain no invalid characters"));
+      }
       const domain = isObj && nameOrOptions.domain !== undefined && nameOrOptions.domain !== null ? String(nameOrOptions.domain) : "";
-      const sameSite = _csNormSameSite(isObj ? nameOrOptions.sameSite : "lax");
+      if (!_csValidDomain(domain)) {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid domain"));
+      }
+      let sameSite;
+      try { sameSite = _csParseSameSite(isObj ? nameOrOptions.sameSite : undefined); } catch (e) { return Promise.reject(e); }
       const partitioned = !!(isObj && nameOrOptions.partitioned);
-      const expiresRaw = isObj ? nameOrOptions.expires : undefined;
-      const expiresMs = expiresRaw === undefined || expiresRaw === null ? null : Number(expiresRaw instanceof Date ? expiresRaw.getTime() : expiresRaw);
+      const hasExp = isObj && nameOrOptions.expires !== undefined && nameOrOptions.expires !== null;
+      const hasMaxAge = isObj && nameOrOptions.maxAge !== undefined && nameOrOptions.maxAge !== null;
+      if (hasExp && hasMaxAge) {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': cannot specify both expires and maxAge"));
+      }
+      let expiresMs = null, maxAge = null;
+      if (hasExp) {
+        expiresMs = Number(nameOrOptions.expires instanceof Date ? nameOrOptions.expires.getTime() : nameOrOptions.expires);
+        if (!Number.isFinite(expiresMs)) {
+          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': expires must be finite"));
+        }
+      }
+      if (hasMaxAge) {
+        maxAge = Number(nameOrOptions.maxAge);
+        if (!Number.isFinite(maxAge)) {
+          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': maxAge must be finite"));
+        }
+      }
+      const line = _csBuildAttrs(name, val, path, domain, sameSite, partitioned, expiresMs, maxAge, false);
+      if (new TextEncoder().encode(line).length > 4096) {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': cookie exceeds maximum size of 4096 bytes"));
+      }
       const prev = _csParseAll().find(c => c.name === name) || null;
-      const attrs = [name + "=" + val, "Path=" + path];
-      if (domain) attrs.push("Domain=" + domain);
-      if (expiresMs !== null && Number.isFinite(expiresMs)) attrs.push("Expires=" + new Date(expiresMs).toUTCString());
-      attrs.push("SameSite=" + (sameSite === "strict" ? "Strict" : sameSite === "none" ? "None" : "Lax"));
-      const isSec = location.protocol === "https:" || partitioned;
-      if (isSec) attrs.push("Secure");
-      if (partitioned) attrs.push("Partitioned");
-      call(64, 0, 0, attrs.join("; "));
-      const expired = expiresMs !== null && Number.isFinite(expiresMs) && expiresMs <= Date.now();
+      call(64, 0, 0, line);
+      const expired = (maxAge !== null && maxAge <= 0) || (expiresMs !== null && expiresMs <= Date.now());
       const after = _csParseAll().find(c => c.name === name) || null;
+      const isSec = _csNeedsSecure(name, partitioned);
       if (expired) {
-        if (prev) {
+        if (prev && !after) {
           this.dispatchEvent(new CookieChangeEvent("change", {
             changed: [],
-            deleted: [{ name, value: "", domain: domain || prev.domain, path, expires: null, secure: isSec, sameSite, partitioned }],
+            deleted: [{ name, value: undefined, domain: domain || prev.domain, path, expires: null, secure: isSec, sameSite, partitioned }],
           }));
         }
       } else if (after && (!prev || prev.value !== after.value)) {
         this.dispatchEvent(new CookieChangeEvent("change", {
-          changed: [{ name, value: after.value, domain: domain || after.domain, path, expires: expiresMs !== null && Number.isFinite(expiresMs) ? expiresMs : null, secure: isSec, sameSite, partitioned }],
+          changed: [{ name, value: after.value, domain: domain || after.domain, path, expires: maxAge !== null ? Date.now() + maxAge * 1000 : expiresMs, secure: isSec, sameSite, partitioned }],
           deleted: [],
         }));
       }
@@ -11135,30 +11352,49 @@
     }
     delete(nameOrOptions) {
       const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
-      const name = isObj ? nameOrOptions.name : (nameOrOptions === undefined ? "" : String(nameOrOptions));
+      if (isObj && nameOrOptions.name === undefined) {
+        return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': name is required"));
+      }
+      if (!isObj && (arguments.length === 0 || nameOrOptions === undefined)) {
+        return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': 1 argument required"));
+      }
+      const name = isObj ? String(nameOrOptions.name) : String(nameOrOptions);
       if (!_csValidName(name)) {
         return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': invalid cookie name"));
       }
       const path = isObj && nameOrOptions.path !== undefined ? String(nameOrOptions.path) : "/";
+      if (!_csValidPath(path)) {
+        return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': path must start with '/' and contain no invalid characters"));
+      }
       const domain = isObj && nameOrOptions.domain !== undefined && nameOrOptions.domain !== null ? String(nameOrOptions.domain) : "";
+      if (!_csValidDomain(domain)) {
+        return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': invalid domain"));
+      }
       const partitioned = !!(isObj && nameOrOptions.partitioned);
       const prev = _csParseAll().find(c => c.name === name) || null;
-      const attrs = [name + "=", "Path=" + path];
-      if (domain) attrs.push("Domain=" + domain);
-      attrs.push("Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT");
-      if (partitioned) attrs.push("Partitioned");
-      call(64, 0, 0, attrs.join("; "));
-      if (prev) {
+      const line = _csBuildAttrs(name, "", path, domain, "strict", partitioned, null, 0, true);
+      call(64, 0, 0, line);
+      const after = _csParseAll().find(c => c.name === name) || null;
+      if (prev && !after) {
         this.dispatchEvent(new CookieChangeEvent("change", {
           changed: [],
-          deleted: [{ name, value: "", domain: domain || prev.domain, path, expires: null, secure: location.protocol === "https:" || partitioned, sameSite: "lax", partitioned }],
+          deleted: [{ name, value: undefined, domain: domain || prev.domain, path, expires: null, secure: _csNeedsSecure(name, partitioned), sameSite: "strict", partitioned }],
         }));
       }
       return Promise.resolve(undefined);
     }
   }
+  const _theCookieStore = new CookieStore(_csKey);
   defGlobals({ CookieStore, CookieChangeEvent });
-  Object.defineProperty(global, "cookieStore", { value: new CookieStore(_csKey), writable: true, enumerable: true, configurable: true });
+  _syncCookieStore = () => {
+    if (!_fvIsWorker && global.isSecureContext) {
+      if (!Object.prototype.hasOwnProperty.call(global, "cookieStore")) {
+        Object.defineProperty(global, "cookieStore", { value: _theCookieStore, writable: true, enumerable: true, configurable: true });
+      }
+    } else if (Object.prototype.hasOwnProperty.call(global, "cookieStore")) {
+      delete global.cookieStore;
+    }
+  };
   class Screen {
     constructor() { throw new TypeError("Illegal constructor"); }
     get width() { return phoneTab() ? global.innerWidth : Math.max(1440, global.innerWidth); }
@@ -11244,6 +11480,7 @@
     workerParent = parent; workerOwn = own;
     try { Object.defineProperty(global, "document", { value: undefined, writable: true, configurable: true }); } catch (e) {}
     try { Object.defineProperty(global, "window", { value: undefined, writable: true, configurable: true }); } catch (e) {}
+    try { delete global.cookieStore; } catch (e) {}
     if (_fvIsSharedWorker) {
       global.name = wname || "";
       global.onconnect = null;
@@ -16966,6 +17203,7 @@
       } else if (item.ev === "dcopen") {
         const dc = pc._dcs.get(item.cid);
         if (dc && dc.readyState === "connecting") {
+          dc._openPending = false;
           dc.id = item.sid;
           dc.readyState = "open";
           _rtcFire(dc, "open", new Event("open"));
@@ -16975,27 +17213,43 @@
         if (!dc) {
           dc = new RTCDataChannel(pc, item.cid, item.label, item.init);
           dc.readyState = "open";
+          dc._openPending = true;
           pc._dcs.set(item.cid, dc);
           const ev = new Event("datachannel");
           ev.channel = dc;
           _rtcFire(pc, "datachannel", ev);
           Promise.resolve().then(() => {
-            if (dc.readyState === "open") _rtcFire(dc, "open", new Event("open"));
+            if (dc._openPending && dc.readyState === "open") {
+              dc._openPending = false;
+              _rtcFire(dc, "open", new Event("open"));
+            }
           });
         }
       } else if (item.ev === "dcmsg") {
         const dc = pc._dcs.get(item.cid);
         if (dc && dc.readyState === "open") {
-          const ev = new Event("message");
-          ev.data = item.binary ? _rtcB64Decode(item.data) : item.data;
-          _rtcFire(dc, "message", ev);
+          if (dc._openPending) {
+            dc._openPending = false;
+            _rtcFire(dc, "open", new Event("open"));
+          }
+          if (dc.readyState === "open") {
+            const ev = new Event("message");
+            ev.data = item.binary ? _rtcB64Decode(item.data) : item.data;
+            _rtcFire(dc, "message", ev);
+          }
         }
       } else if (item.ev === "dclow") {
         const dc = pc._dcs.get(item.cid);
         if (dc) _rtcFire(dc, "bufferedamountlow", new Event("bufferedamountlow"));
       } else if (item.ev === "dcclose") {
         const dc = pc._dcs.get(item.cid);
-        if (dc) dc._closed();
+        if (dc) {
+          if (dc._openPending) {
+            dc._openPending = false;
+            if (dc.readyState === "open") _rtcFire(dc, "open", new Event("open"));
+          }
+          dc._closed();
+        }
       }
     }
   };
