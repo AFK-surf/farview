@@ -65,6 +65,10 @@ pub fn storage_now_unix() -> Int64 {
   unsafe { nm_epoch_ms() } / 1000L
 }
 
+pub fn storage_now_ms() -> Int64 {
+  unsafe { nm_epoch_ms() }
+}
+
 fn st_normalize_dir(dir : String) -> String {
   let mut end = dir.length()
   while end > 1 && dir.code_unit_at(end - 1).to_int() == 47 {
@@ -73,10 +77,12 @@ fn st_normalize_dir(dir : String) -> String {
   dir.slice(0, end)
 }
 
-let k_schema_sql : String =
-"PRAGMA journal_mode=WAL;" +
-"PRAGMA synchronous=NORMAL;" +
+let k_pragmas_sql : String =
 "PRAGMA busy_timeout=5000;" +
+"PRAGMA journal_mode=WAL;" +
+"PRAGMA synchronous=NORMAL;"
+
+let k_schema_sql : String =
 "CREATE TABLE IF NOT EXISTS idb_kv (" +
 "  partition_key TEXT NOT NULL," +
 "  origin TEXT NOT NULL," +
@@ -84,6 +90,67 @@ let k_schema_sql : String =
 "  val_blob BLOB NOT NULL," +
 "  updated_at INTEGER NOT NULL," +
 "  PRIMARY KEY (partition_key, origin, store_key)" +
+");" +
+"CREATE TABLE IF NOT EXISTS idb_databases (" +
+"  partition_key TEXT NOT NULL," +
+"  origin TEXT NOT NULL," +
+"  db_name TEXT NOT NULL," +
+"  version INTEGER NOT NULL," +
+"  db_gen INTEGER NOT NULL DEFAULT 1," +
+"  PRIMARY KEY (partition_key, origin, db_name)" +
+");" +
+"CREATE TABLE IF NOT EXISTS idb_seq (" +
+"  k TEXT NOT NULL PRIMARY KEY," +
+"  val INTEGER NOT NULL" +
+");" +
+"CREATE TABLE IF NOT EXISTS idb_tx_locks (" +
+"  partition_key TEXT NOT NULL," +
+"  origin TEXT NOT NULL," +
+"  db_name TEXT NOT NULL," +
+"  owner_id TEXT NOT NULL," +
+"  mode TEXT NOT NULL," +
+"  holder_file TEXT NOT NULL," +
+"  ctx_id INTEGER NOT NULL," +
+"  expires_at INTEGER NOT NULL," +
+"  PRIMARY KEY (partition_key, origin, db_name, owner_id)" +
+");" +
+"CREATE TABLE IF NOT EXISTS idb_stores (" +
+"  partition_key TEXT NOT NULL," +
+"  origin TEXT NOT NULL," +
+"  db_name TEXT NOT NULL," +
+"  store_name TEXT NOT NULL," +
+"  key_path_json TEXT NOT NULL," +
+"  auto_increment INTEGER NOT NULL," +
+"  seq INTEGER NOT NULL," +
+"  indexes_json TEXT NOT NULL," +
+"  PRIMARY KEY (partition_key, origin, db_name, store_name)" +
+");" +
+"CREATE TABLE IF NOT EXISTS idb_records (" +
+"  partition_key TEXT NOT NULL," +
+"  origin TEXT NOT NULL," +
+"  db_name TEXT NOT NULL," +
+"  store_name TEXT NOT NULL," +
+"  key_enc BLOB NOT NULL," +
+"  key_json TEXT NOT NULL," +
+"  val_blob BLOB NOT NULL," +
+"  PRIMARY KEY (partition_key, origin, db_name, store_name, key_enc)" +
+");" +
+"CREATE TABLE IF NOT EXISTS idb_index_entries (" +
+"  partition_key TEXT NOT NULL," +
+"  origin TEXT NOT NULL," +
+"  db_name TEXT NOT NULL," +
+"  store_name TEXT NOT NULL," +
+"  index_name TEXT NOT NULL," +
+"  index_key_enc BLOB NOT NULL," +
+"  primary_key_enc BLOB NOT NULL," +
+"  PRIMARY KEY (partition_key, origin, db_name, store_name, index_name, index_key_enc, primary_key_enc)" +
+");" +
+"CREATE INDEX IF NOT EXISTS idx_idb_index_entries_pk ON idb_index_entries(partition_key, origin, db_name, store_name, primary_key_enc);" +
+"CREATE TABLE IF NOT EXISTS idb_migrations (" +
+"  partition_key TEXT NOT NULL," +
+"  origin TEXT NOT NULL," +
+"  migrated_at INTEGER NOT NULL," +
+"  PRIMARY KEY (partition_key, origin)" +
 ");" +
 "CREATE TABLE IF NOT EXISTS http_cache (" +
 "  partition_key TEXT NOT NULL," +
@@ -110,6 +177,10 @@ let k_schema_sql : String =
 "  PRIMARY KEY (partition_key, origin, name)" +
 ");"
 
+fn storage_world() -> Option[World] {
+  g_storage.world
+}
+
 pub fn storage_sqlite_close_checked() -> Result[Unit, String] {
   let res = match g_storage.db {
     Option::Some(db) => match db.close() {
@@ -127,21 +198,47 @@ pub fn storage_sqlite_close() -> Unit {
   let _ = storage_sqlite_close_checked()
 }
 
-fn ensure_db(dir : String) -> Option[sqlite::Db] {
+fn st_existing_tables(db : sqlite::Db) -> Result[Map[String, Bool], String] {
+  let out : Map[String, Bool] = Map::new()
+  let st = match db.prepare("SELECT name FROM sqlite_master WHERE type='table';") {
+    Result::Ok(s) => s
+    Result::Err(e) => return Result::Err(e.to_string())
+  }
+  while true {
+    match st.step() {
+      Result::Ok(sqlite::StepResult::Row) => match st.column_text(0) {
+        Result::Ok(name) => out.set(name, true)
+        Result::Err(e) => {
+          let _ = st.finalize()
+          return Result::Err(e.to_string())
+        }
+      }
+      Result::Ok(sqlite::StepResult::Done) => break
+      Result::Err(e) => {
+        let _ = st.finalize()
+        return Result::Err(e.to_string())
+      }
+    }
+  }
+  let _ = st.finalize()
+  Result::Ok(out)
+}
+
+fn ensure_db_err(dir : String) -> Result[sqlite::Db, String] {
   let w = match g_storage.world {
     Option::Some(w) => w
-    Option::None => return Option::None
+    Option::None => return Result::Err("storage world not initialized")
   }
   if dir == "" {
-    return Option::None
+    return Result::Err("empty profile directory")
   }
   let dpath = st_normalize_dir(dir)
   if g_storage.db is Option::Some(existing) && g_storage.db_dir == dpath {
-    return Option::Some(existing)
+    return Result::Ok(existing)
   }
   storage_sqlite_close()
   if !fs_mkdir_p(w, dpath) {
-    return Option::None
+    return Result::Err("cannot create profile directory")
   }
   let db_file = dpath + "/storage.sqlite"
   let db = match sqlite::Db::open_with_flags(
@@ -151,15 +248,76 @@ fn ensure_db(dir : String) -> Option[sqlite::Db] {
     busy_timeout_ms=5000,
   ) {
     Result::Ok(d) => d
-    Result::Err(_) => return Option::None
+    Result::Err(e) => return Result::Err(e.to_string())
   }
-  if db.exec(k_schema_sql) is Result::Err(_) {
+  // PRAGMA journal_mode=WAL must execute outside an explicit transaction.
+  match db.exec(k_pragmas_sql) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = db.close()
+      return Result::Err(e.to_string())
+    }
+  }
+  // Atomic schema check + creation inside a single BEGIN IMMEDIATE transaction (P2-9).
+  match db.exec("BEGIN IMMEDIATE;") {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = db.close()
+      return Result::Err(e.to_string())
+    }
+  }
+  // PR #93 guard: refuse to silently recreate missing core tables in an already-initialized DB.
+  let tables = match st_existing_tables(db) {
+    Result::Ok(m) => m
+    Result::Err(msg) => {
+      let _ = db.exec("ROLLBACK;")
+      let _ = db.close()
+      return Result::Err(msg)
+    }
+  }
+  let has_kv = tables.contains("idb_kv")
+  let mut core_cnt = 0
+  if tables.contains("idb_databases") { core_cnt = core_cnt + 1 }
+  if tables.contains("idb_stores") { core_cnt = core_cnt + 1 }
+  if tables.contains("idb_records") { core_cnt = core_cnt + 1 }
+  if tables.contains("idb_index_entries") { core_cnt = core_cnt + 1 }
+  if tables.contains("idb_migrations") { core_cnt = core_cnt + 1 }
+  if tables.contains("idb_seq") { core_cnt = core_cnt + 1 }
+  if tables.contains("idb_tx_locks") { core_cnt = core_cnt + 1 }
+  let is_fresh = !has_kv && core_cnt == 0
+  let is_legacy_upgrade = has_kv && core_cnt == 0
+  let is_complete = has_kv && core_cnt == 7
+  if !is_fresh && !is_legacy_upgrade && !is_complete {
+    let _ = db.exec("ROLLBACK;")
     let _ = db.close()
-    return Option::None
+    return Result::Err("storage schema is incomplete")
+  }
+  match db.exec(k_schema_sql) {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = db.exec("ROLLBACK;")
+      let _ = db.close()
+      return Result::Err(e.to_string())
+    }
+  }
+  match db.exec("COMMIT;") {
+    Result::Ok(_) => ()
+    Result::Err(e) => {
+      let _ = db.exec("ROLLBACK;")
+      let _ = db.close()
+      return Result::Err(e.to_string())
+    }
   }
   g_storage.db = Option::Some(db)
   g_storage.db_dir = dpath
-  Option::Some(db)
+  Result::Ok(db)
+}
+
+fn ensure_db(dir : String) -> Option[sqlite::Db] {
+  match ensure_db_err(dir) {
+    Result::Ok(d) => Option::Some(d)
+    Result::Err(_) => Option::None
+  }
 }
 
 pub fn storage_sqlite_open(profile_dir : String) -> Bool {
@@ -199,6 +357,7 @@ pub fn storage_sqlite_remove_db(profile_dir : String) -> Bool {
   if g_storage.db is Option::Some(_) && g_storage.db_dir == dpath {
     storage_sqlite_close()
   }
+  idb_holder_close_for_dir(dpath)
   let base = dpath + "/storage.sqlite"
   let _ = fs::remove_file(w, base)
   let _ = fs::remove_file(w, base + "-wal")
@@ -354,20 +513,74 @@ pub fn sqlite_idb_list_keys(dir : String, part : String, origin : String, prefix
   out
 }
 
+fn st_delete_part_origin(db : sqlite::Db, table : String, part : String, origin : String) -> Result[Unit, sqlite::SqliteError] {
+  let st = db.prepare("DELETE FROM " + table + " WHERE partition_key=?1 AND origin=?2;")?
+  let _ = st.bind_text(1, part)
+  let _ = st.bind_text(2, origin)
+  let res = st.step()
+  let _ = st.finalize()
+  match res {
+    Result::Ok(sqlite::StepResult::Done) => Result::Ok(())
+    Result::Ok(_) => Result::Ok(())
+    Result::Err(e) => Result::Err(e)
+  }
+}
+
+fn st_mark_migrated(db : sqlite::Db, part : String, origin : String) -> Result[Unit, sqlite::SqliteError] {
+  let st = db.prepare(
+    "INSERT INTO idb_migrations (partition_key, origin, migrated_at) VALUES (?1, ?2, ?3) " +
+    "ON CONFLICT(partition_key, origin) DO UPDATE SET migrated_at=excluded.migrated_at;",
+  )?
+  let _ = st.bind_text(1, part)
+  let _ = st.bind_text(2, origin)
+  let _ = st.bind_int64(3, storage_now_unix())
+  let res = st.step()
+  let _ = st.finalize()
+  match res {
+    Result::Ok(_) => Result::Ok(())
+    Result::Err(e) => Result::Err(e)
+  }
+}
+
 pub fn sqlite_idb_clear_origin(dir : String, part : String, origin : String) -> Bool {
   let db = match ensure_db(dir) {
     Option::Some(d) => d
     Option::None => return false
   }
-  let st = match db.prepare("DELETE FROM idb_kv WHERE partition_key=?1 AND origin=?2;") {
-    Result::Ok(s) => s
-    Result::Err(_) => return false
+  let ok = db.transaction(fn(tx : sqlite::Db) -> Result[Unit, sqlite::SqliteError] {
+    st_delete_part_origin(tx, "idb_kv", part, origin)?
+    st_delete_part_origin(tx, "idb_index_entries", part, origin)?
+    st_delete_part_origin(tx, "idb_records", part, origin)?
+    st_delete_part_origin(tx, "idb_stores", part, origin)?
+    st_delete_part_origin(tx, "idb_databases", part, origin)?
+    st_delete_part_origin(tx, "idb_tx_locks", part, origin)?
+    // Keep/record migration tombstone so legacy `<dir>/idb/<sha256>.json` can never resurrect.
+    st_mark_migrated(tx, part, origin)?
+    Result::Ok(())
+  }) is Result::Ok(_)
+  if ok && part == "default" {
+    match g_storage.world {
+      Option::Some(w) => {
+        let legacy_path = st_normalize_dir(dir) + "/idb/" + sha256_hex(origin) + ".json"
+        let _ = fs::remove_file(w, legacy_path)
+      }
+      Option::None => ()
+    }
   }
+  ok
+}
+
+fn st_sum_val_blob(db : sqlite::Db, table : String, part : String, origin : String) -> Result[Int64, sqlite::SqliteError] {
+  let st = db.prepare("SELECT COALESCE(SUM(LENGTH(val_blob)), 0) FROM " + table + " WHERE partition_key=?1 AND origin=?2;")?
   let _ = st.bind_text(1, part)
   let _ = st.bind_text(2, origin)
-  let ok = st.step() is Result::Ok(sqlite::StepResult::Done)
+  let res : Result[Int64, sqlite::SqliteError] = match st.step() {
+    Result::Ok(sqlite::StepResult::Row) => st.column_int64(0)
+    Result::Ok(sqlite::StepResult::Done) => Result::Ok(0L)
+    Result::Err(e) => Result::Err(e)
+  }
   let _ = st.finalize()
-  ok
+  res
 }
 
 pub fn sqlite_idb_usage_bytes(dir : String, part : String, origin : String) -> Int64 {
@@ -375,20 +588,19 @@ pub fn sqlite_idb_usage_bytes(dir : String, part : String, origin : String) -> I
     Option::Some(d) => d
     Option::None => return 0L
   }
-  let st = match db.prepare("SELECT COALESCE(SUM(LENGTH(val_blob)), 0) FROM idb_kv WHERE partition_key=?1 AND origin=?2;") {
-    Result::Ok(s) => s
-    Result::Err(_) => return 0L
+  if db.exec("BEGIN;") is Result::Err(_) {
+    return 0L
   }
-  let _ = st.bind_text(1, part)
-  let _ = st.bind_text(2, origin)
-  let mut total = 0L
-  if st.step() is Result::Ok(sqlite::StepResult::Row) {
-    if st.column_int64(0) is Result::Ok(n) {
-      total = n
-    }
+  let kv = st_sum_val_blob(db, "idb_kv", part, origin)
+  let recs = st_sum_val_blob(db, "idb_records", part, origin)
+  if db.exec("COMMIT;") is Result::Err(_) {
+    let _ = db.exec("ROLLBACK;")
+    return 0L
   }
-  let _ = st.finalize()
-  total
+  match (kv, recs) {
+    (Result::Ok(a), Result::Ok(b)) => a + b
+    _ => 0L
+  }
 }
 
 // =========================================================================

@@ -154,6 +154,95 @@ A3() { "$AGENT" 127.0.0.1 $((port3 + 1)) "$@"; }
 for _ in $(seq 50); do A2 'eval:document.title' 2>/dev/null | grep -qx '"storage"' && break; sleep 0.1; done
 for _ in $(seq 50); do A3 'eval:document.title' 2>/dev/null | grep -qx '"storage"' && break; sleep 0.1; done
 
+# --- 1b. Dual-process truly overlapping concurrent IndexedDB read-modify-write & distinct writes ---
+conc_open=$(A1 'eval:new Promise((resolve, reject) => {
+  const req = indexedDB.open("concdb", 1);
+  req.onupgradeneeded = () => {
+    const db = req.result;
+    db.createObjectStore("kv");
+    db.createObjectStore("auto", { keyPath: "id", autoIncrement: true });
+  };
+  req.onsuccess = () => {
+    window.__concDb = req.result;
+    const tx = req.result.transaction("kv", "readwrite");
+    tx.objectStore("kv").put(0, "n");
+    tx.oncomplete = () => resolve("open1");
+    tx.onabort = () => reject(tx.error);
+  };
+  req.onerror = () => reject(req.error);
+})' | tail -1)
+[ "$conc_open" = '"open1"' ] || fail "dual-tab IDB open1 failed: $conc_open"
+conc_open2=$(A2 'eval:new Promise((resolve, reject) => {
+  const req = indexedDB.open("concdb", 1);
+  req.onsuccess = () => { window.__concDb = req.result; resolve("open2"); };
+  req.onerror = () => reject(req.error);
+})' | tail -1)
+[ "$conc_open2" = '"open2"' ] || fail "dual-tab IDB open2 failed: $conc_open2"
+# Launch Tab 1 and Tab 2 read-modify-write transactions simultaneously in background:
+# each reads n, busy-waits 150ms inside the transaction, writes n+1, writes its own key, and adds an autoIncrement row.
+A1 'eval:new Promise((resolve, reject) => {
+  const tx = window.__concDb.transaction(["kv", "auto"], "readwrite");
+  const kv = tx.objectStore("kv");
+  let id = -1, seen = -1;
+  kv.get("n").onsuccess = e => {
+    seen = e.target.result;
+    const until = Date.now() + 150;
+    while (Date.now() < until) {}
+    kv.put(seen + 1, "n");
+    kv.put("v1", "key1");
+    tx.objectStore("auto").add({ who: "tab1" }).onsuccess = ev => { id = ev.target.result; };
+  };
+  tx.oncomplete = () => resolve("w1:" + seen + ":" + id);
+  tx.onabort = () => reject(tx.error);
+})' > "$O/conc_w1.out" 2>&1 & CW1=$!
+A2 'eval:new Promise((resolve, reject) => {
+  const tx = window.__concDb.transaction(["kv", "auto"], "readwrite");
+  const kv = tx.objectStore("kv");
+  let id = -1, seen = -1;
+  kv.get("n").onsuccess = e => {
+    seen = e.target.result;
+    const until = Date.now() + 150;
+    while (Date.now() < until) {}
+    kv.put(seen + 1, "n");
+    kv.put("v2", "key2");
+    tx.objectStore("auto").add({ who: "tab2" }).onsuccess = ev => { id = ev.target.result; };
+  };
+  tx.oncomplete = () => resolve("w2:" + seen + ":" + id);
+  tx.onabort = () => reject(tx.error);
+})' > "$O/conc_w2.out" 2>&1 & CW2=$!
+wait "$CW1" "$CW2"
+conc_w1=$(tail -1 "$O/conc_w1.out")
+conc_w2=$(tail -1 "$O/conc_w2.out")
+conc_r1=$(A1 'eval:new Promise((resolve, reject) => {
+  const tx = window.__concDb.transaction(["kv", "auto"], "readonly");
+  let n = -1, k1 = "", k2 = "", rows = [];
+  tx.objectStore("kv").get("n").onsuccess = e => { n = e.target.result; };
+  tx.objectStore("kv").get("key1").onsuccess = e => { k1 = e.target.result; };
+  tx.objectStore("kv").get("key2").onsuccess = e => { k2 = e.target.result; };
+  tx.objectStore("auto").getAll().onsuccess = e => { rows = e.target.result; };
+  tx.oncomplete = () => resolve(JSON.stringify({ n, k1, k2, rows }));
+  tx.onerror = () => reject(tx.error);
+})' | tail -1)
+conc_r2=$(A2 'eval:new Promise((resolve, reject) => {
+  const tx = window.__concDb.transaction(["kv", "auto"], "readonly");
+  let n = -1, k1 = "", k2 = "", rows = [];
+  tx.objectStore("kv").get("n").onsuccess = e => { n = e.target.result; };
+  tx.objectStore("kv").get("key1").onsuccess = e => { k1 = e.target.result; };
+  tx.objectStore("kv").get("key2").onsuccess = e => { k2 = e.target.result; };
+  tx.objectStore("auto").getAll().onsuccess = e => { rows = e.target.result; };
+  tx.oncomplete = () => resolve(JSON.stringify({ n, k1, k2, rows }));
+  tx.onerror = () => reject(tx.error);
+})' | tail -1)
+python3 -I -c 'import json, sys
+for label, raw in [("tab1", sys.argv[1]), ("tab2", sys.argv[2])]:
+    r = json.loads(json.loads(raw))
+    assert r["n"] == 2, f"lost RMW increment ({label}): {r}"
+    assert r["k1"] == "v1" and r["k2"] == "v2", (label, r)
+    ids = [x["id"] for x in r["rows"]]
+    whos = sorted(x["who"] for x in r["rows"])
+    assert len(ids) == 2 and len(set(ids)) == 2 and whos == ["tab1", "tab2"], (label, r)
+print("storage: dual-tab concurrent IndexedDB ok (overlapping RMW n==2, key1+key2 preserved, autoIncrement IDs distinct)")' "$conc_r1" "$conc_r2" || fail "dual-tab IDB failed: w1=$conc_w1 w2=$conc_w2 r1=$conc_r1 r2=$conc_r2"
+
 # Tab 1 and Tab 3 (different origin) subscribe to "room1"; Tab 2 sends on "room1"
 A1 'eval:(() => { window.__bc = []; const c = new BroadcastChannel("room1"); c.onmessage = e => window.__bc.push({ data: e.data, origin: e.origin, bytes: [...e.data.bytes] }); return "sub1"; })()' > /dev/null
 A3 'eval:(() => { window.__bc = []; const c = new BroadcastChannel("room1"); c.onmessage = e => window.__bc.push({ data: e.data, origin: e.origin }); return "sub3"; })()' > /dev/null

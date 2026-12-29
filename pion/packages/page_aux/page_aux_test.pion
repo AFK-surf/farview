@@ -507,3 +507,395 @@ test "a stored snapshot that cannot be read is told apart from one that is not t
   storage_sqlite_close()
   let _ = storage_sqlite_remove_db(dir)
 }
+
+test "idb_sql R2: lease locks, monotonic db_gen, prevunique lowest PK, clear_origin tombstone, mem parity, PR #93 partial schema & zero stmt leaks" (w : World) {
+  storage_sqlite_init(w)
+  let dir = "/tmp/fv-storage-s1-test/idb-sql-unit"
+  let _ = storage_sqlite_remove_db(dir)
+  idb_mem_db_reset()
+
+  let part = "default"
+  let origin = "https://sql-unit.example"
+  let other_origin = "https://other.example"
+
+  // 1. Acquire versionchange lock and commit db v1 (allocates db_gen >= 2)
+  let a1 = idb_sql_rpc(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d1\",\"mode\":\"versionchange\",\"ownerId\":\"t1\",\"expectedVersion\":0,\"expectedGen\":0,\"leaseMs\":15000}")
+  debug_assert(a1.contains("\"acquired\":true"), "vc acquire ok: " + a1)
+  // Another owner trying to acquire while t1 holds lease gets acquired:false
+  let a_busy = idb_sql_rpc(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d1\",\"mode\":\"versionchange\",\"ownerId\":\"t2\",\"expectedVersion\":0,\"expectedGen\":0,\"leaseMs\":15000}")
+  debug_assert(a_busy == "{\"ok\":true,\"acquired\":false}", "second owner sees busy lease: " + a_busy)
+  // delete_db while lease held returns busy:true
+  let d_busy = idb_sql_rpc(dir, part, origin, "{\"op\":\"delete_db\",\"db\":\"d1\",\"leaseMs\":15000}")
+  debug_assert(d_busy == "{\"ok\":true,\"busy\":true}", "delete_db sees busy lease: " + d_busy)
+
+  let r_init = idb_sql_rpc(
+    dir,
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"d1\",\"mode\":\"versionchange\",\"ownerId\":\"t1\",\"oldVersion\":0,\"newVersion\":1,\"ops\":[" +
+    "{\"op\":\"createStore\",\"store\":\"items\",\"keyPathJson\":\"\\\"id\\\"\",\"autoIncrement\":true,\"seq\":0,\"indexesJson\":\"[{\\\"name\\\":\\\"by_tag\\\",\\\"keyPath\\\":\\\"tag\\\",\\\"unique\\\":false,\\\"multiEntry\\\":false},{\\\"name\\\":\\\"by_code\\\",\\\"keyPath\\\":\\\"code\\\",\\\"unique\\\":true,\\\"multiEntry\\\":false}]\"}]}",
+  )
+  debug_assert(r_init.contains("\"ok\":true") && r_init.contains("\"dbGen\":"), "versionchange init ok: " + r_init)
+
+  let m1 = idb_sql_rpc(dir, part, origin, "{\"op\":\"open_meta\",\"db\":\"d1\"}")
+  debug_assert(m1.contains("\"version\":1") && m1.contains("\"dbGen\":2"), "open_meta reports version=1 dbGen=2: " + m1)
+
+  // Stale versionchange with wrong oldVersion rejected
+  let r_stale = idb_sql_rpc(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d1\",\"mode\":\"versionchange\",\"ownerId\":\"t2\",\"expectedVersion\":0,\"expectedGen\":0}")
+  debug_assert(r_stale.contains("\"VersionError\""), "stale versionchange rejected: " + r_stale)
+
+  // Removed legacy RPCs rejected cleanly
+  let r_old_seq = idb_sql_rpc(dir, part, origin, "{\"op\":\"next_seq\",\"db\":\"d1\",\"store\":\"items\"}")
+  debug_assert(r_old_seq.contains("\"DataError\""), "next_seq removed: " + r_old_seq)
+
+  // 2. Acquire readwrite lock, commit 3 rows sharing index key 'a' with PKs 1, 2, 3
+  let pk1 = "10bff0000000000000"
+  let pk2 = "10c000000000000000"
+  let pk3 = "10c008000000000000"
+  let ik_a = "300001610000"
+  let ik_b = "300001620000"
+  let acq_w = idb_sql_rpc(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d1\",\"mode\":\"readwrite\",\"ownerId\":\"w1\",\"expectedVersion\":1,\"expectedGen\":2,\"requiredStores\":[\"items\"]}")
+  debug_assert(acq_w.contains("\"acquired\":true"), "rw acquire ok: " + acq_w)
+  let r_puts = idb_sql_rpc(
+    dir,
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"d1\",\"mode\":\"readwrite\",\"ownerId\":\"w1\",\"expectedVersion\":1,\"expectedGen\":2,\"requiredStores\":[\"items\"],\"ops\":[" +
+    "{\"op\":\"put\",\"store\":\"items\",\"keyHex\":\"" + pk1 + "\",\"keyJson\":\"1\",\"value\":\"{\\\"id\\\":1,\\\"tag\\\":\\\"a\\\",\\\"code\\\":\\\"c1\\\"}\",\"noOverwrite\":true,\"seqAfter\":1,\"uniqueChecks\":[[\"by_code\",\"300001630001310000\"]],\"indexEntries\":[[\"by_tag\",\"" + ik_a + "\"],[\"by_code\",\"300001630001310000\"]]}," +
+    "{\"op\":\"put\",\"store\":\"items\",\"keyHex\":\"" + pk2 + "\",\"keyJson\":\"2\",\"value\":\"{\\\"id\\\":2,\\\"tag\\\":\\\"a\\\",\\\"code\\\":\\\"c2\\\"}\",\"noOverwrite\":true,\"seqAfter\":2,\"uniqueChecks\":[[\"by_code\",\"300001630001320000\"]],\"indexEntries\":[[\"by_tag\",\"" + ik_a + "\"],[\"by_code\",\"300001630001320000\"]]}," +
+    "{\"op\":\"put\",\"store\":\"items\",\"keyHex\":\"" + pk3 + "\",\"keyJson\":\"3\",\"value\":\"{\\\"id\\\":3,\\\"tag\\\":\\\"b\\\",\\\"code\\\":\\\"c3\\\"}\",\"noOverwrite\":true,\"seqAfter\":3,\"uniqueChecks\":[[\"by_code\",\"300001630001330000\"]],\"indexEntries\":[[\"by_tag\",\"" + ik_b + "\"],[\"by_code\",\"300001630001330000\"]]}" +
+    "]}",
+  )
+  debug_assert(r_puts.contains("\"ok\":true"), "puts ok: " + r_puts)
+
+  // Commit with wrong ownerId rejected with AbortError
+  let r_wrong_owner = idb_sql_rpc(dir, part, origin, "{\"op\":\"commit\",\"db\":\"d1\",\"mode\":\"readwrite\",\"ownerId\":\"nobody\",\"expectedVersion\":1,\"expectedGen\":2,\"requiredStores\":[\"items\"],\"ops\":[]}")
+  debug_assert(r_wrong_owner.contains("\"AbortError\""), "commit without owning lock fails: " + r_wrong_owner)
+
+  // ConstraintError rollback: batch puts pk4 then collides on unique index code='c1' -> pk4 must NOT exist
+  let pk4 = "10c010000000000000"
+  let acq_w2 = idb_sql_rpc(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d1\",\"mode\":\"readwrite\",\"ownerId\":\"w2\",\"expectedVersion\":1,\"expectedGen\":2,\"requiredStores\":[\"items\"]}")
+  debug_assert(acq_w2.contains("\"acquired\":true"), "rw2 acquire ok: " + acq_w2)
+  let r_clash = idb_sql_rpc(
+    dir,
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"d1\",\"mode\":\"readwrite\",\"ownerId\":\"w2\",\"expectedVersion\":1,\"expectedGen\":2,\"requiredStores\":[\"items\"],\"ops\":[" +
+    "{\"op\":\"put\",\"store\":\"items\",\"keyHex\":\"" + pk4 + "\",\"keyJson\":\"4\",\"value\":\"{\\\"id\\\":4}\",\"noOverwrite\":true,\"seqAfter\":4,\"uniqueChecks\":[],\"indexEntries\":[]}," +
+    "{\"op\":\"put\",\"store\":\"items\",\"keyHex\":\"10c014000000000000\",\"keyJson\":\"5\",\"value\":\"{\\\"id\\\":5}\",\"noOverwrite\":true,\"seqAfter\":5,\"uniqueChecks\":[[\"by_code\",\"300001630001310000\"]],\"indexEntries\":[]}" +
+    "]}",
+  )
+  debug_assert(r_clash.contains("\"ConstraintError\""), "unique clash rejected: " + r_clash)
+  let _ = idb_sql_rpc(dir, part, origin, "{\"op\":\"release_tx\",\"db\":\"d1\",\"ownerId\":\"w2\"}")
+  let r_cnt = idb_sql_rpc(dir, part, origin, "{\"op\":\"query\",\"db\":\"d1\",\"store\":\"items\",\"useIndex\":false,\"index\":\"\",\"qop\":\"count\",\"expectedVersion\":1,\"expectedGen\":2}")
+  debug_assert(r_cnt == "{\"ok\":true,\"count\":3}", "rolled back batch left count=3: " + r_cnt)
+
+  // Stale generation read rejected with AbortError
+  let r_stale_q = idb_sql_rpc(dir, part, origin, "{\"op\":\"query\",\"db\":\"d1\",\"store\":\"items\",\"useIndex\":false,\"index\":\"\",\"qop\":\"count\",\"expectedVersion\":1,\"expectedGen\":1}")
+  debug_assert(r_stale_q.contains("\"AbortError\""), "stale dbGen query rejected: " + r_stale_q)
+
+  // prevunique MUST return tag='b' -> pk3, then tag='a' -> pk1 (lowest primary key, NOT pk2!)
+  let r_prevu = idb_sql_rpc(
+    dir,
+    part,
+    origin,
+    "{\"op\":\"query\",\"db\":\"d1\",\"store\":\"items\",\"useIndex\":true,\"index\":\"by_tag\",\"qop\":\"cursor\",\"dir\":\"prevunique\",\"limit\":10,\"withValue\":false}",
+  )
+  debug_assert(
+    r_prevu.contains("\"keyHex\":\"" + ik_b + "\",\"pkHex\":\"" + pk3 + "\"") &&
+    r_prevu.contains("\"keyHex\":\"" + ik_a + "\",\"pkHex\":\"" + pk1 + "\"") &&
+    !r_prevu.contains(pk2),
+    "prevunique picks lowest PK per index key: " + r_prevu,
+  )
+
+  // 3. Delete and recreate same-name same-version DB -> db_gen MUST strictly increase (2 -> 3)
+  let d_ok = idb_sql_rpc(dir, part, origin, "{\"op\":\"delete_db\",\"db\":\"d1\"}")
+  debug_assert(d_ok == "{\"ok\":true,\"busy\":false,\"oldVersion\":1}", "delete_db ok: " + d_ok)
+  let acq_re = idb_sql_rpc(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d1\",\"mode\":\"versionchange\",\"ownerId\":\"t3\",\"expectedVersion\":0,\"expectedGen\":0}")
+  debug_assert(acq_re.contains("\"acquired\":true"), "recreate acquire ok")
+  let c_re = idb_sql_rpc(dir, part, origin, "{\"op\":\"commit\",\"db\":\"d1\",\"mode\":\"versionchange\",\"ownerId\":\"t3\",\"oldVersion\":0,\"newVersion\":1,\"ops\":[]}")
+  debug_assert(c_re.contains("\"dbGen\":3"), "recreated DB got strictly greater dbGen=3: " + c_re)
+
+  // 4. usage_bytes sums idb_kv + idb_records; clear_origin clears data and preserves migration tombstone
+  debug_assert(sqlite_idb_put(dir, part, origin, "cache:k", "12345".to_bytes()), "seed idb_kv")
+  debug_assert(sqlite_idb_put(dir, part, other_origin, "cache:other", "999".to_bytes()), "seed other origin")
+  debug_assert(sqlite_idb_usage_bytes(dir, part, origin) == 5L, "usage_bytes sums idb_kv")
+  let idb_sub = dir + "/idb"
+  let _ = fs_mkdir_p(w, idb_sub)
+  let legacy_p = idb_sub + "/" + sha256_hex(origin) + ".json"
+  let _ = fs::write_file(w, legacy_p, "[{\"name\":\"resurrect\",\"version\":1,\"stores\":[]}]".to_bytes())
+  debug_assert(sqlite_idb_clear_origin(dir, part, origin), "clear_origin ok")
+  debug_assert(sqlite_idb_usage_bytes(dir, part, origin) == 0L, "usage_bytes == 0 after clear_origin")
+  debug_assert(idb_sql_rpc(dir, part, origin, "{\"op\":\"databases\"}") == "{\"ok\":true,\"databases\":[]}", "databases empty & no resurrection after clear_origin")
+  debug_assert(sqlite_idb_usage_bytes(dir, part, other_origin) == 3L, "other origin untouched by clear_origin")
+
+  // 5. Empty DB name "" and empty index name "" round-trip
+  let acq_empty = idb_sql_rpc(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"\",\"mode\":\"versionchange\",\"ownerId\":\"e1\",\"expectedVersion\":0,\"expectedGen\":0}")
+  debug_assert(acq_empty.contains("\"acquired\":true"), "empty db acquire ok")
+  let c_empty = idb_sql_rpc(
+    dir,
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"\",\"mode\":\"versionchange\",\"ownerId\":\"e1\",\"oldVersion\":0,\"newVersion\":1,\"ops\":[" +
+    "{\"op\":\"createStore\",\"store\":\"\",\"keyPathJson\":\"null\",\"autoIncrement\":false,\"seq\":0,\"indexesJson\":\"[]\"}," +
+    "{\"op\":\"createIndex\",\"store\":\"\",\"name\":\"\",\"unique\":false,\"indexesJson\":\"[{\\\"name\\\":\\\"\\\",\\\"keyPath\\\":\\\"t\\\",\\\"unique\\\":false,\\\"multiEntry\\\":false}]\",\"entries\":[]}," +
+    "{\"op\":\"put\",\"store\":\"\",\"keyHex\":\"3000016b0000\",\"keyJson\":\"\\\"k\\\"\",\"value\":\"{\\\"t\\\":\\\"v\\\"}\",\"noOverwrite\":false,\"seqAfter\":0,\"uniqueChecks\":[],\"indexEntries\":[[\"\",\"300001760000\"]]}" +
+    "]}",
+  )
+  debug_assert(c_empty.contains("\"ok\":true"), "empty db/store/index commit ok: " + c_empty)
+  let q_empty_ix = idb_sql_rpc(dir, part, origin, "{\"op\":\"query\",\"db\":\"\",\"store\":\"\",\"useIndex\":true,\"index\":\"\",\"qop\":\"count\"}")
+  debug_assert(q_empty_ix == "{\"ok\":true,\"count\":1}", "empty index name query ok: " + q_empty_ix)
+
+  // 6. Statement zero-leak check on disk DB
+  debug_assert(idb_disk_open_stmt_count() == 0, "zero leaked statements on disk DB: " + idb_disk_open_stmt_count().to_string())
+
+  // 7. In-memory DB parity for clear_origin and origin_usage_bytes
+  let mem_store = IdbStore::new("")
+  let mo = "https://mem-parity.example"
+  let _ = idb_sql_rpc("", part, mo, "{\"op\":\"acquire_tx\",\"db\":\"m\",\"mode\":\"versionchange\",\"ownerId\":\"m1\",\"expectedVersion\":0,\"expectedGen\":0}")
+  let _ = idb_sql_rpc(
+    "",
+    part,
+    mo,
+    "{\"op\":\"commit\",\"db\":\"m\",\"mode\":\"versionchange\",\"ownerId\":\"m1\",\"oldVersion\":0,\"newVersion\":1,\"ops\":[" +
+    "{\"op\":\"createStore\",\"store\":\"s\",\"keyPathJson\":\"null\",\"autoIncrement\":false,\"seq\":0,\"indexesJson\":\"[]\"}," +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"300001610000\",\"keyJson\":\"\\\"a\\\"\",\"value\":\"\\\"hello\\\"\",\"noOverwrite\":false,\"seqAfter\":0,\"uniqueChecks\":[],\"indexEntries\":[]}" +
+    "]}",
+  )
+  debug_assert(mem_store.origin_usage_bytes(mo) == 7L, "mem origin_usage_bytes counts idb_records: " + mem_store.origin_usage_bytes(mo).to_string())
+  debug_assert(mem_store.clear_origin(mo), "mem clear_origin ok")
+  debug_assert(mem_store.origin_usage_bytes(mo) == 0L, "mem origin_usage_bytes == 0 after clear")
+  debug_assert(idb_sql_rpc("", part, mo, "{\"op\":\"databases\"}") == "{\"ok\":true,\"databases\":[]}", "mem databases empty after clear")
+  debug_assert(idb_mem_open_stmt_count() == 0, "zero leaked statements on mem DB: " + idb_mem_open_stmt_count().to_string())
+  idb_mem_db_reset()
+
+  // 8. PR #93: unreadable disk profile AND partial/missing core table both fail with UnknownError
+  let r_bad = idb_sql_rpc(dir + "/storage.sqlite/no", part, origin, "{\"op\":\"databases\"}")
+  debug_assert(r_bad.contains("\"ok\":false") && r_bad.contains("\"UnknownError\""), "unreadable disk profile returns UnknownError: " + r_bad)
+
+  storage_sqlite_close()
+  let db_raw = match sqlite::Db::open_with_flags(w, dir + "/storage.sqlite", sqlite::OPEN_READWRITE | sqlite::OPEN_FULLMUTEX) {
+    Result::Ok(d) => d
+    Result::Err(e) => panic("open raw: " + e.to_string())
+  }
+  debug_assert(db_raw.exec("DROP TABLE idb_records;") is Result::Ok(_), "dropped idb_records")
+  let _ = db_raw.close()
+  let r_incomplete = idb_sql_rpc(dir, part, origin, "{\"op\":\"databases\"}")
+  debug_assert(r_incomplete.contains("\"ok\":false") && r_incomplete.contains("incomplete"), "partial schema refused without recreating empty table: " + r_incomplete)
+
+  storage_sqlite_close()
+  let _ = storage_sqlite_remove_db(dir)
+}
+
+test "idb_sql R3: shared readonly locks, open_meta busy on versionchange, ctx cleanup, OS dead-process takeover, split-OR index cursor & idb_seq/idb_tx_locks schema guard" (w : World) {
+  storage_sqlite_init(w)
+  let dir = "/tmp/fv-storage-s1-test/idb-sql-r3"
+  let _ = storage_sqlite_remove_db(dir)
+  idb_mem_db_reset()
+
+  let part = "default"
+  let origin = "https://r3-lock.example"
+
+  // 1. Seed DB v1 with store + duplicate index keys
+  let vc1 = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"versionchange\",\"ownerId\":\"vc1\",\"expectedVersion\":0,\"expectedGen\":0,\"leaseMs\":15000}", 7)
+  debug_assert(vc1.contains("\"acquired\":true"), "vc1 acquired: " + vc1)
+  // open_meta reports busy:true while versionchange lock is live
+  let om_busy = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"open_meta\",\"db\":\"db\"}", 0)
+  debug_assert(om_busy == "{\"ok\":true,\"busy\":true}", "open_meta busy during versionchange: " + om_busy)
+  // idb_release_ctx_locks removes only ctx 7 locks
+  idb_release_ctx_locks(dir, part, 7)
+  let om_free = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"open_meta\",\"db\":\"db\"}", 0)
+  debug_assert(om_free.contains("\"busy\":false"), "open_meta free after ctx 7 released: " + om_free)
+
+  let vc2 = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"versionchange\",\"ownerId\":\"vc2\",\"expectedVersion\":0,\"expectedGen\":0,\"leaseMs\":15000}", 0)
+  debug_assert(vc2.contains("\"acquired\":true"), "vc2 acquired")
+  let c1 = idb_sql_rpc_ctx(
+    dir, part, origin,
+    "{\"op\":\"commit\",\"db\":\"db\",\"mode\":\"versionchange\",\"ownerId\":\"vc2\",\"oldVersion\":0,\"newVersion\":1,\"ops\":[" +
+    "{\"op\":\"createStore\",\"store\":\"s\",\"keyPathJson\":\"\\\"id\\\"\",\"autoIncrement\":false,\"seq\":0,\"indexesJson\":\"[{\\\"name\\\":\\\"by_g\\\",\\\"keyPath\\\":\\\"g\\\",\\\"unique\\\":false,\\\"multiEntry\\\":false}]\"}," +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"10bff0000000000000\",\"keyJson\":\"1\",\"value\":\"{\\\"id\\\":1,\\\"g\\\":\\\"a\\\"}\",\"noOverwrite\":false,\"seqAfter\":0,\"uniqueChecks\":[],\"indexEntries\":[[\"by_g\",\"300001610000\"]]}," +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"10c000000000000000\",\"keyJson\":\"2\",\"value\":\"{\\\"id\\\":2,\\\"g\\\":\\\"a\\\"}\",\"noOverwrite\":false,\"seqAfter\":0,\"uniqueChecks\":[],\"indexEntries\":[[\"by_g\",\"300001610000\"]]}," +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"10c008000000000000\",\"keyJson\":\"3\",\"value\":\"{\\\"id\\\":3,\\\"g\\\":\\\"b\\\"}\",\"noOverwrite\":false,\"seqAfter\":0,\"uniqueChecks\":[],\"indexEntries\":[[\"by_g\",\"300001620000\"]]}" +
+    "]}",
+    0,
+  )
+  debug_assert(c1.contains("\"ok\":true"), "seed ok: " + c1)
+
+  // 2. Shared readonly locks allow multiple readers simultaneously, block readwrite until all readers release
+  let ro1 = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"readonly\",\"ownerId\":\"ro1\",\"expectedVersion\":1,\"expectedGen\":2,\"leaseMs\":15000}", 1)
+  let ro2 = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"readonly\",\"ownerId\":\"ro2\",\"expectedVersion\":1,\"expectedGen\":2,\"leaseMs\":15000}", 2)
+  debug_assert(ro1.contains("\"acquired\":true") && ro2.contains("\"acquired\":true"), "concurrent readonly locks allowed")
+  let rw_blk = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"readwrite\",\"ownerId\":\"rw1\",\"expectedVersion\":1,\"expectedGen\":2,\"leaseMs\":15000}", 0)
+  debug_assert(rw_blk == "{\"ok\":true,\"acquired\":false}", "readwrite blocked by active readonly locks: " + rw_blk)
+  debug_assert(idb_lock_waiting(), "idb_lock_waiting() set after contention")
+  let _ = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"release_tx\",\"db\":\"db\",\"ownerId\":\"ro1\"}", 1)
+  let rw_blk2 = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"readwrite\",\"ownerId\":\"rw1\",\"expectedVersion\":1,\"expectedGen\":2,\"leaseMs\":15000}", 0)
+  debug_assert(rw_blk2 == "{\"ok\":true,\"acquired\":false}", "readwrite still blocked by ro2")
+  let _ = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"release_tx\",\"db\":\"db\",\"ownerId\":\"ro2\"}", 2)
+  let rw_ok = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"readwrite\",\"ownerId\":\"rw1\",\"expectedVersion\":1,\"expectedGen\":2,\"leaseMs\":15000}", 0)
+  debug_assert(rw_ok.contains("\"acquired\":true"), "readwrite acquires once all readonly release")
+  let ro_blk = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"readonly\",\"ownerId\":\"ro3\",\"expectedVersion\":1,\"expectedGen\":2,\"leaseMs\":15000}", 3)
+  debug_assert(ro_blk == "{\"ok\":true,\"acquired\":false}", "readonly blocked by active readwrite")
+  let _ = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"release_tx\",\"db\":\"db\",\"ownerId\":\"rw1\"}", 0)
+
+  // 3. Split-OR index cursor query with afterKeyHex + afterPkHex across duplicate keys + next key
+  let q_after = idb_sql_rpc_ctx(
+    dir, part, origin,
+    "{\"op\":\"query\",\"db\":\"db\",\"store\":\"s\",\"useIndex\":true,\"index\":\"by_g\",\"qop\":\"cursor\",\"dir\":\"next\",\"limit\":5,\"withValue\":false,\"afterKeyHex\":\"300001610000\",\"afterPkHex\":\"10bff0000000000000\"}",
+    0,
+  )
+  debug_assert(
+    q_after.contains("\"pkJson\":\"2\"") && q_after.contains("\"pkJson\":\"3\"") && !q_after.contains("\"pkJson\":\"1\""),
+    "split afterKeyHex+afterPkHex returns pk2 then pk3: " + q_after,
+  )
+  let q_seek_desc = idb_sql_rpc_ctx(
+    dir, part, origin,
+    "{\"op\":\"query\",\"db\":\"db\",\"store\":\"s\",\"useIndex\":true,\"index\":\"by_g\",\"qop\":\"cursor\",\"dir\":\"prev\",\"limit\":5,\"withValue\":false,\"seekKeyHex\":\"300001610000\",\"seekPkHex\":\"10bff0000000000000\"}",
+    0,
+  )
+  debug_assert(
+    q_seek_desc.contains("\"pkJson\":\"1\"") && !q_seek_desc.contains("\"pkJson\":\"2\"") && !q_seek_desc.contains("\"pkJson\":\"3\""),
+    "split prev seekKeyHex+seekPkHex returns pk1 only: " + q_seek_desc,
+  )
+
+  // 4. OS liveness lock dead-process instant takeover: create unheld lock file, insert fake unexpired row
+  let dead_lock = dir + "/.idb-holder-99999-dead.lock"
+  let dh = idb_lock_try_open(dead_lock)
+  debug_assert(dh > 0L, "created temp dead lock file")
+  idb_lock_close(dh) // Simulate OS releasing flock on SIGKILL while file remains on disk
+  let future_ms = storage_now_ms() + 60000L
+  let raw_db = match ensure_db_err(dir) {
+    Result::Ok(d) => d
+    Result::Err(e) => panic("ensure_db_err: " + e)
+  }
+  debug_assert(
+    raw_db.exec("INSERT INTO idb_tx_locks (partition_key, origin, db_name, owner_id, mode, holder_file, ctx_id, expires_at) VALUES ('default', '" + origin + "', 'db', 'dead-owner', 'readwrite', '" + dead_lock + "', 0, " + future_ms.to_string() + ");") is Result::Ok(_),
+    "inserted dead-process lock row",
+  )
+  let takeover = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"acquire_tx\",\"db\":\"db\",\"mode\":\"readwrite\",\"ownerId\":\"live-owner\",\"expectedVersion\":1,\"expectedGen\":2,\"leaseMs\":15000}", 0)
+  debug_assert(takeover.contains("\"acquired\":true"), "dead-process lock reclaimed immediately without waiting lease: " + takeover)
+  let _ = idb_sql_rpc_ctx(dir, part, origin, "{\"op\":\"release_tx\",\"db\":\"db\",\"ownerId\":\"live-owner\"}", 0)
+  debug_assert(idb_lock_probe_dead(dead_lock), "dead lock file was unlinked")
+
+  // 5. Missing idb_seq or idb_tx_locks is caught by PR #93 completeness check
+  debug_assert(idb_disk_open_stmt_count() == 0, "zero leaked statements on disk DB")
+  storage_sqlite_close()
+  let db_chk = match sqlite::Db::open_with_flags(w, dir + "/storage.sqlite", sqlite::OPEN_READWRITE | sqlite::OPEN_FULLMUTEX) {
+    Result::Ok(d) => d
+    Result::Err(e) => panic("open raw: " + e.to_string())
+  }
+  debug_assert(db_chk.exec("DROP TABLE idb_tx_locks;") is Result::Ok(_), "dropped idb_tx_locks")
+  let _ = db_chk.close()
+  let r_miss_locks = idb_sql_rpc(dir, part, origin, "{\"op\":\"databases\"}")
+  debug_assert(r_miss_locks.contains("\"ok\":false") && r_miss_locks.contains("incomplete"), "missing idb_tx_locks refused: " + r_miss_locks)
+
+  storage_sqlite_close()
+  let _ = storage_sqlite_remove_db(dir)
+}
+
+test "idb_sql R4: write_wait prevents reader starvation and CommitStmts reuses statements with zero leaks" (w : World) {
+  storage_sqlite_init(w)
+  idb_mem_db_reset()
+  let part = "default"
+  let origin = "https://r4-sql.example"
+
+  // Seed DB v1 with store s + unique index u + non-unique index ix
+  let acq0 = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"versionchange\",\"ownerId\":\"vc\",\"expectedVersion\":0,\"expectedGen\":0}", 0)
+  debug_assert(acq0.contains("\"acquired\":true"), "vc acquire")
+  let c0 = idb_sql_rpc_ctx(
+    "",
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"d\",\"mode\":\"versionchange\",\"ownerId\":\"vc\",\"oldVersion\":0,\"newVersion\":1,\"ops\":[" +
+    "{\"op\":\"createStore\",\"store\":\"s\",\"keyPathJson\":\"null\",\"autoIncrement\":true,\"seq\":0,\"indexesJson\":\"[{\\\"name\\\":\\\"u\\\",\\\"keyPath\\\":\\\"u\\\",\\\"unique\\\":true,\\\"multiEntry\\\":false},{\\\"name\\\":\\\"ix\\\",\\\"keyPath\\\":\\\"t\\\",\\\"unique\\\":false,\\\"multiEntry\\\":false}]\"}," +
+    "{\"op\":\"createIndex\",\"store\":\"s\",\"name\":\"u\",\"unique\":true,\"indexesJson\":\"[{\\\"name\\\":\\\"u\\\",\\\"keyPath\\\":\\\"u\\\",\\\"unique\\\":true,\\\"multiEntry\\\":false},{\\\"name\\\":\\\"ix\\\",\\\"keyPath\\\":\\\"t\\\",\\\"unique\\\":false,\\\"multiEntry\\\":false}]\",\"entries\":[]}," +
+    "{\"op\":\"createIndex\",\"store\":\"s\",\"name\":\"ix\",\"unique\":false,\"indexesJson\":\"[{\\\"name\\\":\\\"u\\\",\\\"keyPath\\\":\\\"u\\\",\\\"unique\\\":true,\\\"multiEntry\\\":false},{\\\"name\\\":\\\"ix\\\",\\\"keyPath\\\":\\\"t\\\",\\\"unique\\\":false,\\\"multiEntry\\\":false}]\",\"entries\":[]}" +
+    "]}",
+    0,
+  )
+  debug_assert(c0.contains("\"ok\":true"), "vc commit: " + c0)
+
+  // 1. P1-3: write_wait blocks new readers while letting waiting writers avoid deadlocking each other
+  let r1 = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readonly\",\"ownerId\":\"r1\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  debug_assert(r1.contains("\"acquired\":true"), "r1 acquires readonly: " + r1)
+  // w1 tries readwrite -> blocked by r1, leaves write_wait row
+  let w1_try = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"w1\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  debug_assert(w1_try.contains("\"acquired\":false"), "w1 blocked by r1: " + w1_try)
+  // r2 tries readonly -> blocked by w1's write_wait row!
+  let r2_try = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readonly\",\"ownerId\":\"r2\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  debug_assert(r2_try.contains("\"acquired\":false"), "r2 yields to w1 write_wait: " + r2_try)
+  // w1 aborts -> release_tx removes write_wait so r2 can proceed immediately
+  let _ = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"release_tx\",\"db\":\"d\",\"ownerId\":\"w1\"}", 0)
+  let r2_ok = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readonly\",\"ownerId\":\"r2\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  debug_assert(r2_ok.contains("\"acquired\":true"), "r2 proceeds once w1 releases write_wait: " + r2_ok)
+  // Two writers wait while r1/r2 hold readonly; once readers release, w1 acquires (ignores w2's write_wait!)
+  let w1_wait = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"w1\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  let w2_wait = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"w2\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  debug_assert(w1_wait.contains("\"acquired\":false") && w2_wait.contains("\"acquired\":false"), "both writers waiting")
+  let _ = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"release_tx\",\"db\":\"d\",\"ownerId\":\"r1\"}", 0)
+  let _ = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"release_tx\",\"db\":\"d\",\"ownerId\":\"r2\"}", 0)
+  let w1_ok = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"w1\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  debug_assert(w1_ok.contains("\"acquired\":true"), "w1 acquires ignoring w2 write_wait: " + w1_ok)
+  // Verify commit refuses w2's write_wait row (lock_owned_by excludes write_wait)
+  let w2_bad_commit = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"commit\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"w2\",\"expectedVersion\":1,\"expectedGen\":2,\"ops\":[]}", 0)
+  debug_assert(w2_bad_commit.contains("\"ok\":false") && w2_bad_commit.contains("AbortError"), "write_wait cannot commit: " + w2_bad_commit)
+  let _ = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"release_tx\",\"db\":\"d\",\"ownerId\":\"w2\"}", 0)
+
+  // 2. P2-6: CommitStmts reuse (new keys skip DELETE, overwrite updates index & deletes old entry, seq advances)
+  let c1 = idb_sql_rpc_ctx(
+    "",
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"w1\",\"expectedVersion\":1,\"expectedGen\":2,\"ops\":[" +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"300001610000\",\"keyJson\":\"\\\"a\\\"\",\"value\":\"{\\\"u\\\":\\\"u1\\\",\\\"t\\\":\\\"old\\\"}\",\"noOverwrite\":false,\"seqAfter\":1,\"uniqueChecks\":[[\"u\",\"300001750001310000\"]],\"indexEntries\":[[\"u\",\"300001750001310000\"],[\"ix\",\"3000016f00016c0001640000\"]]}," +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"300001620000\",\"keyJson\":\"\\\"b\\\"\",\"value\":\"{\\\"u\\\":\\\"u2\\\",\\\"t\\\":\\\"new\\\"}\",\"noOverwrite\":true,\"seqAfter\":2,\"uniqueChecks\":[[\"u\",\"300001750001320000\"]],\"indexEntries\":[[\"u\",\"300001750001320000\"],[\"ix\",\"3000016e0001650001770000\"]]}," +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"300001610000\",\"keyJson\":\"\\\"a\\\"\",\"value\":\"{\\\"u\\\":\\\"u1\\\",\\\"t\\\":\\\"new\\\"}\",\"noOverwrite\":false,\"seqAfter\":1,\"uniqueChecks\":[[\"u\",\"300001750001310000\"]],\"indexEntries\":[[\"u\",\"300001750001310000\"],[\"ix\",\"3000016e0001650001770000\"]]}" +
+    "]}",
+    0,
+  )
+  debug_assert(c1.contains("\"ok\":true"), "reused stmt batch commit ok: " + c1)
+  debug_assert(idb_mem_open_stmt_count() == 0, "zero leaked statements after ok commit")
+  // Old index entry 'old' must be gone, 'new' must have count 2
+  let q_old = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"query\",\"db\":\"d\",\"store\":\"s\",\"useIndex\":true,\"index\":\"ix\",\"qop\":\"count\",\"lowerHex\":\"3000016f00016c0001640000\",\"upperHex\":\"3000016f00016c0001640000\"}", 0)
+  debug_assert(q_old == "{\"ok\":true,\"count\":0}", "old index entry deleted on overwrite: " + q_old)
+  let q_new = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"query\",\"db\":\"d\",\"store\":\"s\",\"useIndex\":true,\"index\":\"ix\",\"qop\":\"count\",\"lowerHex\":\"3000016e0001650001770000\",\"upperHex\":\"3000016e0001650001770000\"}", 0)
+  debug_assert(q_new == "{\"ok\":true,\"count\":2}", "new index entry count == 2: " + q_new)
+
+  // noOverwrite on existing key 'a' returns ConstraintError and leaks 0 statements
+  let w_dup = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"wdup\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  debug_assert(w_dup.contains("\"acquired\":true"), "wdup acquired")
+  let c_dup = idb_sql_rpc_ctx(
+    "",
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"wdup\",\"expectedVersion\":1,\"expectedGen\":2,\"ops\":[" +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"300001610000\",\"keyJson\":\"\\\"a\\\"\",\"value\":\"\\\"bad\\\"\",\"noOverwrite\":true,\"seqAfter\":0,\"uniqueChecks\":[],\"indexEntries\":[]}" +
+    "]}",
+    0,
+  )
+  debug_assert(c_dup.contains("\"ConstraintError\""), "noOverwrite rejected: " + c_dup)
+  debug_assert(idb_mem_open_stmt_count() == 0, "zero leaked statements after err commit")
+  let _ = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"release_tx\",\"db\":\"d\",\"ownerId\":\"wdup\"}", 0)
+
+  // unique index clash on different PK returns ConstraintError and leaks 0 statements
+  let w_u = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"acquire_tx\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"wu\",\"expectedVersion\":1,\"expectedGen\":2}", 0)
+  debug_assert(w_u.contains("\"acquired\":true"), "wu acquired")
+  let c_u = idb_sql_rpc_ctx(
+    "",
+    part,
+    origin,
+    "{\"op\":\"commit\",\"db\":\"d\",\"mode\":\"readwrite\",\"ownerId\":\"wu\",\"expectedVersion\":1,\"expectedGen\":2,\"ops\":[" +
+    "{\"op\":\"put\",\"store\":\"s\",\"keyHex\":\"300001630000\",\"keyJson\":\"\\\"c\\\"\",\"value\":\"{\\\"u\\\":\\\"u1\\\"}\",\"noOverwrite\":false,\"seqAfter\":0,\"uniqueChecks\":[[\"u\",\"300001750001310000\"]],\"indexEntries\":[]}" +
+    "]}",
+    0,
+  )
+  debug_assert(c_u.contains("\"ConstraintError\""), "unique clash rejected: " + c_u)
+  debug_assert(idb_mem_open_stmt_count() == 0, "zero leaked statements after unique err commit")
+  let _ = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"release_tx\",\"db\":\"d\",\"ownerId\":\"wu\"}", 0)
+
+  // Seq must be 2 (not downgraded to 1)
+  let om = idb_sql_rpc_ctx("", part, origin, "{\"op\":\"open_meta\",\"db\":\"d\"}", 0)
+  debug_assert(om.contains("\"seq\":2"), "store seq stayed at max 2: " + om)
+
+  idb_mem_db_reset()
+}
