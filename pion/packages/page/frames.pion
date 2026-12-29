@@ -71,6 +71,28 @@ fn alloc_frame_inst() -> Int {
 
 let dead_workers : intmap::IntMap[Bool] = intmap::IntMap::new()
 
+let pending_drop_workers : Array[Int] = []
+
+let boot_errors : Array[(Int, Int, String, String)] = []
+
+fn flush_dropped_workers() -> Unit {
+  if pending_drop_workers.length() == 0 {
+    return
+  }
+  let keep : Array[Int] = []
+  for id in pending_drop_workers {
+    if cur_ctx.v == id {
+      keep.push(id)
+    } else {
+      unsafe { js::drop_context(id) }
+    }
+  }
+  pending_drop_workers.clear()
+  for id in keep {
+    pending_drop_workers.push(id)
+  }
+}
+
 fn release_handed_in(data : String) -> Unit {
   let mut s = data
   if s.length() > 0 && s.code_unit_at(0) == 6 {
@@ -553,11 +575,11 @@ fn start_frame(f : Frame) -> Unit {
     }
     None => (300.0, 150.0)
   }
+  let failed : Ref[Bool] = Ref::{ v: false }
   in_context(i, fn() {
     run_prelude()
     if eval("typeof __tick === 'function' && typeof __fvH === 'function'") != "true" {
-      ignore(browsing.delete(i))
-      unsafe { js::drop_context(i) }
+      failed.v = true
       return
     }
     match intmap::get(browsing, i) {
@@ -594,6 +616,15 @@ fn start_frame(f : Frame) -> Unit {
     inject_extension_scripts_for_ctx(i, cur_url(), "document_idle", is_subframe=true)
     extension_notify_nav("onCompleted", i, cur_url())
   })
+  if failed.v {
+    ignore(browsing.delete(i))
+    ignore(started_at.delete(i))
+    f.ctx = -1
+    unsafe { js::drop_context(i) }
+    flush_dropped_workers()
+    return
+  }
+  flush_dropped_workers()
   if env_has("FV_DEBUG_FRAMES") {
     st.errors.push("frame \{i} started: \{f.url}")
   }
@@ -753,9 +784,13 @@ fn start_worker(w : (Int, String, Int, String, Bool, Bool, String)) -> Unit {
   let (i, url, parent, code, is_classic, is_shared, name) = w
   guard browsing.contains(i) else { return }
   let failed : Ref[Bool] = Ref::{ v: false }
+  let err_msg : Ref[String] = Ref::{ v: "" }
   in_context(i, fn() {
     run_prelude()
     let mut booted_ok = eval("typeof __tick === 'function' && typeof __fvH === 'function'") == "true"
+    if !booted_ok {
+      err_msg.v = "worker prelude failed to initialize"
+    }
     if booted_ok {
       let cls_flag = if is_classic { "true" } else { "false" }
       let sh_flag = if is_shared { "true" } else { "false" }
@@ -776,6 +811,7 @@ fn start_worker(w : (Int, String, Int, String, Bool, Bool, String)) -> Unit {
       )
       if r.starts_with("!error:") {
         booted_ok = false
+        err_msg.v = r.slice(7, r.length())
       }
     }
     if booted_ok {
@@ -789,11 +825,56 @@ fn start_worker(w : (Int, String, Int, String, Bool, Bool, String)) -> Unit {
   })
   if failed.v {
     end_worker(i)
+    if parent >= 0 && (parent == 0 || browsing.contains(parent)) {
+      let msg = if err_msg.v != "" { err_msg.v } else { "worker failed to load: " + url }
+      boot_errors.push((parent, i, "\u{6}" + fvjson::quote("\u{3}Uncaught " + msg), origin_of(url)))
+    }
+  }
+  flush_dropped_workers()
+}
+
+///|
+/// A worker closed itself via `self.close()`: stop future inbound delivery and schedule context disposal,
+/// while preserving already-queued outbound replies to its creator.
+fn close_worker_self(i : Int) -> Unit {
+  if i > 0 {
+    idb_drop_ctx(i)
+    let kept : Array[(Int, Int, String, String)] = []
+    for msg in messages {
+      if msg.0 == i {
+        release_handed_in(msg.2)
+      } else {
+        kept.push(msg)
+      }
+    }
+    messages.clear()
+    for msg in kept {
+      messages.push(msg)
+    }
+  }
+  if i > 0 && intmap::get(browsing, i) is Some(b) && b.el is None {
+    ignore(browsing.delete(i))
+    ignore(throttled.delete(i))
+    ignore(started_at.delete(i))
+    let mut k = 0
+    while k < shared_workers.length() {
+      if shared_workers[k].1 == i {
+        ignore(arr_remove_at(shared_workers, k))
+      } else {
+        k += 1
+      }
+    }
+    if cur_ctx.v != i {
+      unsafe { js::drop_context(i) }
+    } else {
+      pending_drop_workers.push(i)
+    }
   }
 }
 
 ///|
-/// A worker ended (terminate(), or close() in it): its timers and messages stop.
+/// A worker terminated by its creator (`worker.terminate()`) or failed to boot: purge all queued messages
+/// in both directions, mark dead, and dispose its context.
 fn end_worker(i : Int) -> Unit {
   if i > 0 {
     dead_workers.set(i, true)
@@ -826,6 +907,8 @@ fn end_worker(i : Int) -> Unit {
     }
     if cur_ctx.v != i {
       unsafe { js::drop_context(i) }
+    } else {
+      pending_drop_workers.push(i)
     }
   }
 }
@@ -914,7 +997,22 @@ let messages : Array[(Int, Int, String, String)] = []
 ///|
 fn deliver_messages() -> Unit {
   drop_gone_frames()
+  if boot_errors.length() > 0 {
+    let errs : Array[(Int, Int, String, String)] = []
+    for e in boot_errors {
+      errs.push(e)
+    }
+    boot_errors.clear()
+    for e in errs {
+      let (to, from, data, origin) = e
+      if to != 0 && !browsing.contains(to) {
+        continue
+      }
+      in_context(to, fn() { run("\{hk()}.__deliver(" + fvjson::quote(data) + ", " + fvjson::quote(origin) + ", \{from})") })
+    }
+  }
   if messages.length() == 0 {
+    flush_dropped_workers()
     return
   }
   let batch : Array[(Int, Int, String, String)] = []
@@ -958,6 +1056,7 @@ fn deliver_messages() -> Unit {
       messages.push(msg)
     }
   }
+  flush_dropped_workers()
 }
 
 ///|
@@ -983,6 +1082,7 @@ fn tick_frames(ms : Int) -> Unit {
     if shown || due >= 1000 {
       throttled.set(i, 0)
       in_context(i, fn() { run("__tick(\{due})") })
+      flush_dropped_workers()
     } else {
       throttled.set(i, due)
     }
