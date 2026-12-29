@@ -3912,7 +3912,7 @@
   class SharedWorkerGlobalScope extends WorkerGlobalScope {}
   class Worker extends EventTarget {
     constructor(u, o = {}) {
-      super(); this.onmessage = null; this.onerror = null; this.onmessageerror = null;
+      super(); this.onmessage = null; this.onerror = null; this.onmessageerror = null; this._terminated = false;
       if (arguments.length === 0) throw new TypeError("Failed to construct 'Worker': 1 argument required, but only 0 present.");
       // (the address first, as WebIDL converts arguments in order: its toString's exception is the constructor's)
       const us = String(u);
@@ -3988,6 +3988,7 @@
     }
     // (ports in its transfer list go along as themselves)
     postMessage(data, transfer) {
+      if (this._terminated) return;
       if (this._tid) {
         const xfer = transfer && !Array.isArray(transfer) ? transfer.transfer : transfer;
         __fvWorkerPost(this._tid, data, xfer);
@@ -4011,6 +4012,8 @@
       setTimeout(() => { if (!closed()) { try { scope.dispatchEvent(new MessageEvent("message", { data: d, ports })); } catch (e) { report(e); } } }, 0);
     }
     terminate() {
+      if (this._terminated) return;
+      this._terminated = true;
       if (this._tid) {
         const wid = this._tid;
         this._tid = 0;
@@ -4019,8 +4022,15 @@
         call(130, 3, wid);
         return;
       }
-      if (this._ctx) { terminatedWorkerCtxs.add(this._ctx); call(99, this._ctx); workerCtxs.delete(this._ctx); this._ctx = 0; return; }
-      this._scope.close();
+      if (this._ctx) {
+        const ctx = this._ctx;
+        this._ctx = 0;
+        terminatedWorkerCtxs.add(ctx);
+        call(99, ctx, 0);
+        workerCtxs.delete(ctx);
+        return;
+      }
+      if (this._scope) this._scope.close();
     }
   }
   class SharedWorker extends EventTarget {
@@ -5274,7 +5284,7 @@
     get doctype() { return wrap(+call(OP.DOCTYPE, this._id)); }
     get title() { const t = this.querySelector("title"); return t ? t.textContent.trim() : ""; } set title(v) { const t = this.querySelector("title"); if (t) t.textContent = v; else if (this.head) { const el = this.createElement("title"); el.textContent = v; this.head.appendChild(el); } }
     get readyState() { return global.__readyState || "loading"; }
-    get cookie() { return String(call(63, 0, 0, "")); } set cookie(v) { call(64, 0, 0, String(v)); if (_csOnDocWrite) _csOnDocWrite(); }
+    get cookie() { return String(call(63, 0, 0, "")); } set cookie(v) { call(64, 0, 0, String(v)); }
     get referrer() { return this === document ? docReferrer : ""; } get characterSet() { return encodingOf(call(OP.CHARSET, this._id)); } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { if (this._ct) return this._ct; if (!this._xml) return "text/html"; /* a parsed XML document: its type by its root, as servers label them */ const r = this.documentElement, u = r && r.namespaceURI; return u === NS_HTML ? "application/xhtml+xml" : u === NS_SVG ? "image/svg+xml" : "application/xml"; } get compatMode() { return call(94, this._id) === "1" ? "BackCompat" : "CSS1Compat"; } get scrollingElement() { return this === document ? pageScroller() : null; } get hidden() { return docHidden; } get visibilityState() { return docHidden ? "hidden" : "visible"; } get defaultView() { return window; } get implementation() { if (!this._impl) { this._impl = Object.create(DOMImplementation.prototype); this._impl._doc = this; } return this._impl; } get location() { return this === document ? location : null; } set location(v) { location.href = v; } get styleSheets() { return [...this.querySelectorAll("style,link[rel=stylesheet]")].filter(e => e.localName !== "style" || !e.hasAttribute("type") || /^\s*(text\/css)?\s*$/i.test(e.getAttribute("type"))).map(e => e.sheet).filter(Boolean); } get scripts() { return this._coll("script"); } get images() { return this._coll("img"); } get links() { return this._coll("a[href],area[href]"); } get forms() { return this._coll("form"); } get embeds() { return this._coll("embed"); } get plugins() { return this._coll("embed"); } get anchors() { return this._coll("a[name]"); }
     // (live, and reached by an element's id or name too: document.forms.search)
     _coll(sel) { const self = this; return listProxy(() => [...self.querySelectorAll(sel)]); } get fonts() { return fontSet1(); }
@@ -6199,7 +6209,6 @@
   const timers = new Map(); let nextTimer = 1, virtual = 0, tlEpoch = 0;
   const syncTl = () => { const w = hrNow(); if (virtual > tlEpoch) tlEpoch = virtual; if (w > tlEpoch) tlEpoch = w; };
   // Web Crypto (§10): random values from the system's source, UUIDs, and SubtleCrypto over the host's primitives
-  let _makeSubtleSrc = "";
   if (typeof __fvCrypto === "function") {
   // The Web Crypto API (WebCrypto §14-§30): SubtleCrypto and CryptoKey over the host's primitives (__fvCrypto);
   // algorithms normalized and checked here in the spec's order, keys kept as raw bytes (secret) or DER (SPKI, PKCS#8)
@@ -6567,7 +6576,6 @@
     const subtle = Object.create(SubtleCrypto.prototype);
     return { subtle, SubtleCrypto, CryptoKey };
   };
-    _makeSubtleSrc = makeSubtle.toString();
     const { subtle, SubtleCrypto, CryptoKey } = makeSubtle(__fvCrypto);
     const intArrays = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
     const uuidHex = Array.from({ length: 256 }, (_, i) => (i < 16 ? "0" : "") + i.toString(16));
@@ -9653,7 +9661,6 @@
       if (typeof __fvDrain === "function") __fvDrain();
       takeAnims();
     }
-    if (_swPumpTimers) { try { _swPumpTimers(); } catch (e) { report(e); } }
     if (_dirtyGLCtxs && _dirtyGLCtxs.size > 0) {
       for (const ctx of _dirtyGLCtxs) ctx._flushGL();
       _dirtyGLCtxs.clear();
@@ -10121,8 +10128,7 @@
     global.dispatchEvent(new global.HashChangeEvent("hashchange", { oldURL: oldUrl, newURL: newUrl }));
   };
 
-  let _syncCookieStore = null;
-  global.__setUrl = u => { theLocation = new Location(u); theNavigation._initUrl(theLocation.href); if (_syncCookieStore) _syncCookieStore(); };
+  global.__setUrl = u => { theLocation = new Location(u); theNavigation._initUrl(theLocation.href); };
   class History {
     constructor() { throw new TypeError("Illegal constructor"); }
     pushState(s, t, u) {
@@ -10306,305 +10312,14 @@
     lazyGlobal(["chrome"], ensureChrome, true);
   }
 
-  let _csOnDocWrite = null;
-  const _createCookieStore = (env) => {
-    const _csKey = Symbol("cookieStore");
-    const _csCtrlRe = /[\x00-\x1f\x7f;\r\n]/;
-    const _csValidSameSite = new Set(["strict", "lax", "none"]);
-    const _csUtf8Len = s => new TextEncoder().encode(String(s)).length;
-    const _csParseSameSite = v => {
-      if (v === undefined || v === null) return "strict";
-      const s = String(v);
-      if (!_csValidSameSite.has(s)) throw new TypeError("Failed to execute cookieStore operation: invalid sameSite value '" + v + "'");
-      return s;
-    };
-    const _csIsIpLiteral = h => {
-      if (!h) return false;
-      if (h.indexOf(":") >= 0) return true;
-      const parts = h.split(".");
-      if (parts.length !== 4) return false;
-      return parts.every(p => /^\d+$/.test(p) && +p >= 0 && +p <= 255);
-    };
-    const _csDomainMatches = (dom, host) => {
-      const d = String(dom).toLowerCase();
-      const h = String(host || "").toLowerCase();
-      if (!d || !h) return false;
-      if (_csIsIpLiteral(h) || _csIsIpLiteral(d)) return false;
-      return h === d || h.endsWith("." + d);
-    };
-    const _csKeyOf = c => c.name + "\0" + (c.domain || "") + "\0" + (c.path || "/") + "\0" + (c.partitioned ? "1" : "0");
-    const _csParseAll = () => {
-      const rawArr = env.readMeta();
-      if (!Array.isArray(rawArr)) return [];
-      const host = String(env.getHostname() || "");
-      const isSec = !!env.isSecure();
-      const out = [];
-      for (let i = 0; i < rawArr.length; i++) {
-        const c = rawArr[i];
-        if (!c || typeof c !== "object") continue;
-        const name = c.name === undefined ? "" : String(c.name);
-        const value = c.value === undefined ? "" : String(c.value);
-        if (!name && !value) continue;
-        out.push({
-          name,
-          value,
-          domain: c.domain !== undefined ? String(c.domain) : host,
-          path: c.path !== undefined && c.path !== "" ? String(c.path) : "/",
-          expires: typeof c.expires === "number" && Number.isFinite(c.expires) ? c.expires : null,
-          secure: c.secure !== undefined ? !!c.secure : isSec,
-          sameSite: typeof c.sameSite === "string" && _csValidSameSite.has(c.sameSite) ? c.sameSite : "lax",
-          partitioned: !!c.partitioned,
-        });
-      }
-      return out;
-    };
-    const _csMapOf = list => {
-      const m = new Map();
-      for (let i = 0; i < list.length; i++) m.set(_csKeyOf(list[i]), list[i]);
-      return m;
-    };
-    const _csValidName = name => typeof name === "string" && !_csCtrlRe.test(name) && name.indexOf("=") < 0;
-    const _csValidVal = val => typeof val === "string" && !_csCtrlRe.test(val);
-    const _csValidPath = p => typeof p === "string" && (p === "" || p.startsWith("/")) && !_csCtrlRe.test(p) && _csUtf8Len(p) <= 1024;
-    const _csValidDomain = d => {
-      if (typeof d !== "string") return false;
-      if (d === "") return true;
-      if (d.startsWith(".") || /\s/.test(d) || _csCtrlRe.test(d)) return false;
-      return _csDomainMatches(d, env.getHostname());
-    };
-    const _csNeedsSecure = (name, partitioned) => partitioned || env.getProtocol() === "https:" || name.startsWith("__Host-") || name.startsWith("__Secure-");
-    const _csClampExp = ms => {
-      if (ms > 8640000000000000) return 8640000000000000;
-      if (ms < -8640000000000000) return -8640000000000000;
-      return ms;
-    };
-    const _csBuildAttrs = (name, val, path, domain, sameSite, partitioned, expiresMs, maxAge, isDelete) => {
-      const wireVal = isDelete && name === "" ? "x" : val;
-      const attrs = [name === "" ? wireVal : name + "=" + wireVal, "Path=" + path];
-      if (domain) attrs.push("Domain=" + domain);
-      if (isDelete) {
-        attrs.push("Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT");
-      } else if (maxAge !== null) {
-        attrs.push("Max-Age=" + Math.trunc(maxAge));
-      } else if (expiresMs !== null) {
-        attrs.push("Expires=" + new Date(_csClampExp(expiresMs)).toUTCString());
-      }
-      if (!isDelete) attrs.push("SameSite=" + (sameSite === "strict" ? "Strict" : sameSite === "none" ? "None" : "Lax"));
-      if (_csNeedsSecure(name, partitioned)) attrs.push("Secure");
-      if (partitioned) attrs.push("Partitioned");
-      return attrs.join("; ");
-    };
-    const _csCheckQueryUrl = opts => {
-      if (!opts || typeof opts !== "object" || opts.url === undefined) return true;
-      let u;
-      try { u = new URL(String(opts.url), env.getHref()); } catch (_) { return false; }
-      if (u.origin !== env.getOrigin()) return false;
-      return env.isInScope(u);
-    };
-    class CookieChangeEvent extends Event {
-      constructor(type, init = {}) {
-        super(type, init);
-        const o = init && typeof init === "object" ? init : {};
-        const ch = Object.freeze(Array.isArray(o.changed) ? o.changed.slice() : []);
-        const dl = Object.freeze(Array.isArray(o.deleted) ? o.deleted.slice() : []);
-        Object.defineProperty(this, "changed", { get: () => ch, enumerable: true, configurable: false });
-        Object.defineProperty(this, "deleted", { get: () => dl, enumerable: true, configurable: false });
-      }
-    }
-    let _lastMap = null;
-    const _emitDiff = (prevMap, afterMap) => {
-      const changed = [];
-      const deleted = [];
-      for (const [k, after] of afterMap) {
-        const prev = prevMap.get(k);
-        if (!prev || prev.value !== after.value || prev.expires !== after.expires || prev.sameSite !== after.sameSite || prev.secure !== after.secure) {
-          changed.push(after);
-        }
-      }
-      for (const [k, prev] of prevMap) {
-        if (!afterMap.has(k)) {
-          deleted.push({
-            name: prev.name,
-            value: undefined,
-            domain: prev.domain,
-            path: prev.path,
-            expires: null,
-            secure: prev.secure,
-            sameSite: prev.sameSite,
-            partitioned: prev.partitioned,
-          });
-        }
-      }
-      if (changed.length || deleted.length) {
-        queueMicrotask(() => {
-          store.dispatchEvent(new CookieChangeEvent("change", { changed, deleted }));
-        });
-      }
-    };
-    const _syncDiff = () => {
-      if (_lastMap === null) { _lastMap = _csMapOf(_csParseAll()); return; }
-      const afterMap = _csMapOf(_csParseAll());
-      const prevMap = _lastMap;
-      _lastMap = afterMap;
-      _emitDiff(prevMap, afterMap);
-    };
-    class CookieStore extends EventTarget {
-      constructor(k) {
-        if (k !== _csKey) throw new TypeError("Illegal constructor");
-        super();
-        this._onchange = null;
-      }
-      get onchange() { return this._onchange; }
-      set onchange(fn) {
-        if (_lastMap === null) _lastMap = _csMapOf(_csParseAll());
-        this._onchange = typeof fn === "function" ? fn : null;
-      }
-      addEventListener(type, fn, opts) {
-        if (type === "change" && _lastMap === null) _lastMap = _csMapOf(_csParseAll());
-        return super.addEventListener(type, fn, opts);
-      }
-      get(nameOrOptions) {
-        if (arguments.length === 0 || nameOrOptions === undefined) {
-          return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': 1 argument required"));
-        }
-        const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
-        if (isObj && !_csCheckQueryUrl(nameOrOptions)) {
-          return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': URL must match the document origin and scope"));
-        }
-        const hasUrl = isObj && nameOrOptions.url !== undefined;
-        const name = typeof nameOrOptions === "string" ? nameOrOptions : (isObj && nameOrOptions.name !== undefined ? String(nameOrOptions.name) : undefined);
-        if (name === undefined && !hasUrl) {
-          return Promise.reject(new TypeError("Failed to execute 'get' on 'CookieStore': name or url is required"));
-        }
-        const all = _csParseAll();
-        const found = name === undefined ? (all[0] || null) : (all.find(c => c.name === name) || null);
-        return Promise.resolve(found);
-      }
-      getAll(nameOrOptions) {
-        const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
-        if (isObj && !_csCheckQueryUrl(nameOrOptions)) {
-          return Promise.reject(new TypeError("Failed to execute 'getAll' on 'CookieStore': URL must match the document origin and scope"));
-        }
-        const all = _csParseAll();
-        if (nameOrOptions === undefined || nameOrOptions === null) return Promise.resolve(all);
-        const name = typeof nameOrOptions === "string" ? nameOrOptions : (nameOrOptions.name !== undefined ? String(nameOrOptions.name) : undefined);
-        return Promise.resolve(name === undefined ? all : all.filter(c => c.name === name));
-      }
-      set(nameOrOptions, value) {
-        const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
-        if (isObj) {
-          if (nameOrOptions.name === undefined || nameOrOptions.value === undefined) {
-            return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': name and value are required"));
-          }
-        } else if (arguments.length < 2 || nameOrOptions === undefined || value === undefined) {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': 2 arguments required"));
-        }
-        const name = isObj ? String(nameOrOptions.name) : String(nameOrOptions);
-        const val = isObj ? String(nameOrOptions.value) : String(value);
-        if (!_csValidName(name)) {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid cookie name"));
-        }
-        if (!_csValidVal(val)) {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid cookie value"));
-        }
-        if (name === "" && val === "") {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': cookie name and value cannot both be empty"));
-        }
-        if (name === "" && val.indexOf("=") >= 0) {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': nameless cookie value cannot contain '='"));
-        }
-        const rawPath = isObj && nameOrOptions.path !== undefined ? String(nameOrOptions.path) : "/";
-        if (!_csValidPath(rawPath)) {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid path"));
-        }
-        const path = rawPath === "" ? "/" : rawPath;
-        const domain = isObj && nameOrOptions.domain !== undefined && nameOrOptions.domain !== null ? String(nameOrOptions.domain) : "";
-        if (!_csValidDomain(domain)) {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': invalid domain"));
-        }
-        let sameSite;
-        try { sameSite = _csParseSameSite(isObj ? nameOrOptions.sameSite : undefined); } catch (e) { return Promise.reject(e); }
-        const partitioned = !!(isObj && nameOrOptions.partitioned);
-        const hasExp = isObj && nameOrOptions.expires !== undefined && nameOrOptions.expires !== null;
-        const hasMaxAge = isObj && nameOrOptions.maxAge !== undefined && nameOrOptions.maxAge !== null;
-        if (hasExp && hasMaxAge) {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': cannot specify both expires and maxAge"));
-        }
-        let expiresMs = null, maxAge = null;
-        if (hasExp) {
-          expiresMs = Number(nameOrOptions.expires instanceof Date ? nameOrOptions.expires.getTime() : nameOrOptions.expires);
-          if (!Number.isFinite(expiresMs)) {
-            return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': expires must be finite"));
-          }
-          expiresMs = _csClampExp(expiresMs);
-        }
-        if (hasMaxAge) {
-          maxAge = Number(nameOrOptions.maxAge);
-          if (!Number.isFinite(maxAge)) {
-            return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': maxAge must be finite"));
-          }
-        }
-        if (_csUtf8Len(name) + _csUtf8Len(val) > 4096) {
-          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': cookie name and value exceed 4096 bytes"));
-        }
-        const line = _csBuildAttrs(name, val, path, domain, sameSite, partitioned, expiresMs, maxAge, false);
-        const prevMap = _csMapOf(_csParseAll());
-        env.writeLine(line);
-        const afterMap = _csMapOf(_csParseAll());
-        _lastMap = afterMap;
-        _emitDiff(prevMap, afterMap);
-        return Promise.resolve(undefined);
-      }
-      delete(nameOrOptions) {
-        const isObj = nameOrOptions !== null && typeof nameOrOptions === "object";
-        if (isObj && nameOrOptions.name === undefined) {
-          return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': name is required"));
-        }
-        if (!isObj && (arguments.length === 0 || nameOrOptions === undefined)) {
-          return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': 1 argument required"));
-        }
-        const name = isObj ? String(nameOrOptions.name) : String(nameOrOptions);
-        if (!_csValidName(name)) {
-          return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': invalid cookie name"));
-        }
-        const rawPath = isObj && nameOrOptions.path !== undefined ? String(nameOrOptions.path) : "/";
-        if (!_csValidPath(rawPath)) {
-          return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': invalid path"));
-        }
-        const path = rawPath === "" ? "/" : rawPath;
-        const domain = isObj && nameOrOptions.domain !== undefined && nameOrOptions.domain !== null ? String(nameOrOptions.domain) : "";
-        if (!_csValidDomain(domain)) {
-          return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': invalid domain"));
-        }
-        const partitioned = !!(isObj && nameOrOptions.partitioned);
-        const prevMap = _csMapOf(_csParseAll());
-        const line = _csBuildAttrs(name, "", path, domain, "strict", partitioned, null, 0, true);
-        env.writeLine(line);
-        const afterMap = _csMapOf(_csParseAll());
-        _lastMap = afterMap;
-        _emitDiff(prevMap, afterMap);
-        return Promise.resolve(undefined);
-      }
-    }
-    const store = new CookieStore(_csKey);
-    return { store, CookieStore, CookieChangeEvent, syncDiff: _syncDiff };
-  };
   let theClipboard = null, theSW = null;
   let _swInterceptFetch = null;
-  let _swPumpTimers = null;
-  const _originLocks = new Map(); // origin -> Map<name, { held: [], pending: [] }>
-  const _getOriginLockMap = orig => {
-    let m = _originLocks.get(orig);
-    if (!m) { m = new Map(); _originLocks.set(orig, m); }
-    return m;
-  };
   const makeSW = () => {
     const SW_REG_PFX = "__fvsw_reg_v1__/";
-    const regs = new Map(); // scope -> { reg, worldKey, scriptURL, sw, tok, type }
+    const regs = new Map(); // scope -> { reg, worldKey, scriptURL, sw }
     let readyResolve = null;
     let readyResolved = false;
     let restoredOnce = false;
-    let _tokSeq = 1;
     const swOrig = () => { try { const o = location.origin; return (o && o !== "null") ? o : ""; } catch (_) { return ""; } };
     const b64ToU8 = b64 => {
       if (!b64) return new Uint8Array(0);
@@ -10618,286 +10333,22 @@
       for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
       return btoa(bin);
     };
-    const pumpOriginLocks = (orig, name) => {
-      const m = _originLocks.get(orig);
-      if (!m) return;
-      const st = m.get(name);
-      if (!st) return;
-      while (st.pending.length > 0) {
-        const next = st.pending[0];
-        const canRun = next.mode === "shared" ? st.held.every(h => h.mode === "shared") : st.held.length === 0;
-        if (!canRun) break;
-        st.pending.shift();
-        const lockObj = { reqId: next.reqId, worldKey: next.worldKey, tok: next.tok, name, mode: next.mode };
-        st.held.push(lockObj);
-        if (fvWorld) {
-          fvWorld("eval", next.worldKey, "self.__fvSwBridge(" + JSON.stringify(next.tok) + ", 'lockGrant', " + next.reqId + ", " + JSON.stringify({ name, mode: next.mode }) + ")");
-        }
-      }
-      if (st.held.length === 0 && st.pending.length === 0) m.delete(name);
-    };
-    const drainSwLocks = (entry) => {
-      if (!fvWorld) return;
-      const orig = swOrig();
-      const rawReqs = fvWorld("eval", entry.worldKey, "self.__fvSwBridge(" + JSON.stringify(entry.tok) + ", 'takeLocks')");
-      if (!rawReqs || rawReqs === "[]" || rawReqs.startsWith("!error:")) return;
-      let list = [];
-      try { list = JSON.parse(rawReqs); } catch (_) { return; }
-      const m = _getOriginLockMap(orig);
-      for (let i = 0; i < list.length; i++) {
-        const r = list[i];
-        if (!r) continue;
-        if (r.op === "req") {
-          const nm = String(r.name);
-          const mode = r.mode === "shared" ? "shared" : "exclusive";
-          let st = m.get(nm);
-          if (!st) { st = { held: [], pending: [] }; m.set(nm, st); }
-          if (r.ifAvailable) {
-            const avail = mode === "shared" ? (st.held.every(h => h.mode === "shared") && st.pending.length === 0) : st.held.length === 0;
-            if (!avail) {
-              fvWorld("eval", entry.worldKey, "self.__fvSwBridge(" + JSON.stringify(entry.tok) + ", 'lockGrant', " + r.reqId + ", null)");
-              continue;
-            }
-          }
-          st.pending.push({ reqId: r.reqId, worldKey: entry.worldKey, tok: entry.tok, name: nm, mode });
-          pumpOriginLocks(orig, nm);
-        } else if (r.op === "rel") {
-          const st = m.get(String(r.name));
-          if (st) {
-            const idx = st.held.findIndex(h => h.reqId === r.reqId && h.worldKey === entry.worldKey);
-            if (idx >= 0) st.held.splice(idx, 1);
-            pumpOriginLocks(orig, String(r.name));
-          }
-        } else if (r.op === "cancel") {
-          const st = m.get(String(r.name));
-          if (st) {
-            const idx = st.pending.findIndex(p => p.reqId === r.reqId && p.worldKey === entry.worldKey);
-            if (idx >= 0) st.pending.splice(idx, 1);
-            pumpOriginLocks(orig, String(r.name));
-          }
-        } else if (r.op === "query") {
-          const held = [], pending = [];
-          for (const st of m.values()) {
-            for (const h of st.held) held.push({ name: h.name, mode: h.mode });
-            for (const p of st.pending) pending.push({ name: p.name, mode: p.mode });
-          }
-          fvWorld("eval", entry.worldKey, "self.__fvSwBridge(" + JSON.stringify(entry.tok) + ", 'lockQuery', " + r.reqId + ", " + JSON.stringify({ held, pending }) + ")");
-        }
-      }
-    };
-    const buildSwBootstrap = (scope, scriptURL, origin, pageUrl, navInfo, swType, importedScripts, activated, bridgeTok) => {
-      const navJson = JSON.stringify(navInfo || { userAgent: "", language: "en-US", languages: ["en-US", "en"], hardwareConcurrency: 4, platform: "", appVersion: "", vendor: "" });
-      const impJson = JSON.stringify(importedScripts || {});
+    const buildSwBootstrap = (scope, scriptURL, origin, pageUrl) => {
       return "(function(self) {\n" +
-        "  const BRIDGE_TOK = " + JSON.stringify(bridgeTok) + ";\n" +
-        "  const raw = self.__fv;\n" +
-        "  const _crypto = typeof self.__fvCrypto === 'function' ? self.__fvCrypto : null;\n" +
-        "  const _digest = typeof self.__fvDigest === 'function' ? self.__fvDigest : null;\n" +
-        "  const _runScript = typeof self.__fvScript === 'function' ? self.__fvScript : null;\n" +
-        "  const _runModule = typeof self.__fvModule === 'function' ? self.__fvModule : null;\n" +
-        "  const _mono = typeof self.__fvMonotonicNowMs === 'function' ? self.__fvMonotonicNowMs : null;\n" +
-        "  for (const _k of ['__fv', '__fvi', '__fvVer', '__fvIntBuf', '__fvDrain', '__fvCrypto', '__fvMonotonicNowMs', '__fvTask', '__fvPump', '__fvModule', '__fvModulesReset', '__fvImportMap', '__fvDigest', '__fvZlib', '__fvScript', '__fvHand', '__fvTake', '__fvWithCaller', '__fvMakeHTMLAll']) { try { delete self[_k]; } catch (_) {} }\n" +
+        "  if (self.__fvSwBooted) return 'ok';\n" +
+        "  const raw = self.__fv; delete self.__fv; delete self.__fvi; delete self.__fvVer; delete self.__fvIntBuf; delete self.__fvDrain;\n" +
         "  const op = (n, a, b, s, t) => raw(n | 0, a | 0, b | 0, s === undefined ? '' : String(s), t === undefined ? '' : String(t));\n" +
         "  const SW_ORIG = " + JSON.stringify(origin) + ";\n" +
         "  const SW_SCOPE = " + JSON.stringify(scope) + ";\n" +
         "  const SW_URL = " + JSON.stringify(scriptURL) + ";\n" +
         "  const PAGE_URL = " + JSON.stringify(pageUrl) + ";\n" +
-        "  const SW_TYPE = " + JSON.stringify(swType || "classic") + ";\n" +
-        "  const NAV_INFO = " + navJson + ";\n" +
-        "  const _scriptMap = new Map(Object.entries(" + impJson + "));\n" +
-        "  let _activated = " + (activated ? "true" : "false") + ";\n" +
         "  const CACHE_PFX = '__fvcache_v1__/';\n" +
         "  const CACHE_NAMES_KEY = '__fvcache_v1_names__';\n" +
         "  const _b64Enc = (u8) => { const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; let out = ''; for (let i = 0; i < u8.length; i += 3) { const a = u8[i], b = i + 1 < u8.length ? u8[i + 1] : 0, c = i + 2 < u8.length ? u8[i + 2] : 0; out += chars[a >> 2] + chars[((a & 3) << 4) | (b >> 4)] + (i + 1 < u8.length ? chars[((b & 15) << 2) | (c >> 6)] : '=') + (i + 2 < u8.length ? chars[c & 63] : '='); } return out; };\n" +
         "  const _b64Dec = (str) => { if (!str) return new Uint8Array(0); const map = new Int16Array(128).fill(-1); const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; for (let i = 0; i < 64; i++) map[chars.charCodeAt(i)] = i; const clean = String(str).replace(/=+$/, ''); const out = new Uint8Array((clean.length * 3) >> 2); let o = 0; for (let i = 0; i < clean.length; i += 4) { const a = map[clean.charCodeAt(i)], b = map[clean.charCodeAt(i + 1)], c = i + 2 < clean.length ? map[clean.charCodeAt(i + 2)] : 0, d = i + 3 < clean.length ? map[clean.charCodeAt(i + 3)] : 0; out[o++] = (a << 2) | (b >> 4); if (i + 2 < clean.length) out[o++] = ((b & 15) << 4) | (c >> 2); if (i + 3 < clean.length) out[o++] = ((c & 3) << 6) | d; } return out.subarray(0, o); };\n" +
         "  const _utf8Enc = (s) => { const str = String(s); const out = []; for (let i = 0; i < str.length; i++) { let cp = str.charCodeAt(i); if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < str.length) { const lo = str.charCodeAt(++i); cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00)); } if (cp < 0x80) out.push(cp); else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 63)); else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); } return new Uint8Array(out); };\n" +
-        "  const _utf8Dec = (u8) => { let s = ''; for (let i = 0; i < u8.length;) { const c = u8[i]; if (c < 0x80) { s += String.fromCharCode(c); i++; } else if (c >= 0xC2 && c <= 0xDF && i + 1 < u8.length && (u8[i + 1] & 0xC0) === 0x80) { s += String.fromCharCode(((c & 31) << 6) | (u8[i + 1] & 63)); i += 2; } else if (c >= 0xE0 && c <= 0xEF && i + 2 < u8.length && (u8[i + 1] & 0xC0) === 0x80 && (u8[i + 2] & 0xC0) === 0x80 && !(c === 0xE0 && u8[i + 1] < 0xA0) && !(c === 0xED && u8[i + 1] >= 0xA0)) { s += String.fromCharCode(((c & 15) << 12) | ((u8[i + 1] & 63) << 6) | (u8[i + 2] & 63)); i += 3; } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < u8.length && (u8[i + 1] & 0xC0) === 0x80 && (u8[i + 2] & 0xC0) === 0x80 && (u8[i + 3] & 0xC0) === 0x80 && !(c === 0xF0 && u8[i + 1] < 0x90) && !(c === 0xF4 && u8[i + 1] >= 0x90)) { const cp = (((c & 7) << 18) | ((u8[i + 1] & 63) << 12) | ((u8[i + 2] & 63) << 6) | (u8[i + 3] & 63)) - 0x10000; s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); i += 4; } else { s += '\\uFFFD'; i++; } } return s; };\n" +
-        "  const _utf8DecFatal = (u8) => { let s = ''; for (let i = 0; i < u8.length;) { const c = u8[i]; if (c < 0x80) { s += String.fromCharCode(c); i++; } else if (c >= 0xC2 && c <= 0xDF && i + 1 < u8.length && (u8[i + 1] & 0xC0) === 0x80) { s += String.fromCharCode(((c & 31) << 6) | (u8[i + 1] & 63)); i += 2; } else if (c >= 0xE0 && c <= 0xEF && i + 2 < u8.length && (u8[i + 1] & 0xC0) === 0x80 && (u8[i + 2] & 0xC0) === 0x80 && !(c === 0xE0 && u8[i + 1] < 0xA0) && !(c === 0xED && u8[i + 1] >= 0xA0)) { s += String.fromCharCode(((c & 15) << 12) | ((u8[i + 1] & 63) << 6) | (u8[i + 2] & 63)); i += 3; } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < u8.length && (u8[i + 1] & 0xC0) === 0x80 && (u8[i + 2] & 0xC0) === 0x80 && (u8[i + 3] & 0xC0) === 0x80 && !(c === 0xF0 && u8[i + 1] < 0x90) && !(c === 0xF4 && u8[i + 1] >= 0x90)) { const cp = (((c & 7) << 18) | ((u8[i + 1] & 63) << 12) | ((u8[i + 2] & 63) << 6) | (u8[i + 3] & 63)) - 0x10000; s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); i += 4; } else { throw new TypeError('The encoded data was not valid.'); } } return s; };\n" +
-        "  const _DOM_CODES = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25 };\n" +
-        "  class DOMException extends Error { constructor(msg, name) { super(msg === undefined ? '' : String(msg)); this.name = name === undefined ? 'Error' : String(name); this.code = _DOM_CODES[this.name] || 0; } }\n" +
-        "  class TextEncoder {\n" +
-        "    get encoding() { return 'utf-8'; }\n" +
-        "    encode(s) { return _utf8Enc(s === undefined ? '' : s); }\n" +
-        "    encodeInto(s, dst) {\n" +
-        "      const str = String(s === undefined ? '' : s);\n" +
-        "      let read = 0, written = 0;\n" +
-        "      while (read < str.length) {\n" +
-        "        let cp = str.charCodeAt(read), units = 1;\n" +
-        "        if (cp >= 0xD800 && cp <= 0xDBFF && read + 1 < str.length) {\n" +
-        "          const lo = str.charCodeAt(read + 1);\n" +
-        "          if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00)); units = 2; }\n" +
-        "          else cp = 0xFFFD;\n" +
-        "        } else if (cp >= 0xD800 && cp <= 0xDFFF) { cp = 0xFFFD; }\n" +
-        "        const need = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;\n" +
-        "        if (written + need > dst.length) break;\n" +
-        "        if (need === 1) dst[written++] = cp;\n" +
-        "        else if (need === 2) { dst[written++] = 0xC0 | (cp >> 6); dst[written++] = 0x80 | (cp & 63); }\n" +
-        "        else if (need === 3) { dst[written++] = 0xE0 | (cp >> 12); dst[written++] = 0x80 | ((cp >> 6) & 63); dst[written++] = 0x80 | (cp & 63); }\n" +
-        "        else { dst[written++] = 0xF0 | (cp >> 18); dst[written++] = 0x80 | ((cp >> 12) & 63); dst[written++] = 0x80 | ((cp >> 6) & 63); dst[written++] = 0x80 | (cp & 63); }\n" +
-        "        read += units;\n" +
-        "      }\n" +
-        "      return { read, written };\n" +
-        "    }\n" +
-        "  }\n" +
-        "  const _W1252 = [0x20AC,0x81,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,0x02C6,0x2030,0x0160,0x2039,0x0152,0x8D,0x017D,0x8F,0x90,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,0x02DC,0x2122,0x0161,0x203A,0x0153,0x9D,0x017E,0x0178];\n" +
-        "  const _utf8DecStream = (bytes, fatal, flush) => {\n" +
-        "    let s = '', i = 0;\n" +
-        "    while (i < bytes.length) {\n" +
-        "      const c = bytes[i];\n" +
-        "      if (c < 0x80) { s += String.fromCharCode(c); i++; }\n" +
-        "      else if (c >= 0xC2 && c <= 0xDF) {\n" +
-        "        if (i + 1 >= bytes.length) { if (!flush) return { s, rem: bytes.slice(i) }; if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i++; }\n" +
-        "        else if ((bytes[i + 1] & 0xC0) === 0x80) { s += String.fromCharCode(((c & 31) << 6) | (bytes[i + 1] & 63)); i += 2; }\n" +
-        "        else { if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i++; }\n" +
-        "      } else if (c >= 0xE0 && c <= 0xEF) {\n" +
-        "        if (i + 1 >= bytes.length) { if (!flush) return { s, rem: bytes.slice(i) }; if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i++; }\n" +
-        "        else if ((bytes[i + 1] & 0xC0) !== 0x80 || (c === 0xE0 && bytes[i + 1] < 0xA0) || (c === 0xED && bytes[i + 1] >= 0xA0)) { if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i++; }\n" +
-        "        else if (i + 2 >= bytes.length) { if (!flush) return { s, rem: bytes.slice(i) }; if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i += 2; }\n" +
-        "        else if ((bytes[i + 2] & 0xC0) === 0x80) { s += String.fromCharCode(((c & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63)); i += 3; }\n" +
-        "        else { if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i += 2; }\n" +
-        "      } else if (c >= 0xF0 && c <= 0xF4) {\n" +
-        "        if (i + 1 >= bytes.length) { if (!flush) return { s, rem: bytes.slice(i) }; if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i++; }\n" +
-        "        else if ((bytes[i + 1] & 0xC0) !== 0x80 || (c === 0xF0 && bytes[i + 1] < 0x90) || (c === 0xF4 && bytes[i + 1] >= 0x90)) { if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i++; }\n" +
-        "        else if (i + 2 >= bytes.length) { if (!flush) return { s, rem: bytes.slice(i) }; if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i += 2; }\n" +
-        "        else if ((bytes[i + 2] & 0xC0) !== 0x80) { if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i += 2; }\n" +
-        "        else if (i + 3 >= bytes.length) { if (!flush) return { s, rem: bytes.slice(i) }; if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i += 3; }\n" +
-        "        else if ((bytes[i + 3] & 0xC0) === 0x80) { const cp = (((c & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63)) - 0x10000; s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); i += 4; }\n" +
-        "        else { if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i += 3; }\n" +
-        "      } else { if (fatal) throw new TypeError('The encoded data was not valid.'); s += '\\uFFFD'; i++; }\n" +
-        "    }\n" +
-        "    return { s, rem: [] };\n" +
-        "  };\n" +
-        "  class TextDecoder {\n" +
-        "    constructor(label, o) {\n" +
-        "      const l = String(label === undefined ? 'utf-8' : label).trim().toLowerCase();\n" +
-        "      if (l === 'utf-8' || l === 'utf8' || l === 'unicode-1-1-utf-8') this._enc = 'utf-8';\n" +
-        "      else if (l === 'ascii' || l === 'us-ascii' || l === 'latin1' || l === 'iso-8859-1' || l === 'windows-1252') this._enc = 'windows-1252';\n" +
-        "      else throw new RangeError(\"Failed to construct 'TextDecoder': The encoding label provided ('\" + label + \"') is invalid.\");\n" +
-        "      this._fatal = !!(o && o.fatal); this._ignoreBOM = !!(o && o.ignoreBOM); this._rem = []; this._bomSeen = false;\n" +
-        "    }\n" +
-        "    get encoding() { return this._enc; } get fatal() { return this._fatal; } get ignoreBOM() { return this._ignoreBOM; }\n" +
-        "    decode(a, opts) {\n" +
-        "      const stream = !!(opts && opts.stream);\n" +
-        "      const u = a == null ? new Uint8Array(0) : (a instanceof ArrayBuffer ? new Uint8Array(a) : ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(0));\n" +
-        "      if (this._enc === 'windows-1252') {\n" +
-        "        let s = '';\n" +
-        "        for (let i = 0; i < u.length; i++) { const b = u[i]; s += String.fromCharCode(b >= 0x80 && b <= 0x9F ? _W1252[b - 0x80] : b); }\n" +
-        "        return s;\n" +
-        "      }\n" +
-        "      const merged = this._rem.length ? [...this._rem, ...u] : u;\n" +
-        "      const r = _utf8DecStream(merged, this._fatal, !stream);\n" +
-        "      this._rem = stream ? Array.from(r.rem) : [];\n" +
-        "      let s = r.s;\n" +
-        "      if (!this._bomSeen && !this._ignoreBOM && s.length > 0) { this._bomSeen = true; if (s.charCodeAt(0) === 0xFEFF) s = s.slice(1); }\n" +
-        "      if (!stream) this._bomSeen = false;\n" +
-        "      return s;\n" +
-        "    }\n" +
-        "  }\n" +
-        "  const _usv = (v) => { v = String(v); return v.toWellFormed ? v.toWellFormed() : v; };\n" +
-        "  const _formDec = (s) => { const bytes = []; const str = String(s).replace(/\\+/g, ' '); for (let i = 0; i < str.length; i++) { if (str[i] === '%' && /^[0-9a-fA-F]{2}/.test(str.slice(i + 1, i + 3))) { bytes.push(parseInt(str.slice(i + 1, i + 3), 16)); i += 2; } else { const c = str.charCodeAt(i); let ch = str[i]; if (c >= 0xD800 && c <= 0xDBFF && i + 1 < str.length) { const lo = str.charCodeAt(i + 1); if (lo >= 0xDC00 && lo <= 0xDFFF) { ch += str[++i]; } } const enc = _utf8Enc(ch); for (let j = 0; j < enc.length; j++) bytes.push(enc[j]); } } return _utf8Dec(new Uint8Array(bytes)); };\n" +
-        "  const _formEnc = (s) => { let o = ''; const u = _utf8Enc(_usv(s)); for (let i = 0; i < u.length; i++) { const x = u[i]; if (x === 32) o += '+'; else if ((x >= 48 && x <= 57) || (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || x === 42 || x === 45 || x === 46 || x === 95) o += String.fromCharCode(x); else o += '%' + (x < 16 ? '0' : '') + x.toString(16).toUpperCase(); } return o; };\n" +
-        "  class URLSearchParams {\n" +
-        "    constructor(q) { this._p = []; if (q === undefined) q = ''; if (q instanceof URLSearchParams) this._p = q._p.map(x => [x[0], x[1]]); else if (q !== null && (typeof q === 'object' || typeof q === 'function')) { if (typeof q[Symbol.iterator] === 'function') { for (const kv of q) { const a = [...kv]; if (a.length !== 2) throw new TypeError('Each pair must have two items'); this._p.push([_usv(a[0]), _usv(a[1])]); } } else for (const k of Object.keys(q)) this._p.push([_usv(k), _usv(q[k])]); } else this._read(_usv(q).replace(/^\\?/, '')); }\n" +
-        "    _read(s) { this._p = []; if (!s) return; for (const kv of s.split('&')) { if (!kv) continue; const i = kv.indexOf('='); this._p.push(i < 0 ? [_formDec(kv), ''] : [_formDec(kv.slice(0, i)), _formDec(kv.slice(i + 1))]); } }\n" +
-        "    _changed() { if (this._url) { this._url._fromParams = true; this._url._set('search', this.toString()); this._url._fromParams = false; } }\n" +
-        "    get size() { return this._p.length; }\n" +
-        "    get(k) { k = _usv(k); const f = this._p.find(x => x[0] === k); return f ? f[1] : null; }\n" +
-        "    getAll(k) { k = _usv(k); return this._p.filter(x => x[0] === k).map(x => x[1]); }\n" +
-        "    has(k, v) { k = _usv(k); return this._p.some(x => x[0] === k && (v === undefined || x[1] === _usv(v))); }\n" +
-        "    set(k, v) { k = _usv(k); v = _usv(v); const i = this._p.findIndex(x => x[0] === k); if (i < 0) this._p.push([k, v]); else { this._p[i][1] = v; this._p = this._p.filter((x, j) => j <= i || x[0] !== k); } this._changed(); }\n" +
-        "    append(k, v) { this._p.push([_usv(k), _usv(v)]); this._changed(); }\n" +
-        "    delete(k, v) { k = _usv(k); this._p = this._p.filter(x => !(x[0] === k && (v === undefined || x[1] === _usv(v)))); this._changed(); }\n" +
-        "    sort() { const a = this._p.map((x, i) => [x, i]); a.sort((x, y) => x[0][0] < y[0][0] ? -1 : x[0][0] > y[0][0] ? 1 : x[1] - y[1]); this._p = a.map(x => x[0]); this._changed(); }\n" +
-        "    forEach(f, t) { for (let i = 0; i < this._p.length; i++) f.call(t, this._p[i][1], this._p[i][0], this); }\n" +
-        "    *entries() { for (let i = 0; i < this._p.length; i++) yield [this._p[i][0], this._p[i][1]]; }\n" +
-        "    *keys() { for (const [k] of this.entries()) yield k; }\n" +
-        "    *values() { for (const [, v] of this.entries()) yield v; }\n" +
-        "    [Symbol.iterator]() { return this.entries(); }\n" +
-        "    toString() { return this._p.map(([k, v]) => _formEnc(k) + '=' + _formEnc(v)).join('&'); }\n" +
-        "    get [Symbol.toStringTag]() { return 'URLSearchParams'; }\n" +
-        "  }\n" +
-        "  const _urlParts = ['_href', '_protocol', '_username', '_password', '_host', '_hostname', '_port', '_pathname', '_search', '_hash', '_origin'];\n" +
-        "  class URL {\n" +
-        "    constructor(u, base) { const r = op(24, 3, 0, _usv(u), base === undefined ? '\\u0000' : _usv(base)); if (r === '\\u0000') throw new TypeError('Invalid URL: ' + u); this._take(r); }\n" +
-        "    _take(r) { const p = r.split('\\u0001'); for (let i = 0; i < _urlParts.length; i++) this[_urlParts[i]] = p[i]; if (this._sp && !this._fromParams) this._sp._read(this._search.slice(1)); }\n" +
-        "    _set(part, v) { const r = op(24, 4, 0, this._href, part + '\\u0001' + _usv(v)); if (r !== '\\u0000') this._take(r); }\n" +
-        "    get href() { return this._href; } set href(v) { const r = op(24, 3, 0, _usv(v), '\\u0000'); if (r === '\\u0000') throw new TypeError('Invalid URL'); this._take(r); }\n" +
-        "    get protocol() { return this._protocol; } set protocol(v) { this._set('protocol', v); }\n" +
-        "    get username() { return this._username; } set username(v) { this._set('username', v); }\n" +
-        "    get password() { return this._password; } set password(v) { this._set('password', v); }\n" +
-        "    get host() { return this._host; } set host(v) { this._set('host', v); }\n" +
-        "    get hostname() { return this._hostname; } set hostname(v) { this._set('hostname', v); }\n" +
-        "    get port() { return this._port; } set port(v) { this._set('port', v); }\n" +
-        "    get pathname() { return this._pathname; } set pathname(v) { this._set('pathname', v); }\n" +
-        "    get search() { return this._search; } set search(v) { this._set('search', v); }\n" +
-        "    get hash() { return this._hash; } set hash(v) { this._set('hash', v); }\n" +
-        "    get origin() { return this._origin; }\n" +
-        "    get searchParams() { if (!this._sp) { this._sp = new URLSearchParams(); this._sp._read(this._search.slice(1)); this._sp._url = this; } return this._sp; }\n" +
-        "    toString() { return this._href; } toJSON() { return this._href; }\n" +
-        "    get [Symbol.toStringTag]() { return 'URL'; }\n" +
-        "    static canParse(u, b) { return op(24, 3, 0, _usv(u), b === undefined ? '\\u0000' : _usv(b)) !== '\\u0000'; }\n" +
-        "    static parse(u, b) { try { return new URL(u, b); } catch (_) { return null; } }\n" +
-        "  }\n" +
-        "  const _resolveUrl = (u) => { const s = String(u); try { return new URL(s, SW_URL).href; } catch (_) { if (/^https?:\\/\\//i.test(s)) return s; if (s.startsWith('//')) return (SW_ORIG.startsWith('https:') ? 'https:' : 'http:') + s; if (s.startsWith('/')) return SW_ORIG + s; const base = SW_URL.slice(0, SW_URL.lastIndexOf('/') + 1) || SW_SCOPE; return base + s.replace(/^\\.\\//, ''); } };\n" +
-        "  const _btoa = (s) => { s = String(s); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) throw new DOMException('The string to be encoded contains characters outside of the Latin1 range.', 'InvalidCharacterError'); u[i] = c; } return _b64Enc(u); };\n" +
-        "  const _atob = (s) => {\n" +
-        "    let clean = String(s).replace(/[\\t\\n\\f\\r ]+/g, '');\n" +
-        "    if (clean.length % 4 === 0) { clean = clean.replace(/==?$/, ''); }\n" +
-        "    else if (clean.indexOf('=') >= 0 || clean.length % 4 === 1) throw new DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');\n" +
-        "    if (!/^[A-Za-z0-9+/]*$/.test(clean)) throw new DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');\n" +
-        "    const u = _b64Dec(clean); let out = ''; for (let i = 0; i < u.length; i++) out += String.fromCharCode(u[i]); return out;\n" +
-        "  };\n" +
-        "  const _t0 = Date.now();\n" +
-        "  const _mono0 = _mono ? _mono() : 0;\n" +
-        "  const _perf = { timeOrigin: _t0, now() { return _mono ? Math.max(0, _mono() - _mono0) : Math.max(0, Date.now() - _t0); } };\n" +
-        "  const _uuidHex = Array.from({ length: 256 }, (_, i) => (i < 16 ? '0' : '') + i.toString(16));\n" +
-        "  const _uuidBuf = new Uint8Array(16);\n" +
-        "  const _intArrs = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];\n" +
-        "  const _fillRand = (u) => { if (_crypto) _crypto('random', u); else for (let i = 0; i < u.length; i++) u[i] = (Math.random() * 256) | 0; };\n" +
-        "  const _cryptoObj = {\n" +
-        "    getRandomValues(a) { if (!ArrayBuffer.isView(a) || !_intArrs.some(C => a instanceof C)) throw new DOMException('not an integer array', 'TypeMismatchError'); if (a.byteLength > 65536) throw new DOMException('more than 65536 bytes', 'QuotaExceededError'); _fillRand(new Uint8Array(a.buffer, a.byteOffset, a.byteLength)); return a; },\n" +
-        "    randomUUID() { _fillRand(_uuidBuf); const b = _uuidBuf; b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; return _uuidHex[b[0]] + _uuidHex[b[1]] + _uuidHex[b[2]] + _uuidHex[b[3]] + '-' + _uuidHex[b[4]] + _uuidHex[b[5]] + '-' + _uuidHex[b[6]] + _uuidHex[b[7]] + '-' + _uuidHex[b[8]] + _uuidHex[b[9]] + '-' + _uuidHex[b[10]] + _uuidHex[b[11]] + _uuidHex[b[12]] + _uuidHex[b[13]] + _uuidHex[b[14]] + _uuidHex[b[15]]; }\n" +
-        "  };\n" +
-        "  const _sClone = (v, seen, xferMap) => {\n" +
-        "    if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException('could not be cloned', 'DataCloneError');\n" +
-        "    if (v === null || typeof v !== 'object') return v;\n" +
-        "    if (!seen) seen = new WeakMap();\n" +
-        "    if (seen.has(v)) return seen.get(v);\n" +
-        "    if (xferMap && xferMap.has(v)) { const out = xferMap.get(v); seen.set(v, out); return out; }\n" +
-        "    if (v instanceof Date) return new Date(v.getTime());\n" +
-        "    if (v instanceof RegExp) return new RegExp(v.source, v.flags);\n" +
-        "    if (v instanceof ArrayBuffer) { const out = v.slice(0); seen.set(v, out); return out; }\n" +
-        "    if (ArrayBuffer.isView(v)) { const buf = _sClone(v.buffer, seen, xferMap); const out = v instanceof DataView ? new DataView(buf, v.byteOffset, v.byteLength) : new v.constructor(buf, v.byteOffset, v.length); seen.set(v, out); return out; }\n" +
-        "    if (Array.isArray(v)) { const out = new Array(v.length); seen.set(v, out); for (let i = 0; i < v.length; i++) if (i in v) out[i] = _sClone(v[i], seen, xferMap); return out; }\n" +
-        "    if (v instanceof Map) { const out = new Map(); seen.set(v, out); v.forEach((val, key) => out.set(_sClone(key, seen, xferMap), _sClone(val, seen, xferMap))); return out; }\n" +
-        "    if (v instanceof Set) { const out = new Set(); seen.set(v, out); v.forEach(val => out.add(_sClone(val, seen, xferMap))); return out; }\n" +
-        "    const out = {}; seen.set(v, out); for (const k of Object.keys(v)) out[k] = _sClone(v[k], seen, xferMap); return out;\n" +
-        "  };\n" +
-        "  const _doStructuredClone = (v, opts) => {\n" +
-        "    const xfer = opts && opts.transfer;\n" +
-        "    if (!xfer) return _sClone(v);\n" +
-        "    const list = [...xfer];\n" +
-        "    const xferMap = new Map();\n" +
-        "    const detachers = [];\n" +
-        "    for (let i = 0; i < list.length; i++) {\n" +
-        "      const item = list[i];\n" +
-        "      if (!(item instanceof ArrayBuffer)) throw new DOMException('Value in transfer list is not transferable', 'DataCloneError');\n" +
-        "      if (xferMap.has(item)) throw new DOMException('Duplicate transferable object', 'DataCloneError');\n" +
-        "      if (item.detached) throw new DOMException('ArrayBuffer is detached', 'DataCloneError');\n" +
-        "      xferMap.set(item, item.slice(0));\n" +
-        "      detachers.push(item);\n" +
-        "    }\n" +
-        "    const cloned = _sClone(v, new WeakMap(), xferMap);\n" +
-        "    for (let i = 0; i < detachers.length; i++) {\n" +
-        "      const orig = detachers[i];\n" +
-        "      if (typeof orig.transfer === 'function') orig.transfer();\n" +
-        "    }\n" +
-        "    return cloned;\n" +
-        "  };\n" +
-        "  const _timers = new Map(); let _timerSeq = 1;\n" +
-        "  const _setTimer = (fn, delay, interval, args) => { if (typeof fn !== 'function') return 0; const id = _timerSeq++; const ms = Math.max(0, Number(delay) || 0); _timers.set(id, { fn, args, ms, interval, at: Date.now() + ms }); return id; };\n" +
-        "  const _clearTimer = (id) => { _timers.delete(id | 0); };\n" +
-        "  const _pumpTimers = () => { const now = Date.now(); let ran = 0; for (const [id, t] of [..._timers.entries()]) { if (ran >= 64) break; if (!_timers.has(id) || t.at > now) continue; ran++; if (t.interval) t.at = now + Math.max(1, t.ms); else _timers.delete(id); try { t.fn.apply(self, t.args); } catch (e) { op(23, 2, 0, String(e)); } } return ran + ':' + _timers.size; };\n" +
+        "  const _utf8Dec = (u8) => { let s = ''; for (let i = 0; i < u8.length;) { const c = u8[i++]; if (c < 0x80) s += String.fromCharCode(c); else if ((c & 0xE0) === 0xC0) s += String.fromCharCode(((c & 31) << 6) | (u8[i++] & 63)); else if ((c & 0xF0) === 0xE0) s += String.fromCharCode(((c & 15) << 12) | ((u8[i++] & 63) << 6) | (u8[i++] & 63)); else { const cp = (((c & 7) << 18) | ((u8[i++] & 63) << 12) | ((u8[i++] & 63) << 6) | (u8[i++] & 63)) - 0x10000; s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); } } return s; };\n" +
+        "  const _resolveUrl = (u) => { const s = String(u); if (/^https?:\\/\\//i.test(s)) return s; if (s.startsWith('//')) return (SW_ORIG.startsWith('https:') ? 'https:' : 'http:') + s; if (s.startsWith('/')) return SW_ORIG + s; const base = SW_SCOPE.endsWith('/') ? SW_SCOPE : SW_SCOPE.slice(0, SW_SCOPE.lastIndexOf('/') + 1); return base + s.replace(/^\\.\\//, ''); };\n" +
         "  class Headers {\n" +
         "    constructor(init) { this._m = new Map(); if (init instanceof Headers) init.forEach((v, k) => this.append(k, v)); else if (Array.isArray(init)) { for (const p of init) if (p && p.length >= 2) this.append(p[0], p[1]); } else if (init && typeof init === 'object') { for (const k of Object.keys(init)) this.set(k, init[k]); } }\n" +
         "    get(k) { const v = this._m.get(String(k).toLowerCase()); return v === undefined ? null : v; }\n" +
@@ -10916,9 +10367,8 @@
         "      this.method = String(o.method || (input && input.method) || 'GET').toUpperCase();\n" +
         "      this.headers = new Headers(o.headers || (input && input.headers) || {});\n" +
         "      this._body = o.body !== undefined ? o.body : (input && input._body !== undefined ? input._body : null);\n" +
-        "      this.signal = o.signal !== undefined ? o.signal : ((input && input.signal) || null);\n" +
         "    }\n" +
-        "    clone() { return new Request(this.url, { method: this.method, headers: this.headers, body: this._body, signal: this.signal }); }\n" +
+        "    clone() { return new Request(this.url, { method: this.method, headers: this.headers, body: this._body }); }\n" +
         "  }\n" +
         "  class Response {\n" +
         "    constructor(body, init) {\n" +
@@ -11012,26 +10462,6 @@
         "    constructor(type) { this.type = String(type); this.defaultPrevented = false; }\n" +
         "    preventDefault() { this.defaultPrevented = true; }\n" +
         "  }\n" +
-        "  class EventTarget {\n" +
-        "    constructor() { this._l = new Map(); }\n" +
-        "    addEventListener(type, fn) { if (typeof fn !== 'function') return; let s = this._l.get(type); if (!s) { s = new Set(); this._l.set(type, s); } s.add(fn); }\n" +
-        "    removeEventListener(type, fn) { const s = this._l.get(type); if (s) s.delete(fn); }\n" +
-        "    dispatchEvent(ev) { const s = this._l.get(ev.type); if (s) for (const fn of [...s]) fn.call(this, ev); const h = this['on' + ev.type]; if (typeof h === 'function') h.call(this, ev); return !ev.defaultPrevented; }\n" +
-        "  }\n" +
-        "  class AbortSignal extends EventTarget {\n" +
-        "    constructor() { super(); this.aborted = false; this.reason = undefined; this.onabort = null; }\n" +
-        "    throwIfAborted() { if (this.aborted) throw this.reason; }\n" +
-        "    static abort(reason) { const s = new AbortSignal(); s.aborted = true; s.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason; return s; }\n" +
-        "    static any(signals) { const s = new AbortSignal(); for (const sig of signals || []) { if (sig && sig.aborted) { s.aborted = true; s.reason = sig.reason; return s; } if (sig && sig.addEventListener) sig.addEventListener('abort', () => { if (!s.aborted) { s.aborted = true; s.reason = sig.reason; s.dispatchEvent(new Event('abort')); } }); } return s; }\n" +
-        "    static timeout(ms) { const s = new AbortSignal(); _setTimer(() => { if (!s.aborted) { s.aborted = true; s.reason = new DOMException('signal timed out', 'TimeoutError'); s.dispatchEvent(new Event('abort')); } }, ms, false, []); return s; }\n" +
-        "  }\n" +
-        "  class AbortController {\n" +
-        "    constructor() { this.signal = new AbortSignal(); }\n" +
-        "    abort(reason) { if (this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason; this.signal.dispatchEvent(new Event('abort')); }\n" +
-        "  }\n" +
-        "  class WorkerGlobalScope extends EventTarget {}\n" +
-        "  class ServiceWorkerGlobalScope extends WorkerGlobalScope {}\n" +
-        "  for (const _C of [EventTarget, WorkerGlobalScope, ServiceWorkerGlobalScope]) Object.defineProperty(_C, Symbol.hasInstance, { configurable: true, value(o) { return (this === _C && o === self) || Function.prototype[Symbol.hasInstance].call(this, o); } });\n" +
         "  class ExtendableEvent extends Event {\n" +
         "    constructor(type) { super(type); this._promises = []; }\n" +
         "    waitUntil(p) { this._promises.push(Promise.resolve(p)); }\n" +
@@ -11047,275 +10477,79 @@
         "  self.addEventListener = (type, fn) => { if (typeof fn !== 'function') return; let s = _listeners.get(type); if (!s) { s = new Set(); _listeners.set(type, s); } s.add(fn); };\n" +
         "  self.removeEventListener = (type, fn) => { const s = _listeners.get(type); if (s) s.delete(fn); };\n" +
         "  self.dispatchEvent = (ev) => { const s = _listeners.get(ev.type); if (s) for (const fn of s) fn.call(self, ev); const h = self['on' + ev.type]; if (typeof h === 'function') h.call(self, ev); return !ev.defaultPrevented; };\n" +
-        "  let _skipWaiting = false, _claimed = false;\n" +
-        "  const _clientOutbox = [];\n" +
-        "  const _fetchReqs = [];\n" +
+        "  self.__fvSkipWaiting = false;\n" +
+        "  self.__fvClaimed = false;\n" +
+        "  self.__fvClientOutbox = [];\n" +
+        "  self.__fvFetchReqs = [];\n" +
         "  const _pendingFetches = new Map();\n" +
         "  let _fetchSeq = 1;\n" +
-        "  self.fetch = (input, init) => {\n" +
+        "  self.fetch = (input, init) => new Promise((resolve, reject) => {\n" +
         "    const req = input instanceof Request ? input : new Request(input, init);\n" +
-        "    const sig = (init && init.signal !== undefined ? init.signal : req.signal) || null;\n" +
-        "    if (sig && sig.aborted) return Promise.reject(sig.reason === undefined ? new DOMException('The operation was aborted.', 'AbortError') : sig.reason);\n" +
-        "    return new Promise((resolve, reject) => {\n" +
-        "      let settled = false;\n" +
-        "      const id = _fetchSeq++;\n" +
-        "      const hdrs = []; req.headers.forEach((v, k) => hdrs.push([k, v]));\n" +
-        "      if (sig && typeof sig.addEventListener === 'function') sig.addEventListener('abort', () => {\n" +
-        "        if (!settled) {\n" +
-        "          settled = true;\n" +
-        "          _pendingFetches.delete(id);\n" +
-        "          const qi = _fetchReqs.findIndex(r => r.id === id);\n" +
-        "          if (qi >= 0) _fetchReqs.splice(qi, 1);\n" +
-        "          reject(sig.reason === undefined ? new DOMException('The operation was aborted.', 'AbortError') : sig.reason);\n" +
-        "        }\n" +
-        "      });\n" +
-        "      _pendingFetches.set(id, { resolve: v => { if (!settled) { settled = true; resolve(v); } }, reject: e => { if (!settled) { settled = true; reject(e); } } });\n" +
-        "      _fetchReqs.push({ id, url: req.url, method: req.method, headers: hdrs, body: req._body });\n" +
-        "    });\n" +
+        "    const id = _fetchSeq++;\n" +
+        "    const hdrs = []; req.headers.forEach((v, k) => hdrs.push([k, v]));\n" +
+        "    _pendingFetches.set(id, { resolve, reject });\n" +
+        "    self.__fvFetchReqs.push({ id, url: req.url, method: req.method, headers: hdrs, body: req._body });\n" +
+        "  });\n" +
+        "  self.__fvTakeFetchReqs = () => JSON.stringify(self.__fvFetchReqs.splice(0));\n" +
+        "  self.__fvResolveFetch = (id, jsonStr) => {\n" +
+        "    const p = _pendingFetches.get(id); if (!p) return;\n" +
+        "    _pendingFetches.delete(id);\n" +
+        "    const obj = JSON.parse(jsonStr);\n" +
+        "    if (obj.error) p.reject(new TypeError(obj.error));\n" +
+        "    else p.resolve(new Response(_b64Dec(obj.bodyB64 || ''), { status: obj.status || 200, statusText: obj.statusText || '', headers: obj.headers || [], url: obj.url || '' }));\n" +
         "  };\n" +
-        "  const _JS_MIMES = new Set(['text/javascript', 'application/javascript', 'application/x-javascript', 'text/ecmascript', 'application/ecmascript', 'application/x-ecmascript', 'text/x-ecmascript', 'text/x-javascript', 'text/jscript', 'text/livescript', 'text/javascript1.0', 'text/javascript1.1', 'text/javascript1.2', 'text/javascript1.3', 'text/javascript1.4', 'text/javascript1.5']);\n" +
-        "  const _execClassic = (src, resolved) => {\n" +
-        "    const code = src + '\\n//# sourceURL=' + resolved;\n" +
-        "    if (_runScript) _runScript(code, resolved);\n" +
-        "    else (0, eval)(code);\n" +
-        "  };\n" +
-        "  self.importScripts = (...urls) => {\n" +
-        "    if (SW_TYPE === 'module') throw new TypeError(\"Module scripts don't support importScripts().\");\n" +
-        "    const resolvedList = [];\n" +
-        "    for (let i = 0; i < urls.length; i++) {\n" +
-        "      let u;\n" +
-        "      try { u = new URL(String(urls[i]), SW_URL); } catch (_) { throw new DOMException(\"The URL '\" + urls[i] + \"' is invalid.\", 'SyntaxError'); }\n" +
-        "      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new DOMException(\"The script at '\" + u.href + \"' has an unsupported scheme.\", 'NetworkError');\n" +
-        "      resolvedList.push(u);\n" +
-        "    }\n" +
-        "    for (let i = 0; i < resolvedList.length; i++) {\n" +
-        "      const u = resolvedList[i];\n" +
-        "      const resolved = u.href;\n" +
-        "      if (_scriptMap.has(resolved)) {\n" +
-        "        _execClassic(_scriptMap.get(resolved), resolved);\n" +
-        "        continue;\n" +
-        "      }\n" +
-        "      if (_activated) throw new TypeError(\"Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '\" + resolved + \"' failed to load after activation.\");\n" +
-        "      const flags = 32 | (u.origin !== SW_ORIG ? 4 : 0);\n" +
-        "      const ans = String(op(62, flags, 0, 'GET\\u0001' + resolved, '\\u0002'));\n" +
-        "      const s1 = ans.indexOf('\\u0001');\n" +
-        "      const status = s1 > 0 ? parseInt(ans.slice(0, s1), 10) : 0;\n" +
-        "      const s2 = s1 >= 0 ? ans.indexOf('\\u0001', s1 + 1) : -1;\n" +
-        "      const s3 = s2 >= 0 ? ans.indexOf('\\u0001', s2 + 1) : -1;\n" +
-        "      if (!(status >= 200 && status < 300) || s3 < 0) throw new DOMException(\"Failed to load script '\" + resolved + \"' (HTTP \" + status + \")\", 'NetworkError');\n" +
-        "      const hdrRaw = ans.slice(s1 + 1, s2);\n" +
-        "      let mime = '';\n" +
-        "      for (const ln of hdrRaw.split(/\\r?\\n/)) {\n" +
-        "        const col = ln.indexOf(':');\n" +
-        "        if (col > 0 && ln.slice(0, col).trim().toLowerCase() === 'content-type') {\n" +
-        "          mime = ln.slice(col + 1).split(';')[0].trim().toLowerCase();\n" +
-        "        }\n" +
-        "      }\n" +
-        "      if (!_JS_MIMES.has(mime)) throw new DOMException(\"Refused to execute script '\" + resolved + \"' because its MIME type '\" + mime + \"' is not executable.\", 'NetworkError');\n" +
-        "      const body = ans.slice(s3 + 1);\n" +
-        "      _scriptMap.set(resolved, body);\n" +
-        "      _execClassic(body, resolved);\n" +
-        "    }\n" +
-        "  };\n" +
-        "  self.skipWaiting = () => { _skipWaiting = true; return Promise.resolve(); };\n" +
+        "  self.skipWaiting = () => { self.__fvSkipWaiting = true; return Promise.resolve(); };\n" +
         "  self.clients = {\n" +
-        "    claim() { _claimed = true; return Promise.resolve(); },\n" +
-        "    matchAll() { return Promise.resolve([{ id: 'client-0', url: PAGE_URL, type: 'window', frameType: 'top-level', postMessage(d) { _clientOutbox.push(d); } }]); },\n" +
-        "    get(id) { return id === 'client-0' ? Promise.resolve({ id: 'client-0', url: PAGE_URL, type: 'window', postMessage(d) { _clientOutbox.push(d); } }) : Promise.resolve(undefined); }\n" +
+        "    claim() { self.__fvClaimed = true; return Promise.resolve(); },\n" +
+        "    matchAll() { return Promise.resolve([{ id: 'client-0', url: PAGE_URL, type: 'window', frameType: 'top-level', postMessage(d) { self.__fvClientOutbox.push(d); } }]); },\n" +
+        "    get(id) { return id === 'client-0' ? Promise.resolve({ id: 'client-0', url: PAGE_URL, type: 'window', postMessage(d) { self.__fvClientOutbox.push(d); } }) : Promise.resolve(undefined); }\n" +
         "  };\n" +
         "  self.registration = { scope: SW_SCOPE, unregister() { return Promise.resolve(true); } };\n" +
-        "  let _lp = { href: SW_URL, origin: SW_ORIG, protocol: SW_ORIG.startsWith('https:') ? 'https:' : 'http:', host: '', hostname: '', port: '', pathname: '/', search: '', hash: '' };\n" +
-        "  try { const _lu = new URL(SW_URL); _lp = { href: _lu.href, origin: _lu.origin, protocol: _lu.protocol, host: _lu.host, hostname: _lu.hostname, port: _lu.port, pathname: _lu.pathname, search: _lu.search, hash: _lu.hash }; } catch (_) {}\n" +
-        "  const _locObj = { toString() { return _lp.href; } };\n" +
-        "  for (const _lk of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {\n" +
-        "    Object.defineProperty(_locObj, _lk, { enumerable: true, configurable: false, get() { return _lp[_lk]; } });\n" +
-        "  }\n" +
-        "  Object.defineProperty(self, 'location', { value: _locObj, writable: false, enumerable: true, configurable: false });\n" +
-        "  self.origin = SW_ORIG;\n" +
-        "  const _isSec = SW_ORIG.startsWith('https://') || /^http:\\/\\/(localhost|127\\.0\\.0\\.1|\\[::1\\])(:|$)/.test(SW_ORIG);\n" +
-        "  self.isSecureContext = _isSec;\n" +
-        "  const _lockOutbox = [];\n" +
-        "  const _lockPending = new Map();\n" +
-        "  const _lockQueries = new Map();\n" +
-        "  let _lockReqSeq = 1;\n" +
-        "  const _locksObj = {\n" +
-        "    request(name, optsOrCb, maybeCb) {\n" +
-        "      const hasOpts = typeof optsOrCb === 'object' && optsOrCb !== null;\n" +
-        "      const opts = hasOpts ? optsOrCb : {};\n" +
-        "      const fn = hasOpts ? maybeCb : optsOrCb;\n" +
-        "      if (typeof fn !== 'function') return Promise.reject(new TypeError('Lock callback must be a function'));\n" +
-        "      const sig = opts.signal || null;\n" +
-        "      if (sig && sig.aborted) return Promise.reject(sig.reason === undefined ? new DOMException('The lock request is aborted.', 'AbortError') : sig.reason);\n" +
-        "      const nm = String(name);\n" +
-        "      const mode = opts.mode === 'shared' ? 'shared' : 'exclusive';\n" +
-        "      const reqId = _lockReqSeq++;\n" +
-        "      return new Promise((resolve, reject) => {\n" +
-        "        let settled = false;\n" +
-        "        const entry = { name: nm, mode, fn, resolve, reject, aborted: false, granted: false };\n" +
-        "        _lockPending.set(reqId, entry);\n" +
-        "        if (sig && typeof sig.addEventListener === 'function') {\n" +
-        "          sig.addEventListener('abort', () => {\n" +
-        "            if (entry.granted || settled) return;\n" +
-        "            settled = true; entry.aborted = true;\n" +
-        "            _lockPending.delete(reqId);\n" +
-        "            _lockOutbox.push({ op: 'cancel', reqId, name: nm });\n" +
-        "            reject(sig.reason === undefined ? new DOMException('The lock request is aborted.', 'AbortError') : sig.reason);\n" +
-        "          });\n" +
-        "        }\n" +
-        "        _lockOutbox.push({ op: 'req', reqId, name: nm, mode, ifAvailable: !!opts.ifAvailable });\n" +
-        "      });\n" +
-        "    },\n" +
-        "    query() {\n" +
-        "      const reqId = _lockReqSeq++;\n" +
-        "      return new Promise(resolve => {\n" +
-        "        _lockQueries.set(reqId, resolve);\n" +
-        "        _lockOutbox.push({ op: 'query', reqId });\n" +
-        "      });\n" +
-        "    }\n" +
-        "  };\n" +
-        "  const _swNavLangs = Object.freeze(Array.isArray(NAV_INFO.languages) && NAV_INFO.languages.length ? NAV_INFO.languages.slice() : [NAV_INFO.language || 'en-US']);\n" +
-        "  self.navigator = {\n" +
-        "    userAgent: NAV_INFO.userAgent || '',\n" +
-        "    language: NAV_INFO.language || 'en-US',\n" +
-        "    languages: _swNavLangs,\n" +
-        "    onLine: true,\n" +
-        "    hardwareConcurrency: NAV_INFO.hardwareConcurrency || 4,\n" +
-        "    platform: NAV_INFO.platform || '',\n" +
-        "    appVersion: NAV_INFO.appVersion || '',\n" +
-        "    vendor: NAV_INFO.vendor || '',\n" +
-        "    permissions: { query() { return Promise.resolve({ state: 'denied', onchange: null, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } }); } },\n" +
-        "    locks: _locksObj,\n" +
-        "    storage: { getDirectory() { return Promise.reject(new DOMException('OPFS unavailable', 'NotSupportedError')); }, estimate() { return Promise.resolve({ quota: 0, usage: 0 }); }, persisted() { return Promise.resolve(false); }, persist() { return Promise.resolve(false); } }\n" +
-        "  };\n" +
+        "  self.location = { href: SW_URL, origin: SW_ORIG };\n" +
         "  self.caches = cachesObj; self.Cache = Cache;\n" +
         "  self.Headers = Headers; self.Request = Request; self.Response = Response;\n" +
-        "  self.URL = URL; self.URLSearchParams = URLSearchParams;\n" +
-        "  self.TextEncoder = TextEncoder; self.TextDecoder = TextDecoder;\n" +
-        "  self.atob = _atob; self.btoa = _btoa;\n" +
-        "  self.DOMException = DOMException;\n" +
-        "  self.EventTarget = EventTarget;\n" +
-        "  self.AbortController = AbortController; self.AbortSignal = AbortSignal;\n" +
-        "  self.WorkerGlobalScope = WorkerGlobalScope; self.ServiceWorkerGlobalScope = ServiceWorkerGlobalScope;\n" +
-        "  self.performance = _perf; self.crypto = _cryptoObj;\n" +
-        (_makeSubtleSrc ? (
-          "  if (_isSec && _crypto) {\n" +
-          "    const atob = _atob, btoa = _btoa, __fvDigest = _digest, crypto = _cryptoObj;\n" +
-          "    const _mkSub = " + _makeSubtleSrc + ";\n" +
-          "    const _subRes = _mkSub(_crypto);\n" +
-          "    Object.defineProperty(_cryptoObj, 'subtle', { value: _subRes.subtle, enumerable: true, configurable: true });\n" +
-          "    self.SubtleCrypto = _subRes.SubtleCrypto;\n" +
-          "    self.CryptoKey = _subRes.CryptoKey;\n" +
-          "  }\n"
-        ) : "") +
-        "  self.structuredClone = (v, o) => _doStructuredClone(v, o);\n" +
-        "  self.queueMicrotask = (fn) => { Promise.resolve().then(() => { if (typeof fn === 'function') fn(); }); };\n" +
-        "  self.setTimeout = (fn, delay, ...args) => _setTimer(fn, delay, false, args);\n" +
-        "  self.clearTimeout = _clearTimer;\n" +
-        "  self.setInterval = (fn, delay, ...args) => _setTimer(fn, delay, true, args);\n" +
-        "  self.clearInterval = _clearTimer;\n" +
         "  self.Event = Event; self.ExtendableEvent = ExtendableEvent; self.FetchEvent = FetchEvent; self.MessageEvent = MessageEvent;\n" +
-        "  if (_isSec) {\n" +
-        "    const _mkCS = " + _createCookieStore.toString() + ";\n" +
-        "    const _swCS = _mkCS({\n" +
-        "      readMeta() { const r = op(63, 1, 0, ''); if (!r) return []; try { const a = JSON.parse(r); return Array.isArray(a) ? a : []; } catch (_) { return []; } },\n" +
-        "      writeLine(line) { op(64, 0, 0, line); },\n" +
-        "      getHref() { return SW_URL; },\n" +
-        "      getOrigin() { return SW_ORIG; },\n" +
-        "      getHostname() { return _lp.hostname; },\n" +
-        "      getProtocol() { return _lp.protocol; },\n" +
-        "      isInScope(u) { return u.href.startsWith(SW_SCOPE); },\n" +
-        "      isSecure() { return _isSec; },\n" +
-        "    });\n" +
-        "    Object.defineProperty(self, 'cookieStore', { get: () => _swCS.store, enumerable: true, configurable: true });\n" +
-        "    self.CookieStore = _swCS.CookieStore;\n" +
-        "    self.CookieChangeEvent = _swCS.CookieChangeEvent;\n" +
-        "  }\n" +
         "  self.console = { log(...a) { op(23, 0, 0, a.map(String).join(' ')); }, warn(...a) { op(23, 1, 0, a.map(String).join(' ')); }, error(...a) { op(23, 2, 0, a.map(String).join(' ')); } };\n" +
         "  self.self = self; self.globalThis = self;\n" +
         "  const _lifeStates = new Map(); let _lifeSeq = 1;\n" +
+        "  self.__fvDispatchLifecycle = (type) => {\n" +
+        "    const id = _lifeSeq++;\n" +
+        "    const ev = new ExtendableEvent(type);\n" +
+        "    try { self.dispatchEvent(ev); } catch (e) { _lifeStates.set(id, 'err:' + String(e)); return String(id); }\n" +
+        "    _lifeStates.set(id, 'pending');\n" +
+        "    Promise.all(ev._promises).then(() => _lifeStates.set(id, 'ok'), e => _lifeStates.set(id, 'err:' + String(e)));\n" +
+        "    return String(id);\n" +
+        "  };\n" +
+        "  self.__fvPollLifecycle = (id) => _lifeStates.get(id) || 'pending';\n" +
         "  const _fetchStates = new Map(); let _fStateSeq = 1;\n" +
-        "  Object.defineProperty(self, '__fvSwBridge', {\n" +
-        "    enumerable: false, writable: false, configurable: false,\n" +
-        "    value(tok, cmd, a, b) {\n" +
-        "      if (tok !== BRIDGE_TOK) throw new TypeError('Illegal invocation');\n" +
-        "      if (cmd === 'evalModule') { if (!_runModule) return '!error:modules unavailable'; _runModule(a, b); return 'ok'; }\n" +
-        "      if (cmd === 'pumpTimers') return _pumpTimers();\n" +
-        "      if (cmd === 'takeFetchReqs') return JSON.stringify(_fetchReqs.splice(0));\n" +
-        "      if (cmd === 'resolveFetch') {\n" +
-        "        const p = _pendingFetches.get(a); if (!p) return 'miss';\n" +
-        "        _pendingFetches.delete(a);\n" +
-        "        const obj = JSON.parse(b);\n" +
-        "        if (obj.error) p.reject(new TypeError(obj.error));\n" +
-        "        else p.resolve(new Response(_b64Dec(obj.bodyB64 || ''), { status: obj.status || 200, statusText: obj.statusText || '', headers: obj.headers || [], url: obj.url || '' }));\n" +
-        "        return 'ok';\n" +
-        "      }\n" +
-        "      if (cmd === 'takeLocks') return JSON.stringify(_lockOutbox.splice(0));\n" +
-        "      if (cmd === 'lockGrant') {\n" +
-        "        const entry = _lockPending.get(a); if (!entry) { if (b) _lockOutbox.push({ op: 'rel', reqId: a, name: b.name }); return 'miss'; }\n" +
-        "        _lockPending.delete(a);\n" +
-        "        if (entry.aborted) { if (b) _lockOutbox.push({ op: 'rel', reqId: a, name: b.name }); return 'aborted'; }\n" +
-        "        entry.granted = true;\n" +
-        "        const done = () => { if (b) _lockOutbox.push({ op: 'rel', reqId: a, name: b.name }); };\n" +
-        "        Promise.resolve().then(() => entry.fn(b)).then(v => { done(); entry.resolve(v); }, e => { done(); entry.reject(e); });\n" +
-        "        return 'ok';\n" +
-        "      }\n" +
-        "      if (cmd === 'lockQuery') { const res = _lockQueries.get(a); if (res) { _lockQueries.delete(a); res(b); } return 'ok'; }\n" +
-        "      if (cmd === 'takeOutbox') return JSON.stringify(_clientOutbox.splice(0));\n" +
-        "      if (cmd === 'dispatchLifecycle') {\n" +
-        "        const id = _lifeSeq++;\n" +
-        "        const ev = new ExtendableEvent(a);\n" +
-        "        try { self.dispatchEvent(ev); } catch (e) { _lifeStates.set(id, 'err:' + String(e)); return String(id); }\n" +
-        "        _lifeStates.set(id, 'pending');\n" +
-        "        Promise.all(ev._promises).then(() => _lifeStates.set(id, 'ok'), e => _lifeStates.set(id, 'err:' + String(e)));\n" +
-        "        return String(id);\n" +
-        "      }\n" +
-        "      if (cmd === 'pollLifecycle') return _lifeStates.get(a) || 'pending';\n" +
-        "      if (cmd === 'markActivated') { _activated = true; return 'ok'; }\n" +
-        "      if (cmd === 'getImportedScripts') return JSON.stringify(Object.fromEntries(_scriptMap));\n" +
-        "      if (cmd === 'getClaimed') return String(!!_claimed);\n" +
-        "      if (cmd === 'dispatchFetch') {\n" +
-        "        const rq = JSON.parse(a);\n" +
-        "        const ev = new FetchEvent('fetch', { request: new Request(rq.url, { method: rq.method, headers: rq.headers, body: rq.body }), clientId: 'client-0' });\n" +
-        "        try { self.dispatchEvent(ev); } catch (e) { return 'err:' + String(e); }\n" +
-        "        if (!ev._responded) return 'pass';\n" +
-        "        const id = _fStateSeq++;\n" +
-        "        _fetchStates.set(id, 'pending');\n" +
-        "        ev._responsePromise.then(resp => {\n" +
-        "          if (!resp) { _fetchStates.set(id, 'err:TypeError: Invalid Response'); return; }\n" +
-        "          _fetchStates.set(id, 'ok:' + _serResp(resp, rq.url));\n" +
-        "        }, e => _fetchStates.set(id, 'err:' + String(e)));\n" +
-        "        return 'wait:' + id;\n" +
-        "      }\n" +
-        "      if (cmd === 'pollFetch') return _fetchStates.get(a) || 'pending';\n" +
-        "      if (cmd === 'dispatchMessage') {\n" +
-        "        const data = JSON.parse(a);\n" +
-        "        const src = { id: 'client-0', url: PAGE_URL, postMessage(d) { _clientOutbox.push(d); } };\n" +
-        "        self.dispatchEvent(new MessageEvent('message', { data, source: src }));\n" +
-        "        return JSON.stringify(_clientOutbox.splice(0));\n" +
-        "      }\n" +
-        "      return '';\n" +
-        "    }\n" +
-        "  });\n" +
+        "  self.__fvDispatchFetch = (reqJson) => {\n" +
+        "    const rq = JSON.parse(reqJson);\n" +
+        "    const ev = new FetchEvent('fetch', { request: new Request(rq.url, { method: rq.method, headers: rq.headers, body: rq.body }), clientId: 'client-0' });\n" +
+        "    try { self.dispatchEvent(ev); } catch (e) { return 'err:' + String(e); }\n" +
+        "    if (!ev._responded) return 'pass';\n" +
+        "    const id = _fStateSeq++;\n" +
+        "    _fetchStates.set(id, 'pending');\n" +
+        "    ev._responsePromise.then(resp => {\n" +
+        "      if (!resp) { _fetchStates.set(id, 'err:TypeError: Invalid Response'); return; }\n" +
+        "      _fetchStates.set(id, 'ok:' + _serResp(resp, rq.url));\n" +
+        "    }, e => _fetchStates.set(id, 'err:' + String(e)));\n" +
+        "    return 'wait:' + id;\n" +
+        "  };\n" +
+        "  self.__fvPollFetch = (id) => _fetchStates.get(id) || 'pending';\n" +
+        "  self.__fvDispatchMessage = (msgJson) => {\n" +
+        "    const data = JSON.parse(msgJson);\n" +
+        "    const src = { id: 'client-0', url: PAGE_URL, postMessage(d) { self.__fvClientOutbox.push(d); } };\n" +
+        "    self.dispatchEvent(new MessageEvent('message', { data, source: src }));\n" +
+        "    return JSON.stringify(self.__fvClientOutbox.splice(0));\n" +
+        "  };\n" +
+        "  self.__fvTakeOutbox = () => JSON.stringify(self.__fvClientOutbox.splice(0));\n" +
+        "  self.__fvSwBooted = true;\n" +
         "  return 'ok';\n" +
         "})(globalThis);\n";
     };
-    const swCall = (entry, cmd, a, b) => {
-      if (!fvWorld || !entry) return "";
-      let expr = "self.__fvSwBridge(" + JSON.stringify(entry.tok) + ", " + JSON.stringify(cmd);
-      if (a !== undefined) expr += ", " + JSON.stringify(a);
-      if (b !== undefined) expr += ", " + JSON.stringify(b);
-      expr += ")";
-      return fvWorld("eval", entry.worldKey, expr);
-    };
-    const pumpSwFetches = (entry) => {
-      if (!fvWorld || !entry) return false;
-      drainSwLocks(entry);
-      const tRes = swCall(entry, "pumpTimers");
-      if (tRes && tRes !== "0:0" && !tRes.startsWith("!error:")) {
-        deliverOutbox(entry, container);
-        drainSwLocks(entry);
-      }
-      const reqsJson = swCall(entry, "takeFetchReqs");
+    const pumpSwFetches = (worldKey) => {
+      if (!fvWorld) return false;
+      const reqsJson = fvWorld("eval", worldKey, "__fvTakeFetchReqs()");
       if (!reqsJson || reqsJson === "[]" || reqsJson.startsWith("!error:")) return false;
       let reqs = [];
       try { reqs = JSON.parse(reqsJson); } catch (_) { return false; }
@@ -11328,19 +10562,19 @@
             const outH = [];
             resp.headers.forEach((v, k) => outH.push([k, v]));
             const payload = JSON.stringify({ status: resp.status, statusText: resp.statusText, url: resp.url, headers: outH, bodyB64: u8ToB64(new Uint8Array(ab)) });
-            swCall(entry, "resolveFetch", rq.id, payload);
+            fvWorld("eval", worldKey, "__fvResolveFetch(" + rq.id + ", " + JSON.stringify(payload) + ")");
           }))
           .catch(err => {
-            swCall(entry, "resolveFetch", rq.id, JSON.stringify({ error: String(err) }));
+            fvWorld("eval", worldKey, "__fvResolveFetch(" + rq.id + ", " + JSON.stringify(JSON.stringify({ error: String(err) })) + ")");
           });
       }
       return true;
     };
-    const waitSwPoll = (entry, cmd, id, maxTries) => new Promise((resolve, reject) => {
+    const waitSwPoll = (worldKey, pollExpr, maxTries) => new Promise((resolve, reject) => {
       let tries = 0;
       const step = () => {
-        pumpSwFetches(entry);
-        const st = swCall(entry, cmd, id);
+        pumpSwFetches(worldKey);
+        const st = fvWorld("eval", worldKey, pollExpr);
         if (st && st !== "pending") {
           if (st.startsWith("err:")) reject(new TypeError(st.slice(4)));
           else if (st.startsWith("!error:")) reject(new TypeError(st));
@@ -11352,34 +10586,34 @@
       };
       step();
     });
-    const deliverOutbox = (entry, container) => {
-      if (!fvWorld || !entry) return;
-      const outJson = swCall(entry, "takeOutbox");
+    const deliverOutbox = (worldKey, container) => {
+      if (!fvWorld) return;
+      const outJson = fvWorld("eval", worldKey, "__fvTakeOutbox()");
       if (!outJson || outJson === "[]" || outJson.startsWith("!error:")) return;
       try {
         const msgs = JSON.parse(outJson);
         for (const data of msgs) {
           const ev = new MessageEvent("message", { data, origin: swOrig() });
           container.dispatchEvent(ev);
+          if (typeof container.onmessage === "function") container.onmessage(ev);
         }
       } catch (_) {}
     };
-    const makeWorkerObj = (scriptURL, entryRef, container) => {
+    const makeWorkerObj = (scriptURL, worldKey, container) => {
       const w = Object.assign(new EventTarget(), {
         scriptURL,
         state: "parsed",
         onstatechange: null,
         onerror: null,
         postMessage(data) {
-          const entry = entryRef.current;
-          if (!fvWorld || !entry) return;
-          const outJson = swCall(entry, "dispatchMessage", JSON.stringify(data === undefined ? null : data));
-          drainSwLocks(entry);
+          if (!fvWorld) return;
+          const outJson = fvWorld("eval", worldKey, "__fvDispatchMessage(" + JSON.stringify(JSON.stringify(data === undefined ? null : data)) + ")");
           if (outJson && outJson !== "[]" && !outJson.startsWith("!error:")) {
             try {
               for (const d of JSON.parse(outJson)) {
                 const ev = new MessageEvent("message", { data: d, origin: swOrig() });
                 container.dispatchEvent(ev);
+                if (typeof container.onmessage === "function") container.onmessage(ev);
               }
             } catch (_) {}
           }
@@ -11391,6 +10625,7 @@
       w.state = s;
       const ev = new Event("statechange");
       w.dispatchEvent(ev);
+      if (typeof w.onstatechange === "function") w.onstatechange(ev);
     };
     const makeRegObj = (scope) => Object.assign(new EventTarget(), {
       scope,
@@ -11432,8 +10667,6 @@
       register(u, o) {
         const scriptURL = new URL(String(u), location.href).href;
         const scope = new URL((o && o.scope) || "./", scriptURL).href;
-        const swType = o && o.type === "module" ? "module" : (o && o.type && o.type !== "classic" ? String(o.type) : "classic");
-        if (swType !== "classic" && swType !== "module") return Promise.reject(new TypeError("Invalid ServiceWorker type: " + swType));
         const orig = swOrig();
         if (orig) {
           try {
@@ -11443,7 +10676,7 @@
         return global.fetch(scriptURL, { _bypassSW: true }).then(resp => {
           if (!resp.ok) throw new TypeError("Failed to fetch ServiceWorker script: HTTP " + resp.status);
           return resp.text();
-        }).then(code => bootSw(scope, scriptURL, code, false, swType, {}));
+        }).then(code => bootSw(scope, scriptURL, code, false));
       },
       getRegistration(clientURL) {
         restorePersisted();
@@ -11464,41 +10697,25 @@
     const resolveReady = (reg) => {
       if (!readyResolved && readyResolve) { readyResolved = true; readyResolve(reg); }
     };
-    const bootSw = (scope, scriptURL, code, restored, swType, importedScripts) => {
+    const bootSw = (scope, scriptURL, code, restored) => {
       if (!fvWorld) return Promise.reject(new TypeError("ServiceWorker isolated world unavailable"));
       const worldKey = "sw:" + scope;
       const orig = swOrig();
-      const tok = "swtok-" + (_tokSeq++) + "-" + Math.random().toString(36).slice(2);
-      const t = swType === "module" ? "module" : "classic";
       fvWorld("destroy", worldKey);
       fvWorld("create", worldKey);
-      const navInfo = {
-        userAgent: global.navigator ? global.navigator.userAgent : "",
-        language: global.navigator ? global.navigator.language : "en-US",
-        languages: global.navigator && global.navigator.languages ? [...global.navigator.languages] : ["en-US", "en"],
-        hardwareConcurrency: global.navigator ? (global.navigator.hardwareConcurrency || 4) : 4,
-        platform: global.navigator ? (global.navigator.platform || "") : "",
-        appVersion: global.navigator ? (global.navigator.appVersion || "") : "",
-        vendor: global.navigator ? (global.navigator.vendor || "") : "",
-      };
-      const entryRef = { current: null };
-      const reg = makeRegObj(scope);
-      const sw = makeWorkerObj(scriptURL, entryRef, container);
-      const entry = { reg, worldKey, scriptURL, sw, tok, type: t };
-      entryRef.current = entry;
-      const bootRes = fvWorld("eval", worldKey, buildSwBootstrap(scope, scriptURL, orig, location.href, navInfo, t, importedScripts || {}, restored, tok));
+      const bootRes = fvWorld("eval", worldKey, buildSwBootstrap(scope, scriptURL, orig, location.href));
       if (bootRes && bootRes.startsWith("!error:")) {
         fvWorld("destroy", worldKey);
         return Promise.reject(new TypeError("ServiceWorker bootstrap failed: " + bootRes));
       }
-      const evalRes = t === "module"
-        ? swCall(entry, "evalModule", String(code), scriptURL)
-        : fvWorld("eval", worldKey, String(code));
+      const evalRes = fvWorld("eval", worldKey, String(code));
       if (evalRes && evalRes.startsWith("!error:")) {
         fvWorld("destroy", worldKey);
         return Promise.reject(new TypeError("ServiceWorker script evaluation failed: " + evalRes));
       }
-      regs.set(scope, entry);
+      const reg = makeRegObj(scope);
+      const sw = makeWorkerObj(scriptURL, worldKey, container);
+      regs.set(scope, { reg, worldKey, scriptURL, sw });
       if (restored) {
         reg.active = sw;
         sw.state = "activated";
@@ -11510,32 +10727,30 @@
       }
       reg.installing = sw;
       setWorkerState(sw, "installing");
-      const instId = parseInt(swCall(entry, "dispatchLifecycle", "install"), 10);
-      return waitSwPoll(entry, "pollLifecycle", instId, 200).then(() => {
+      const instId = fvWorld("eval", worldKey, "__fvDispatchLifecycle('install')");
+      return waitSwPoll(worldKey, "__fvPollLifecycle(" + instId + ")", 200).then(() => {
         reg.installing = null;
         reg.waiting = sw;
         setWorkerState(sw, "installed");
         setWorkerState(sw, "activating");
-        const actId = parseInt(swCall(entry, "dispatchLifecycle", "activate"), 10);
-        return waitSwPoll(entry, "pollLifecycle", actId, 200);
+        const actId = fvWorld("eval", worldKey, "__fvDispatchLifecycle('activate')");
+        return waitSwPoll(worldKey, "__fvPollLifecycle(" + actId + ")", 200);
       }).then(() => {
-        swCall(entry, "markActivated");
         reg.waiting = null;
         reg.active = sw;
         setWorkerState(sw, "activated");
         if (orig) {
-          let impObj = {};
-          try { const impStr = swCall(entry, "getImportedScripts"); if (impStr && !impStr.startsWith("!error:")) impObj = JSON.parse(impStr); } catch (_) {}
-          const rec = JSON.stringify({ scope, scriptURL, code, type: t, importedScripts: impObj });
+          const rec = JSON.stringify({ scope, scriptURL, code });
           raw(121, 3, 0, orig, SW_REG_PFX + encodeURIComponent(scope) + "\t" + rec);
         }
-        const claimed = swCall(entry, "getClaimed") === "true";
+        const claimed = fvWorld("eval", worldKey, "String(!!self.__fvClaimed)") === "true";
         if (claimed || location.href.startsWith(scope)) {
           container.controller = sw;
           const cev = new Event("controllerchange");
           container.dispatchEvent(cev);
+          if (typeof container.oncontrollerchange === "function") container.oncontrollerchange(cev);
         }
-        deliverOutbox(entry, container);
+        deliverOutbox(worldKey, container);
         resolveReady(reg);
         return reg;
       }).catch(err => {
@@ -11562,7 +10777,7 @@
           try {
             const rec = JSON.parse(recStr);
             if (rec && rec.scope && rec.scriptURL && typeof rec.code === "string" && !regs.has(rec.scope)) {
-              bootSw(rec.scope, rec.scriptURL, rec.code, true, rec.type || "classic", rec.importedScripts || {});
+              bootSw(rec.scope, rec.scriptURL, rec.code, true);
             }
           } catch (_) {}
         }
@@ -11578,14 +10793,14 @@
       }
       if (!best || !fvWorld) return null;
       const rqJson = JSON.stringify({ url, method, headers: headersList, body: body || null });
-      const disp = swCall(best, "dispatchFetch", rqJson);
+      const disp = fvWorld("eval", best.worldKey, "__fvDispatchFetch(" + JSON.stringify(rqJson) + ")");
       if (!disp || disp === "pass") return null;
       if (disp.startsWith("err:") || disp.startsWith("!error:")) {
         return Promise.reject(new TypeError("ServiceWorker fetch error: " + disp));
       }
       if (!disp.startsWith("wait:")) return null;
-      const fid = parseInt(disp.slice(5), 10);
-      return waitSwPoll(best, "pollFetch", fid, 200).then(res => {
+      const fid = disp.slice(5);
+      return waitSwPoll(best.worldKey, "__fvPollFetch(" + fid + ")", 200).then(res => {
         if (!res.startsWith("ok:")) throw new TypeError("ServiceWorker invalid fetch result");
         const obj = JSON.parse(res.slice(3));
         const h = new Headers();
@@ -11594,13 +10809,6 @@
         }
         return new Response(b64ToU8(obj.bodyB64 || ""), { status: obj.status || 200, statusText: obj.statusText || "", headers: h, url: obj.url || url, _type: "basic" });
       });
-    };
-    _swPumpTimers = () => {
-      if (!fvWorld || regs.size === 0) return;
-      for (const entry of regs.values()) {
-        pumpSwFetches(entry);
-        deliverOutbox(entry, container);
-      }
     };
     restorePersisted();
     return container;
@@ -11675,37 +10883,6 @@
   }
   defGlobal("Navigator", Navigator);
   global.navigator = Object.create(Navigator.prototype);
-  // WHATWG Cookie Store API (window.cookieStore, CookieStore, CookieChangeEvent)
-  const _winCS = _createCookieStore({
-    readMeta() {
-      const r = String(call(63, 1, 0, ""));
-      if (!r) return [];
-      try { const a = JSON.parse(r); return Array.isArray(a) ? a : []; } catch (_) { return []; }
-    },
-    writeLine(line) { call(64, 0, 0, line); },
-    getHref() { return location.href; },
-    getOrigin() { return location.origin; },
-    getHostname() { return location.hostname || ""; },
-    getProtocol() { return location.protocol; },
-    isInScope(u) {
-      const docPath = location.pathname || "/";
-      if (docPath.endsWith("/")) return u.pathname.startsWith(docPath);
-      return u.pathname === docPath || u.pathname.startsWith(docPath + "/");
-    },
-    isSecure() { return !!global.isSecureContext; },
-  });
-  _csOnDocWrite = _winCS.syncDiff;
-  _syncCookieStore = () => {
-    if (!_fvIsWorker && global.isSecureContext) {
-      Object.defineProperty(global, "cookieStore", { get: () => _winCS.store, enumerable: true, configurable: true });
-      Object.defineProperty(global, "CookieStore", { value: _winCS.CookieStore, writable: true, enumerable: false, configurable: true });
-      Object.defineProperty(global, "CookieChangeEvent", { value: _winCS.CookieChangeEvent, writable: true, enumerable: false, configurable: true });
-    } else {
-      try { delete global.cookieStore; } catch (_) {}
-      try { delete global.CookieStore; } catch (_) {}
-      try { delete global.CookieChangeEvent; } catch (_) {}
-    }
-  };
   class Screen {
     constructor() { throw new TypeError("Illegal constructor"); }
     get width() { return phoneTab() ? global.innerWidth : Math.max(1440, global.innerWidth); }
@@ -11791,9 +10968,6 @@
     workerParent = parent; workerOwn = own;
     try { Object.defineProperty(global, "document", { value: undefined, writable: true, configurable: true }); } catch (e) {}
     try { Object.defineProperty(global, "window", { value: undefined, writable: true, configurable: true }); } catch (e) {}
-    try { delete global.cookieStore; } catch (e) {}
-    try { delete global.CookieStore; } catch (e) {}
-    try { delete global.CookieChangeEvent; } catch (e) {}
     if (_fvIsSharedWorker) {
       global.name = wname || "";
       global.onconnect = null;
@@ -11812,7 +10986,7 @@
         call(OPF.POST, parent, own, "\u0006" + payload);
       };
     }
-    global.close = () => call(99, own);
+    global.close = () => call(99, own, 1);
     if (isClassic) {
       global.importScripts = (...us) => {
         ensureWorker();
@@ -11838,7 +11012,15 @@
         if (x.status >= 400 || x.status === 0) return "!error:worker script failed to load: " + url;
         src = x.responseText;
       }
-      try { (0, eval)(src + "\n//# sourceURL=" + url); } catch (e) { report(e); }
+      try {
+        (0, eval)(src + "\n//# sourceURL=" + url);
+      } catch (e) {
+        if (_fvIsSharedWorker || e instanceof SyntaxError) {
+          const m = e instanceof Error ? e.name + ": " + e.message : String(e);
+          return "!error:" + m;
+        }
+        report(e);
+      }
     } else {
       try {
         if (code === "\u0000") {
@@ -11848,7 +11030,10 @@
         } else {
           __fvModule(code, url);
         }
-      } catch (e) { return "!error:" + String(e); }
+      } catch (e) {
+        const m = e instanceof Error ? e.name + ": " + e.message : String(e);
+        return "!error:" + m;
+      }
     }
     return "ok";
   };
@@ -17528,10 +16713,11 @@
         if (iceChanged) _rtcFire(pc, "iceconnectionstatechange", new Event("iceconnectionstatechange"));
         if (connChanged) _rtcFire(pc, "connectionstatechange", new Event("connectionstatechange"));
       } else if (item.ev === "dcopen") {
-        const cid = item.cid, sid = item.sid;
+        const id = item.id, cid = item.cid, sid = item.sid;
         setTimeout(() => {
+          if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
-          if (dc && dc.readyState === "connecting") {
+          if (dc && dc.readyState === "connecting" && !dc._openFired) {
             dc.id = sid;
             dc.readyState = "open";
             dc._openFired = true;
@@ -17539,8 +16725,9 @@
           }
         }, 0);
       } else if (item.ev === "datachannel") {
-        const cid = item.cid, label = item.label, init = item.init;
+        const id = item.id, cid = item.cid, label = item.label, init = item.init;
         setTimeout(() => {
+          if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           if (!pc._dcs.has(cid)) {
             const dc = new RTCDataChannel(pc, cid, label, init);
             dc.readyState = "open";
@@ -17552,6 +16739,7 @@
           }
         }, 0);
         setTimeout(() => {
+          if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
           if (dc && dc.readyState === "open" && !dc._openFired) {
             dc._openFired = true;
@@ -17559,8 +16747,9 @@
           }
         }, 0);
       } else if (item.ev === "dcmsg") {
-        const cid = item.cid, binary = item.binary, data = item.data;
+        const id = item.id, cid = item.cid, binary = item.binary, data = item.data;
         setTimeout(() => {
+          if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
           if (dc && dc.readyState === "open") {
             const ev = new Event("message");
@@ -17569,14 +16758,16 @@
           }
         }, 0);
       } else if (item.ev === "dclow") {
-        const cid = item.cid;
+        const id = item.id, cid = item.cid;
         setTimeout(() => {
+          if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
-          if (dc) _rtcFire(dc, "bufferedamountlow", new Event("bufferedamountlow"));
+          if (dc && dc.readyState === "open") _rtcFire(dc, "bufferedamountlow", new Event("bufferedamountlow"));
         }, 0);
       } else if (item.ev === "dcclose") {
-        const cid = item.cid;
+        const id = item.id, cid = item.cid;
         setTimeout(() => {
+          if (_rtcPeers.get(id) !== pc || pc.connectionState === "closed") return;
           const dc = pc._dcs.get(cid);
           if (dc) dc._closed();
         }, 0);
