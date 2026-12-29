@@ -1678,7 +1678,6 @@
       if (an.length >= 2 && an.charCodeAt(0) === 111 && an.charCodeAt(1) === 110) onAttrGen++;
       if (!onMutate && !onSlotMutate && !observers.length) __fv(OP.SETA, this._id, 0, an, v);
       else call(OP.SETA, this._id, 0, an, v);
-      if ((an === "src" || an === "srcdoc") && this instanceof HTMLIFrameElement) { this._d = null; this._pw = null; }
       if (this._popOpen && an === "popover" && global.__popAttr) global.__popAttr(this);
       if (old !== undefined && (this.constructor.observedAttributes || []).includes(an)) try { this.attributeChangedCallback(an, old, v, null); } catch (x) { report(x); }
     }
@@ -1695,7 +1694,6 @@
       }
       if (!onMutate && !onSlotMutate && !observers.length) __fv(OP.DELA, this._id, 0, an, "");
       else call(OP.DELA, this._id, 0, an);
-      if ((an === "src" || an === "srcdoc") && this instanceof HTMLIFrameElement) { this._d = null; this._pw = null; }
       if (this._popOpen && an === "popover" && global.__popAttr) global.__popAttr(this);
       if (old !== null && (this.constructor.observedAttributes || []).includes(an)) try { this.attributeChangedCallback(an, old, null, null); } catch (x) { report(x); }
     }
@@ -2313,7 +2311,7 @@
   const frameNamed = name => { for (const f of document.querySelectorAll("iframe")) if (f.getAttribute("name") === name) return f; return null; };
   // a frame shown the answer to a request (a form sent into it): its document written from the answer
   // a frame navigated by the page: the host loads the answer as its document; its load comes once its scripts ran
-  const loadIntoFrame = (frame, method, url, ctype, body) => { call(86, frame._id, 0, method + "\u0001" + url, ctype + "\u0002" + body); frame._d = null; frame._pw = null; frame._syncLoaded = false; };
+  const loadIntoFrame = (frame, method, url, ctype, body) => { call(86, frame._id, 0, method + "\u0001" + url, ctype + "\u0002" + body); frame._d = null; frame._w = null; frame._syncLoaded = false; };
   global.__loadIntoFrame = loadIntoFrame;
   class HTMLFormElement extends HTMLElement {
     get action() { const a = this.getAttribute("action"); if (a === null || a === "") return document.URL; try { return docURL(a, this.baseURI).href; } catch (e) { return a; } } set action(v) { this.setAttribute("action", v); }
@@ -2389,23 +2387,19 @@
       return this._d;
     }
     get src() { return this.getAttribute("src") || ""; }
-    get srcdoc() { return this.getAttribute("srcdoc") || ""; } set srcdoc(v) { this.setAttribute("srcdoc", v); this._d = null; this._pw = null; }
+    get srcdoc() { return this.getAttribute("srcdoc") || ""; } set srcdoc(v) { this.setAttribute("srcdoc", v); }
     // a new address: the frame's document made again from it, then its load event
-    set src(v) { this.setAttribute("src", v); this._d = null; this._pw = null; setTimeout(() => frameLoad(this), 0); }
-    get contentWindow() {
-      if (!this.isConnected) return null;
-      const cr = call(72, this._id, 1);
-      const ci = cr !== "" ? +cr : -1;
-      if (ci >= 0) return windowOf(ci);
+    set src(v) { this.setAttribute("src", v); this._d = null; this._w = null; setTimeout(() => frameLoad(this), 0); }
+    get contentWindow() { if (!this.isConnected) return null; { const ci = +call(72, this._id); if (ci >= 0) return windowOf(ci); }
       // a frame of another origin not loaded yet (it is fetched between tasks): the window it will be, which keeps
       // what is posted to it until its scripts have run
-      const src = this.getAttribute("src"), u = src ? new URL(src, location.href).href : "";
-      if (this.getAttribute("srcdoc") === null && u && !u.startsWith("about:") && !u.startsWith("javascript:") && !blobs.has(u) && (u.startsWith("data:") || new URL(u).origin !== location.origin)) {
-        if (!this._pw) this._pw = remoteWindow(-1);
-        return this._pw;
-      }
-      return null;
-    }
+      { const src = this.getAttribute("src"), u = src ? new URL(src, location.href).href : ""; if (this.getAttribute("srcdoc") === null && u && !u.startsWith("about:") && !u.startsWith("javascript:") && !blobs.has(u) && new URL(u).origin !== location.origin) { if (!this._pw) this._pw = remoteWindow(-1); return this._pw; } }
+      if (!this._w) { const d = this.contentDocument; this._w = Object.create(global); Object.defineProperty(this._w, "document", { value: d }); Object.defineProperty(this._w, "_l", { value: new Map(), enumerable: false, writable: true, configurable: true }); for (const [k, v] of [["parent", global], ["top", global], ["frameElement", this]]) Object.defineProperty(this._w, k, { value: v, configurable: true, writable: true });
+        // its own frames are its document's, not the page's (a script walking every window's frames must reach an end)
+        const w = this._w, kids = () => (d ? [...d.querySelectorAll("iframe")] : []);
+        for (const k of ["frames", "self", "window"]) Object.defineProperty(w, k, { value: w, configurable: true, writable: true });
+        Object.defineProperty(w, "length", { get: () => kids().length, configurable: true });
+        for (let i = 0; i < 32; i++) Object.defineProperty(w, i, { get: () => { const f = kids()[i]; return f ? f.contentWindow : undefined; }, configurable: true }); } return this._w; }
     get sandbox() { return this._sb || (this._sb = new DOMTokenList(this, "sandbox")); }
     set sandbox(v) { this.sandbox.value = v; }
     get allowFullscreen() { return this.hasAttribute("allowfullscreen"); }
@@ -3929,7 +3923,8 @@
       let url; try { url = new URL(us, document ? document.URL : location.href).href; } catch (e) { throw new DOMException("Failed to construct 'Worker': '" + us + "' is not a valid URL", "SyntaxError"); }
       // a module worker: a global of its own (its imports are modules there), messages to and from it between tasks
       // (a blob: script read now: a page revokes its URL as soon as the worker is made)
-      if (type === "module") { this._ctx = +call(98, 0, 0, url, blobs.has(url) ? String(blobs.get(url)) : "\u0000"); workerCtxs.set(this._ctx, this); return; }
+      const creatorCtx = (global.__fvCtxId | 0);
+      if (type === "module") { this._ctx = +call(98, 0, creatorCtx << 1, url, blobs.has(url) ? String(blobs.get(url)) : "\u0000"); workerCtxs.set(this._ctx, this); return; }
       // Wave W1: real OS-thread + independent v8::Isolate worker when `{ threaded: true }`
       // or when `FV_THREADED_WORKERS=1` is enabled for classic blob/compute workers.
       const wantThreaded = typeof __fvWorkerSpawn === "function" && (
@@ -3947,7 +3942,7 @@
         }
       }
       // Classic dedicated worker: isolated V8 context so worker globals/polyfills (e.g. Math/Array/eval) never pollute window.
-      const cwid = +call(98, 0, 1, url, blobs.has(url) ? String(blobs.get(url)) : "\u0000");
+      const cwid = +call(98, 0, 1 | (creatorCtx << 1), url, blobs.has(url) ? String(blobs.get(url)) : "\u0000");
       if (cwid > 0) { this._ctx = cwid; workerCtxs.set(cwid, this); return; }
       const outer = this;
       const scope = new EventTarget();
@@ -4012,7 +4007,7 @@
           try { payload = JSON.stringify(data === undefined ? null : data); } catch (e) { throw new DOMException("could not be cloned", "DataCloneError"); }
         }
         if (ports.length) payload = "\u0002" + __fvHand(ports) + "\u0002" + payload;
-        call(73, this._ctx, 0, payload);
+        call(73, this._ctx, global.__fvCtxId | 0, payload);
         return;
       }
       const ports = transferPorts(transfer && !Array.isArray(transfer) ? transfer.transfer : transfer);
@@ -4066,7 +4061,7 @@
       if (!list) { list = []; sharedWorkerCtxs.set(ctx, list); }
       list.push(this);
       const payload = "\u0002" + __fvHand([ch.port2]) + "\u0002" + JSON.stringify("\u0005connect");
-      call(73, ctx, 0, payload);
+      call(73, ctx, creatorCtx, payload);
     }
   }
   defGlobals({ Worker, SharedWorker, WorkerGlobalScope, DedicatedWorkerGlobalScope, SharedWorkerGlobalScope });
