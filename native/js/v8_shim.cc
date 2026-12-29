@@ -843,6 +843,8 @@ static void worker_exec_classic_call(const FunctionCallbackInfo<Value>& a) {
   a.GetReturnValue().Set(v8str(iso, "ok"));
 }
 
+static void worker_module_noop(const FunctionCallbackInfo<Value>&) {}
+
 static void worker_module_rejected(const FunctionCallbackInfo<Value>& a) {
   Isolate* iso = a.GetIsolate();
   Local<Context> c = iso->GetCurrentContext();
@@ -917,6 +919,11 @@ static void worker_exec_module_call(const FunctionCallbackInfo<Value>& a) {
         if (has_cb) {
           TryCatch inner(iso);
           (void)a[2].As<Function>()->Call(c, c->Global(), 1, &ex);
+          Local<Function> noop;
+          if (Function::New(c, worker_module_noop).ToLocal(&noop)) {
+            (void)pr->Catch(c, noop);
+          }
+          pr->MarkAsHandled();
           a.GetReturnValue().Set(v8str(iso, "ok"));
         } else {
           Local<String> s;
