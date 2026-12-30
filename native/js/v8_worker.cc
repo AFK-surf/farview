@@ -105,6 +105,7 @@ struct FvWorkerSlot {
   Isolate* worker_isolate = nullptr;
 
   std::string script;
+  bool extension_bootstrap = false;
   std::string url;
   double start_ms = 0.0;
 
@@ -327,13 +328,6 @@ static void worker_native_now(const FunctionCallbackInfo<Value>& args) {
   double elapsed = slot ? (steady_now_ms() - slot->start_ms) : 0.0;
   if (elapsed < 0.0) elapsed = 0.0;
   args.GetReturnValue().Set(Number::New(args.GetIsolate(), elapsed));
-}
-
-static void worker_native_tid(const FunctionCallbackInfo<Value>& args) {
-  uint64_t tid = get_os_tid();
-  std::string s = std::to_string(tid);
-  args.GetReturnValue().Set(
-      String::NewFromUtf8(args.GetIsolate(), s.c_str()).ToLocalChecked());
 }
 
 static void worker_native_log(const FunctionCallbackInfo<Value>& args) {
@@ -849,7 +843,14 @@ static const char* kWorkerBootstrapJS = R"JS(
   "use strict";
   global.self = global;
   global.globalThis = global;
-  global.__fvWorkerThreadId = __fvWTid();
+  const {
+    __fvWPost, __fvWClose, __fvWNow, __fvWLog, __fvWSetTimer, __fvWClearTimer,
+    __fvWQueueMicrotask, __fvWRegFile, __fvWReadFile, __fvWRunModule,
+    __fvWB64Decode, __fvWB64Encode, __fvCrypto, __fvWorkerUrl: workerUrl,
+  } = global;
+  for (const k of Object.getOwnPropertyNames(global)) {
+    if (k.startsWith("__fv") && (!delete global[k] || k in global)) throw new Error("Cannot remove worker binding " + k);
+  }
 
   class Event {
     constructor(type, init = {}) {
@@ -1196,7 +1197,7 @@ static const char* kWorkerBootstrapJS = R"JS(
       };
     })(),
   };
-  global.location = { href: global.__fvWorkerUrl || "about:blank", origin: "null", protocol: "about:", host: "", hostname: "", port: "", pathname: "blank", search: "", hash: "" };
+  global.location = { href: workerUrl || "about:blank", origin: "null", protocol: "about:", host: "", hostname: "", port: "", pathname: "blank", search: "", hash: "" };
 
   class DOMException extends Error {
     constructor(message = "", name = "Error") {
@@ -1300,8 +1301,8 @@ static const char* kWorkerBootstrapJS = R"JS(
   }
   global.URL = URL;
   try {
-    if (global.__fvWorkerUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(global.__fvWorkerUrl)) {
-      const lu = new URL(global.__fvWorkerUrl);
+    if (workerUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(workerUrl)) {
+      const lu = new URL(workerUrl);
       global.location = {
         href: lu.href,
         origin: lu.origin,
@@ -1315,16 +1316,16 @@ static const char* kWorkerBootstrapJS = R"JS(
         toString() { return this.href; },
       };
       global.origin = lu.origin;
-    } else if (global.__fvWorkerUrl && /^blob:([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]+)/i.test(global.__fvWorkerUrl)) {
-      const inner = new URL(global.__fvWorkerUrl.slice(5));
+    } else if (workerUrl && /^blob:([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]+)/i.test(workerUrl)) {
+      const inner = new URL(workerUrl.slice(5));
       global.location = {
-        href: global.__fvWorkerUrl,
+        href: workerUrl,
         origin: inner.origin,
         protocol: "blob:",
         host: "",
         hostname: "",
         port: "",
-        pathname: global.__fvWorkerUrl.slice(5),
+        pathname: workerUrl.slice(5),
         search: "",
         hash: "",
         toString() { return this.href; },
@@ -1809,7 +1810,7 @@ static const char* kWorkerBootstrapJS = R"JS(
   }
 
   global.importScripts = function(...urls) {
-    const base = typeof global.__fvWorkerUrl === "string" && global.__fvWorkerUrl ? global.__fvWorkerUrl : "chrome-extension://local/";
+    const base = typeof workerUrl === "string" && workerUrl ? workerUrl : "chrome-extension://local/";
     for (const u of urls) {
       let target = String(u);
       try {
@@ -1822,9 +1823,8 @@ static const char* kWorkerBootstrapJS = R"JS(
     }
   };
 
-  global.__fvWDeliver = function(data) {
-    global.dispatchEvent(new MessageEvent("message", { data }));
-  };
+  const deliver = data => global.dispatchEvent(new MessageEvent("message", { data }));
+  return [deliver, { __fvWRegFile, __fvWRunModule, __fvWB64Decode, __fvWB64Encode }];
 })(globalThis);
 )JS";
 
@@ -1856,7 +1856,6 @@ static void worker_thread_main(FvWorkerSlot* slot) {
     global_tmpl->Set(iso, "__fvWPost", FunctionTemplate::New(iso, worker_native_post, ext));
     global_tmpl->Set(iso, "__fvWClose", FunctionTemplate::New(iso, worker_native_close, ext));
     global_tmpl->Set(iso, "__fvWNow", FunctionTemplate::New(iso, worker_native_now, ext));
-    global_tmpl->Set(iso, "__fvWTid", FunctionTemplate::New(iso, worker_native_tid, ext));
     global_tmpl->Set(iso, "__fvWLog", FunctionTemplate::New(iso, worker_native_log, ext));
     global_tmpl->Set(iso, "__fvWSetTimer", FunctionTemplate::New(iso, worker_native_set_timer, ext));
     global_tmpl->Set(iso, "__fvWClearTimer", FunctionTemplate::New(iso, worker_native_clear_timer, ext));
@@ -1879,27 +1878,22 @@ static void worker_thread_main(FvWorkerSlot* slot) {
                   .ToLocalChecked())
         .Check();
 
-    // Run bootstrap.
+    // Keep message delivery and extension setup off the worker global.
+    Local<Function> deliver_fn;
+    Local<Value> extension_hooks;
     {
       TryCatch tc(iso);
       Local<String> boot_src = String::NewFromUtf8(iso, kWorkerBootstrapJS).ToLocalChecked();
       Local<Script> boot_script;
+      Local<Value> result, deliver;
       if (!Script::Compile(ctx, boot_src).ToLocal(&boot_script) ||
-          boot_script->Run(ctx).IsEmpty()) {
+          !boot_script->Run(ctx).ToLocal(&result) || !result->IsArray() ||
+          !result.As<Array>()->Get(ctx, 0).ToLocal(&deliver) || !deliver->IsFunction() ||
+          (slot->extension_bootstrap && !result.As<Array>()->Get(ctx, 1).ToLocal(&extension_hooks))) {
         push_worker_error(slot, "Worker bootstrap failed: " + format_trycatch(iso, ctx, tc));
         slot->closed.store(true);
-      }
-    }
-
-    // Cache __fvWDeliver function.
-    Local<Function> deliver_fn;
-    {
-      Local<Value> v;
-      if (ctx->Global()
-              ->Get(ctx, String::NewFromUtf8Literal(iso, "__fvWDeliver"))
-              .ToLocal(&v) &&
-          v->IsFunction()) {
-        deliver_fn = v.As<Function>();
+      } else {
+        deliver_fn = deliver.As<Function>();
       }
     }
 
@@ -1915,8 +1909,14 @@ static void worker_thread_main(FvWorkerSlot* slot) {
               .ToLocalChecked();
       ScriptOrigin origin(origin_str);
       Local<Script> script;
+      Local<Value> result;
+      // Only a host-supplied initializer receives these functions. An ordinary
+      // worker's completion value is ignored, even if it is a function.
       if (!Script::Compile(ctx, src, &origin).ToLocal(&script) ||
-          script->Run(ctx).IsEmpty()) {
+          !script->Run(ctx).ToLocal(&result) ||
+          (slot->extension_bootstrap &&
+           (!result->IsFunction() ||
+            result.As<Function>()->Call(ctx, ctx->Global(), 1, &extension_hooks).IsEmpty()))) {
         if (!slot->stop_requested.load()) {
           push_worker_error(slot, format_trycatch(iso, ctx, tc));
         }
@@ -2064,7 +2064,7 @@ static void main_worker_spawn(const FunctionCallbackInfo<Value>& args) {
     }
   }
   int32_t id = fv_worker_spawn(*u_code ? *u_code : "", u_code.length(),
-                               url.data(), static_cast<int32_t>(url.size()));
+                               url.data(), static_cast<int32_t>(url.size()), 0);
   args.GetReturnValue().Set(Integer::New(iso, id));
 }
 
@@ -2189,7 +2189,7 @@ void fv_worker_install_main_bindings(Isolate* iso, Local<ObjectTemplate> global)
 extern "C" {
 
 int32_t fv_worker_spawn(const char* script_utf8, int32_t script_len,
-                        const char* url_utf8, int32_t url_len) {
+                        const char* url_utf8, int32_t url_len, int32_t extension_bootstrap) {
   fv_v8_ensure_platform();
   std::call_once(g_atexit_once, []() { std::atexit(fv_worker_terminate_all); });
 
@@ -2214,6 +2214,7 @@ int32_t fv_worker_spawn(const char* script_utf8, int32_t script_len,
     slot->timers.clear();
     slot->next_timer_id = 1;
     slot->worker_isolate = nullptr;
+    slot->extension_bootstrap = extension_bootstrap != 0;
     slot->script.assign(script_utf8 ? script_utf8 : "",
                         script_len > 0 ? static_cast<size_t>(script_len) : 0);
     slot->url.assign(url_utf8 && url_len > 0 ? url_utf8 : "about:blank",

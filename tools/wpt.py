@@ -106,6 +106,7 @@ def main(argv=None):
     summary, base_rows = load_json(args.summary), (load_json(args.compare) if args.compare else None)
     # a test page may run one long script (thousands of subtests in a loop): the host's watchdog gives it a minute
     os.environ.setdefault("FV_SCRIPT_MS", "60000")
+    os.environ.setdefault("FV_TEST_INPUT", "1")
     exe = os.environ.get("FV_WPT_EXE", "out/pion-wpt")
     base = os.environ.get("FV_WPT_BASE", "https://wpt.live").rstrip("/")
     local = base != "https://wpt.live"

@@ -1,0 +1,322 @@
+import "browser_ctx"
+import "fetch"
+
+fn realm_load_frames() -> Unit {
+  let url = "https://parent.example/index.html"
+  let same = "https://parent.example/frame.html"
+  let other = "https://frame.example/index.html"
+  let report =
+  "<script>window.visible = [typeof globalThis.__fv,'__fv' in globalThis," +
+  "Object.getOwnPropertyNames(globalThis).filter(k=>k.startsWith('__fv')).sort().join(',')," +
+  "__fvH('') == null && __fvH('other') == null && __fvH() == null].join('|');</script>"
+  let body = "<!doctype html><body>" + report
+  fcache.cache.set(url, (body.to_bytes(), url))
+  debug_assert(load(url, 800.0, 600.0), "load parent document")
+  fcache.cache.set(same, (body.to_bytes(), same))
+  fcache.cache.set(other, (body.to_bytes(), other))
+  let _ = eval(
+    "for (const url of ['" + same + "','" + other + "']) {" +
+    "const f=document.createElement('iframe'); f.src=url; document.body.appendChild(f); }",
+  )
+  tick(32)
+  debug_assert(frames.length() == 2 && frames[0].ctx > 0 && frames[1].ctx > 0, "both frame contexts ready")
+}
+
+test "Realm initialization exposes the host handle in main and child documents" {
+  realm_load_frames()
+  let reports : Array[String] = [eval("visible")]
+  for f in frames {
+    in_context(f.ctx, fn() { reports.push(eval("visible")) })
+  }
+  for report in reports {
+    debug_assert(report == "undefined|false|__fvH|true", "document globals: " + report)
+  }
+}
+
+test "Realm initialization limits input driver access to explicitly enabled events" {
+  let old = env_var("FV_TEST_INPUT")
+  arc_set_env("FV_TEST_INPUT", "0")
+  sw_load("https://input.example/off")
+  let off = eval("typeof __fvTestInput")
+  arc_set_env("FV_TEST_INPUT", "1")
+  sw_load("https://input.example/on")
+  let on = eval(
+    "(() => { const d = globalThis.__fvTestInput;" +
+    "return d && typeof d.__mouse === 'function' && typeof d.__keyev === 'function' && Object.getOwnPropertyNames(d).sort().join(','); })()",
+  )
+  cookie_restore_env("FV_TEST_INPUT", old)
+  debug_assert(off == "undefined" && on == "__keyev,__mouse", "input driver: " + off + " / " + on)
+}
+
+test "Realm initialization supports document import maps and module evaluation" {
+  let dir = wave1b_temp_dir("document modules")
+  let port = cors_hardening_server(dir)
+  let base = "http://127.0.0.1:" + port
+  let url = base + "/index.html"
+  let html =
+  "<!doctype html><script type=importmap>{\"imports\":{\"lib\":\"./dep.js\"}}</script>" +
+  "<script type=module>import {n} from 'lib'; globalThis.total = n;</script>" +
+  "<script type=module src='entry.js'></script>"
+  fcache.cache.set(url, (html.to_bytes(), url))
+  let loaded = load(url, 800.0, 600.0)
+  let _ = fetch::request("GET", base + "/done", "", Bytes::new(0), false)
+  ew_remove_dir(dir)
+  debug_assert(loaded, "module page loaded")
+  debug_assert(eval("globalThis.total") == "42", "module evaluation: " + errors().join(" | "))
+}
+
+test "Script delivery keeps deferred module state within the document" {
+  let dir = wave1b_temp_dir("module state")
+  let port = cors_hardening_server(dir)
+  let base = "http://127.0.0.1:" + port
+  let url = base + "/index.html"
+  // Observe only which callbacks can run and whether a function is visible
+  // across the dispatch boundary. Keep host data out of the page and logs.
+  let html =
+  "<!doctype html><script id='mod' defer type='module' src='module-state.js'></script><script>" +
+  "window.state = {sets:0, reads:0, event:'', caller:false, frames:false, stack:''};" +
+  "state.hidden = !('__setCurrent' in window || '__currentScript' in window || '__runModuleScript' in window || '__finishScript' in window);" +
+  "window.__setCurrent = function(){state.sets++};" +
+  "Object.defineProperty(globalThis,'__currentScript',{get(){state.reads++;return null}});" +
+  "Error.prepareStackTrace = (_, frames) => {state.frames=frames.some(f=>!!f.getFunction());return frames.join(' ')};" +
+  "const el=document.getElementById('mod'), dispatch=el.dispatchEvent;" +
+  "el.dispatchEvent = function observe(e) {" +
+  " state.event=e.type; state.caller=!!observe.caller;" +
+  " const probe={}; Error.captureStackTrace(probe,observe); state.stack=probe.stack;" +
+  " return dispatch.call(this,e);" +
+  "};</script>"
+  fcache.cache.set(url, (html.to_bytes(), url))
+  let loaded = load(url, 800.0, 600.0)
+  let _ = fetch::request("GET", base + "/done", "", Bytes::new(0), false)
+  ew_remove_dir(dir)
+  debug_assert(loaded && eval("globalThis.moduleReady") == "true", "module ran")
+  debug_assert(eval("state.hidden") == "true", "script state is internal")
+  let report = eval("[state.sets,state.reads,state.event,state.caller,state.frames,document.currentScript].join('|')")
+  debug_assert(report == "0|0|load|false|false|", "module dispatch boundary")
+  let stack = eval("state.stack")
+  debug_assert(!stack.contains("__fvH(\"") && !stack.contains(js::host_key()), "module stack is private")
+}
+
+test "Script delivery parses channel messages with the initial JSON parser" {
+  sw_load("https://channel.example/page")
+  let _ = eval(
+    "window.calls=0;window.received='';const ch=new BroadcastChannel('shared');" +
+    "ch.onmessage=e=>received=e.data; const parse=JSON.parse;" +
+    "JSON.parse=function(value){calls++;return parse(value)}",
+  )
+  let foreign = window_said("{\"kind\":\"bc\",\"name\":\"shared\",\"origin\":\"https://other.example\",\"data\":\"other\"}")
+  let local = window_said("{\"kind\":\"bc\",\"name\":\"shared\",\"origin\":\"https://channel.example\",\"data\":\"local\"}")
+  let calls = eval("calls")
+  let _ = eval("JSON.parse=parse")
+  tick(16)
+  debug_assert(!foreign && local && eval("received") == "local", "only the matching channel receives data")
+  debug_assert(calls == "0", "message parsing uses the initial parser")
+}
+
+test "Script delivery reports only the outcome of dynamic external scripts" {
+  let dir = wave1b_temp_dir("script outcomes")
+  let port = cors_hardening_server(dir)
+  let here = "http://localhost:" + port
+  let other = "http://127.0.0.1:" + port
+  sw_load(here + "/page")
+  let result = sw_run_async(
+    "const load = path => new Promise(resolve => {" +
+    " const s=document.createElement('script');s.id='dynamic';s.src='" + other + "'+path;" +
+    " s.onload=s.onerror=e=>resolve(e.type);document.head.appendChild(s);" +
+    "});return [await load('/script-hop'),await load('/script-policy.js'),await load('/missing')," +
+    "await load('/empty.js'),await load('/empty-media.js'),await load('/media.js')," +
+    "await load('/multipart.js'),await load('/plain.js')," +
+    "globalThis.classicId,document.currentScript===null].join('|');",
+  )
+  let _ = fetch::request("GET", other + "/done", "", Bytes::new(0), false)
+  ew_remove_dir(dir)
+  debug_assert(
+    result == "load|error|error|load|error|error|error|error|dynamic|true",
+    "external script outcomes: " + result,
+  )
+}
+
+fn realm_permissions(here : String, other : String) -> String {
+  let sid = current_perm_space_id()
+  ignore(set_permission(here, "camera", "denied"))
+  ignore(set_permission(other, "camera", "granted"))
+  ignore(set_permission(here, "notifications", "denied"))
+  ignore(set_permission(other, "notifications", "granted"))
+  debug_assert(
+    grant_site_permission_once(sid, other, browser_ctx::PermissionKind::Microphone, ttl_ms=60000L),
+    "one-time grant",
+  )
+  let results = [
+    host_op(129, 0, 0, "camera", other),
+    host_op(129, 2, 0, "notifications", other),
+    host_op(129, 3, 0, "microphone", other),
+    query_permission(other, "microphone"),
+    host_op(129, 1, 0, "camera", "granted"),
+    host_op(129, 1, 0, other + "\tcamera", "denied"),
+    host_op(129, 1, 0, other + "\tgeolocation", "granted"),
+    query_permission(here, "camera"),
+    query_permission(other, "camera"),
+    query_permission(other, "geolocation"),
+  ]
+  results.join("|")
+}
+
+test "Realm initialization binds permission reads and consumption to the active document" {
+  configure_permissions("", "document-origin")
+  realm_load_frames()
+  let main = "https://parent.example"
+  let child = "https://frame.example"
+  let top = realm_permissions(main, child)
+  let frame : Array[String] = []
+  for f in frames {
+    if f.url == child + "/index.html" {
+      in_context(f.ctx, fn() {
+        frame.push(host_op(129, 3, 0, "microphone", main))
+        frame.push(host_op(129, 3, 0, "microphone", main))
+        frame.push(realm_permissions(child, main))
+      })
+    }
+  }
+  reset_permissions_override()
+  let expected = "denied|denied|prompt|granted||||denied|granted|prompt"
+  debug_assert(top == expected, "top document permissions: " + top)
+  debug_assert(frame.join("|") == "granted|prompt|" + expected, "frame permissions: " + frame.join("|"))
+}
+
+test "Realm initialization uses the registering frame for service worker permission queries" {
+  configure_permissions("", "worker-origin")
+  realm_load_frames()
+  let child = "https://frame.example"
+  ignore(set_permission("https://parent.example", "notifications", "denied"))
+  ignore(set_permission(child, "notifications", "granted"))
+  let url = child + "/sw.js"
+  let src =
+  "self.onfetch = e => e.respondWith(new Response([Notification.permission,typeof globalThis.__fv," +
+  "'__fv' in globalThis,Object.getOwnPropertyNames(self).filter(k=>k.startsWith('__fv')).join(',')].join('|')));"
+  fcache.cache.set(url, (src.to_bytes(), url))
+  let result = Ref::{ v: "pending" }
+  for f in frames {
+    if f.url == child + "/index.html" {
+      in_context(f.ctx, fn() {
+        let _ = eval(
+          "window.swResult = 'pending'; navigator.serviceWorker.register('/sw.js',{scope:'/'})" +
+          ".then(() => fetch('/check')).then(r=>r.text()).then(v=>swResult=v,e=>swResult=String(e));",
+        )
+      })
+      for _ in 0..<60 {
+        tick(16)
+        in_context(f.ctx, fn() { result.v = eval("window.swResult") })
+        if result.v != "pending" { break }
+      }
+    }
+  }
+  reset_permissions_override()
+  debug_assert(result.v == "granted|undefined|false|", "service worker result: " + result.v)
+}
+
+test "Realm initialization applies credential rules before delivering response data" {
+  let dir = wave1b_temp_dir("response origin")
+  let port = cors_hardening_server(dir)
+  let here = "http://localhost:" + port
+  let other = "http://127.0.0.1:" + port
+  debug_assert(load(here + "/page", 800.0, 600.0), "load response fixture")
+  let get = fn(flags : Int, url : String) { host_op(62, flags, 0, "GET\u{01}" + url, "\u{02}") }
+  let same = get(128, here + "/no-cors")
+  let allowed = get(128 + 8, other + "/cors-creds")
+  let missing = get(128 + 8, other + "/no-cors")
+  let wildcard = get(128 + 8, other + "/cors-open")
+  let opaque = get(4, other + "/no-cors")
+  let old_flag = get(128 + 512, other + "/no-cors")
+  let redirect = get(128, other + "/cross-redirect")
+  let open = get(4 + 8, other + "/cors-open")
+  let exact = get(4 + 8, other + "/cors-creds")
+  let accepted : Array[String] = []
+  for path in ["/no-cors", "/duplicate-origin", "/wrong-origin", "/origins"] {
+    if get(4 + 8, other + path) != "" { accepted.push(path) }
+  }
+  for path in ["/wrong-case", "/duplicate-origin", "/duplicate-credentials", "/wrong-origin", "/wildcard-creds"] {
+    if get(128 + 8, other + path) != "" { accepted.push(path) }
+  }
+  let web = sw_run_async(
+    "const base = '" + other + "';" +
+    "const r = await fetch(base+'/cross-redirect',{mode:'no-cors',credentials:'include'});" +
+    "const s = document.createElement('script'); s.src = base+'/cross-script';" +
+    "await new Promise((ok,fail) => {s.onload=ok; s.onerror=fail; document.head.appendChild(s);});" +
+    "return [r.type,r.status,await r.text(),r.headers.get('x-secret'),globalThis.scriptRan].join('|');",
+  )
+  let _ = fetch::request("GET", other + "/done", "", Bytes::new(0), false)
+  ew_remove_dir(dir)
+  debug_assert(same.contains("secret-body") && allowed.contains("cred-body"), "same-origin and CORS responses")
+  debug_assert(missing == "" && wildcard == "", "credential checks before response delivery")
+  debug_assert(opaque != "" && !opaque.contains("secret-body") && !opaque.contains("top-secret"), "opaque response")
+  debug_assert(old_flag == "", "unsupported flags cannot change response handling")
+  debug_assert(open.contains("open-body") && exact.contains("cred-body"), "anonymous response origin")
+  debug_assert(accepted.length() == 0, "credential response headers: " + accepted.join(","))
+  debug_assert(redirect.contains("/no-cors") && !redirect.contains("old-body") && !redirect.contains("old-header"), "opaque redirect")
+  debug_assert(web == "opaque|0|||true", "fetch and classic script: " + web)
+}
+
+test "Realm initialization checks asynchronous and streaming replies against the initiating frame" {
+  let dir = wave1b_temp_dir("frame response")
+  let port = cors_hardening_server(dir)
+  let here = "http://localhost:" + port
+  let other = "http://127.0.0.1:" + port
+  sw_load(other + "/parent")
+  // A bare context records the host's deliveries before the JS Fetch/XHR checks.
+  let ctx = unsafe { js::add_context() }
+  js::set_origin(ctx, here)
+  browsing.set(ctx, { doc: st.doc, url: here + "/frame", el: None, booted: true })
+  let buffered : Array[String] = []
+  let streamed : Array[String] = []
+  let cached = other + "/cached"
+  fcache.cache.set(cached, ("cached-body".to_bytes(), cached))
+  in_context(ctx, fn() {
+    let _ = eval(
+      "const replies = {}, heads = {}, chunks = {}, ends = {};" +
+      "globalThis.__fvH = () => ({" +
+      " __netDone(id, text) { replies[id] = text; }," +
+      " __streamHead(id, status) { heads[id] = status; }," +
+      " __streamChunk(id, text) { chunks[id] = (chunks[id] || '') + text; }," +
+      " __streamEnd(id, ok) { ends[id] = ok; } });",
+    )
+    for url in [here + "/no-cors", other + "/cors-creds", other + "/no-cors", other + "/duplicate-origin"] {
+      buffered.push(host_op(76, 128 + 8, 0, "GET\u{01}" + url, "\u{02}"))
+      streamed.push(host_op(119, 128 + 8, 0, "GET\u{01}" + url, "\u{02}"))
+    }
+    buffered.push(host_op(76, 4 + 8, 0, "GET\u{01}" + other + "/no-cors", "\u{02}"))
+    streamed.push(host_op(119, 4 + 8, 0, "GET\u{01}" + cached, "\u{02}"))
+    let open = other + "/cors-open"
+    fcache.cache.set(open, ("cached-body".to_bytes(), open))
+    streamed.push(host_op(119, 4 + 8, 0, "GET\u{01}" + open, "\u{02}"))
+    let local = here + "/cached"
+    fcache.cache.set(local, ("local-body".to_bytes(), local))
+    streamed.push(host_op(119, 4, 0, "GET\u{01}" + local, "\u{02}"))
+    let hop = here + "/no-cors"
+    fcache.cache.set(hop, ("other-body".to_bytes(), cached))
+    streamed.push(host_op(119, 4, 0, "GET\u{01}" + hop, "\u{02}"))
+    streamed.push(host_op(119, 4, 0, "GET\u{01}" + other + "/no-cors", "\u{02}"))
+  })
+  let deadline = now_ms() + 5000
+  while (started.len() > 0 || live_streams.len() > 0) && now_ms() < deadline {
+    deliver_answers(10)
+  }
+  let replies : Array[String] = []
+  let streams : Array[String] = []
+  in_context(ctx, fn() {
+    for id in buffered {
+      replies.push(eval("replies[" + id + "]?.split('\\x01').pop() ?? 'pending'"))
+    }
+    for id in streamed {
+      streams.push(eval("[heads[" + id + "],chunks[" + id + "],ends[" + id + "]].join(':')"))
+    }
+  })
+  browsing.delete(ctx)
+  unsafe { js::drop_context(ctx) }
+  let _ = fetch::request("GET", other + "/done", "", Bytes::new(0), false)
+  ew_remove_dir(dir)
+  debug_assert(replies.join("|") == "secret-body|cred-body|||", "buffered responses: " + replies.join("|"))
+  debug_assert(
+    streams.join("|") == "200:secret-body:true|200:cred-body:true|0::|0::|0::|200:open-body:true|200:local-body:true|200:secret-body:true|200::true",
+    "stream responses: " + streams.join("|"),
+  )
+}
