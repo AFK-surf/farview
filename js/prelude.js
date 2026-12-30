@@ -43,7 +43,7 @@
   // Captured primordials for security-sensitive networking/CORS paths so page scripts overriding
   // Map/Set/String/Array/RegExp/URL prototypes cannot bypass cross-origin checks or header filtering.
   const _callBind = fn => Function.prototype.call.bind(fn);
-  const _NativeMap = Map;
+  const _NativeMap = Map, netHost = global.__fv;
   const _mapHas = _callBind(Map.prototype.has);
   const _mapGet = _callBind(Map.prototype.get);
   const _mapSet = _callBind(Map.prototype.set);
@@ -69,7 +69,7 @@
   const _objCreate = Object.create;
   const _NativeTypeError = TypeError;
   const _usv = v => { v = _toString(v); return _strToWellFormed ? _strToWellFormed(v) : v; };
-  const _arrAppend = (a, v) => { _defineProperty(a, a.length, { value: v, writable: true, enumerable: true, configurable: true }); };
+  const _arrAppend = (a, v) => { _defineProperty(a, a.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true }); };
   const _joinArr = (a, sep) => { let out = ""; for (let i = 0; i < a.length; i++) out += (i ? sep : "") + _toString(a[i]); return out; };
   const _stripCR = s => s.length > 0 && _strCharCodeAt(s, s.length - 1) === 13 ? _strSlice(s, 0, -1) : s;
   const _stripHash = u => { const s = _toString(u); const i = _strIndexOf(s, "#"); return i < 0 ? s : _strSlice(s, 0, i); };
@@ -124,7 +124,7 @@
     return __fv(op, a | 0, b | 0, s === undefined ? "" : String(s), t === undefined ? "" : String(t));
   };
   const _parseUrl = (u, base, docFlag = 0) => {
-    const r = call(OP.GET, 3, docFlag, _usv(u), base === undefined ? "\u0000" : _usv(base));
+    const r = netHost(OP.GET, 3, docFlag, _usv(u), base === undefined ? "\u0000" : _usv(base));
     if (r === "\u0000") return null;
     const i0 = _strIndexOf(r, "\u0001");
     if (i0 < 0) return null;
@@ -164,12 +164,12 @@
   // URL \u0001 body) when it comes, a task of its own
   const netWaiting = new _NativeMap();
   let workerParent = -1, workerOwn = 0;
-  const netStart = (flags, line, rest, cb) => { const id = +raw(76, flags, workerOwn, line, rest); if (id > 0) _mapSet(netWaiting, id, cb); else setTimeout(() => cb("0\u0001\u0001\u0001"), 0); };
-  global.__netDone = (id, r) => { const cb = _mapGet(netWaiting, id); if (!cb) return; _mapDelete(netWaiting, id); try { cb(r); } catch (e) { report(e); } };
+  const netStart = (flags, line, rest, cb) => { const id = +netHost(76, flags, workerOwn, line, rest); if (id > 0) _mapSet(netWaiting, id, cb); else setTimeout(() => cb("0\u0001\u0001\u0001"), 0); };
+  global.__netDone = (id, r) => { const cb = _mapGet(netWaiting, id); if (!cb) return; _mapDelete(netWaiting, id); try { cb(cookieAnswer(r)); } catch (e) { report(e); } };
   const imgWaiting = new _NativeMap();
   global.__imgDone = (id, ok) => { const cb = _mapGet(imgWaiting, id); if (!cb) return; _mapDelete(imgWaiting, id); try { cb(!!ok); } catch (e) { report(e); } };
   const streamWaiting = new _NativeMap();
-  global.__streamHead = (id, status, headers, url) => { const s = _mapGet(streamWaiting, id); if (s && s.head) try { s.head(status, headers, url); } catch (e) { report(e); } };
+  global.__streamHead = (id, status, headers, url, changes) => { cookieNotify(changes); const s = _mapGet(streamWaiting, id); if (s && s.head) try { s.head(status, headers, url); } catch (e) { report(e); } };
   global.__streamChunk = (id, chunk) => { const s = _mapGet(streamWaiting, id); if (s && s.chunk) try { s.chunk(chunk); } catch (e) { report(e); } };
   global.__streamEnd = (id, ok, err) => { const s = _mapGet(streamWaiting, id); if (!s) return; _mapDelete(streamWaiting, id); if (s.end) try { s.end(ok, err); } catch (e) { report(e); } };
   const wsWaiting = new Map();
@@ -553,7 +553,7 @@
       let full; try { full = new URL(src, location.href).href; } catch (e) { setTimeout(() => s.dispatchEvent(new Event("error")), 0); continue; }
       const ran = code => { let ok = false; try { if (code) { exec(code + "\n//# sourceURL=" + src); ok = true; } } catch (e) { report(e); } s.dispatchEvent(new Event(ok ? "load" : "error")); };
       if (full.startsWith("blob:") || !/^https?:/.test(full)) setTimeout(() => { let code = ""; try { code = full.startsWith("blob:") ? __blobText(full) : call(OP.GET, 0, 0, full); } catch (e) { report(e); } ran(code); }, 0);
-      else netStart(0, "GET\u0001" + full, "\u0002", r => { const p = r.split("\u0001"); ran(+p[0] >= 200 && +p[0] < 300 ? p.slice(3).join("\u0001") : ""); });
+      else sendRequest(128, "GET", full, [], "", { __proto__: null, mode: "no-cors", done: p => ran(p && p.status >= 200 && p.status < 300 ? p.body : "") });
     }
   };
   const ceDisconnected = list => { for (const e of list) if (e._upgraded && e[FV_CE_CONN]) { e[FV_CE_CONN] = false; if (e.disconnectedCallback) try { e.disconnectedCallback(); } catch (x) { report(x); } } };
@@ -5878,7 +5878,7 @@
     get doctype() { return wrap(+call(OP.DOCTYPE, this._id)); }
     get title() { const t = this.querySelector("title"); return t ? t.textContent.trim() : ""; } set title(v) { const t = this.querySelector("title"); if (t) t.textContent = v; else if (this.head) { const el = this.createElement("title"); el.textContent = v; this.head.appendChild(el); } }
     get readyState() { return global.__readyState || "loading"; }
-    get cookie() { return String(call(63, 0, 0, "")); } set cookie(v) { call(64, 0, 0, String(v)); }
+    get cookie() { return netHost(63, 0, 0, "", ""); } set cookie(v) { cookieNotify(netHost(64, 0, 0, _usv(v), "")); }
     get referrer() { return this === document ? docReferrer : ""; } get characterSet() { return encodingOf(call(OP.CHARSET, this._id)); } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { if (this._ct) return this._ct; if (!this._xml) return "text/html"; /* a parsed XML document: its type by its root, as servers label them */ const r = this.documentElement, u = r && r.namespaceURI; return u === NS_HTML ? "application/xhtml+xml" : u === NS_SVG ? "image/svg+xml" : "application/xml"; } get compatMode() { return call(94, this._id) === "1" ? "BackCompat" : "CSS1Compat"; } get scrollingElement() { return this === document ? pageScroller() : null; } get hidden() { return docHidden; } get visibilityState() { return docHidden ? "hidden" : "visible"; } get defaultView() { return this === document ? window : this._frame ? this._frame.contentWindow : null; } get implementation() { if (!this._impl) { this._impl = Object.create(DOMImplementation.prototype); this._impl._doc = this; } return this._impl; } get location() { return this === document ? location : null; } set location(v) { location.href = v; } get styleSheets() { return [...this.querySelectorAll("style,link[rel=stylesheet]")].filter(e => e.localName !== "style" || !e.hasAttribute("type") || /^\s*(text\/css)?\s*$/i.test(e.getAttribute("type"))).map(e => e.sheet).filter(Boolean); } get scripts() { return this._coll("script"); } get images() { return this._coll("img"); } get links() { return this._coll("a[href],area[href]"); } get forms() { return this._coll("form"); } get embeds() { return this._coll("embed"); } get plugins() { return this._coll("embed"); } get anchors() { return this._coll("a[name]"); }
     // (live, and reached by an element's id or name too: document.forms.search)
     _coll(sel) { const self = this; return listProxy(() => [...self.querySelectorAll(sel)]); } get fonts() { return fontSet1(); }
@@ -6554,14 +6554,21 @@
       if (touchProtos) touchProtos(phone);
     };
     global.__fvTabWidth = w => { fvTabW = w; phoneKeys(); }; }
-  // notifications: there is no one to show them to, so they are denied, as a browser whose user said no (pages then
-  // stop asking)
+  // Notification and PushManager query the same host permission on every
+  // access, including after a site setting changes in an existing worker.
+  const notificationPermission = (host, origin = "") => {
+    try {
+      const value = host(129, 2, 0, "notifications", origin);
+      if (value === "granted" || value === "default") return value;
+    } catch (_) {}
+    return "denied";
+  };
   if (!global.Notification) {
     let _notifReady = false;
     const ensureNotif = () => {
       if (_notifReady) return;
       _notifReady = true;
-      class Notification extends EventTarget { constructor(title, o) { super(); if (arguments.length === 0) throw new TypeError("1 argument required"); this.title = String(title); o = o || {}; this.body = o.body || ""; this.tag = o.tag || ""; this.icon = o.icon || ""; this.data = o.data === undefined ? null : o.data; this.onclick = this.onshow = this.onerror = this.onclose = null; setTimeout(() => { const e = new Event("error"); this.dispatchEvent(e); if (this.onerror) this.onerror(e); }, 0); } close() {} static get permission() { const h = raw(129, 2, 0, "notifications", ""); return (h === "granted" || h === "denied" || h === "default") ? h : "denied"; } static get maxActions() { return 0; } static requestPermission(cb) { const p = Notification.permission === "granted" ? "granted" : "denied"; if (typeof cb === "function") setTimeout(() => cb(p), 0); return Promise.resolve(p); } }
+      class Notification extends EventTarget { constructor(title, o) { super(); if (arguments.length === 0) throw new TypeError("1 argument required"); this.title = String(title); o = o || {}; this.body = o.body || ""; this.tag = o.tag || ""; this.icon = o.icon || ""; this.data = o.data === undefined ? null : o.data; this.onclick = this.onshow = this.onerror = this.onclose = null; setTimeout(() => { const e = new Event("error"); this.dispatchEvent(e); if (this.onerror) this.onerror(e); }, 0); } close() {} static get permission() { return notificationPermission(netHost); } static get maxActions() { return 0; } static requestPermission(cb) { const p = Notification.permission === "granted" ? "granted" : "denied"; if (typeof cb === "function") setTimeout(() => cb(p), 0); return Promise.resolve(p); } }
       defGlobal("Notification", Notification);
     };
     lazyGlobal(["Notification"], ensureNotif);
@@ -10265,7 +10272,8 @@
   let timerNest = 0;
   let _fvWorkerClosing = false;
   const _internalTasks = [];
-  const _queueInternalTask = fn => { _internalTasks.push(fn); };
+  const _taskShift = _callBind(Array.prototype.shift);
+  const _queueInternalTask = fn => { _arrAppend(_internalTasks, fn); };
   global.setTimeout = (f, ms, ...a) => {
     if (_fvWorkerClosing) return 0;
     const id = nextTimer++;
@@ -10340,7 +10348,7 @@
       if (ran > 0 && (ran >= 4000 || Date.now() - wallStart > wallLimit)) break;
       if (_internalTasks.length > 0) {
         ran++;
-        const fn = _internalTasks.shift();
+        const fn = _taskShift(_internalTasks);
         if (fvTask) fvTask();
         try { fn(); } catch (e) { report(e); }
         if (typeof __fvDrain === "function") __fvDrain();
@@ -10376,14 +10384,14 @@
   let theLocation = null;
   Object.defineProperty(global, "location", { configurable: true, enumerable: true, get() { return theLocation; }, set(v) { theLocation.href = v; } });
   Object.defineProperty(global, "origin", { configurable: true, enumerable: true, get() { return theLocation ? theLocation.origin : "null"; } });
-  Object.defineProperty(global, "isSecureContext", {
-    configurable: true, enumerable: true,
-    get() {
-      if (!theLocation) return false;
-      const p = String(theLocation.protocol || ""), h = String(theLocation.hostname || "");
-      return p === "https:" || p === "wss:" || p === "file:" || h === "localhost" || h.endsWith(".localhost") || h === "127.0.0.1" || h === "[::1]";
-    }
-  });
+  const _strEndsWith = _callBind(String.prototype.endsWith);
+  let secureWindow = false;
+  const secureLocation = loc => {
+    const p = loc.protocol, h = loc.hostname || "";
+    return p === "https:" || p === "wss:" || p === "file:" || h === "localhost" ||
+      _strEndsWith(h, ".localhost") || h === "127.0.0.1" || h === "[::1]";
+  };
+  Object.defineProperty(global, "isSecureContext", { configurable: true, enumerable: true, get: () => secureWindow });
   let docReferrer = "";
   global.__setReferrer = r => { docReferrer = String(r || ""); };
   const OrigSharedArrayBuffer = typeof global.SharedArrayBuffer === "function" ? global.SharedArrayBuffer : undefined;
@@ -10829,11 +10837,180 @@
     global.dispatchEvent(new global.HashChangeEvent("hashchange", { oldURL: oldUrl, newURL: newUrl }));
   };
 
+  // CookieStore and document.cookie share the host jar. Only cookie
+  // records and changes visible to the current document reach this realm.
+  const installCookieStore = (global, netHost, EventTarget, Event, DOMException, defGlobals, _queueInternalTask) => {
+    const _callBind = fn => Function.prototype.call.bind(fn);
+    const _defineProperty = Object.defineProperty, _NativeTypeError = TypeError, _toString = String;
+    const _strCharCodeAt = _callBind(String.prototype.charCodeAt), _strIndexOf = _callBind(String.prototype.indexOf);
+    const _strTrim = _callBind(String.prototype.trim), _strStartsWith = _callBind(String.prototype.startsWith);
+    const _strToWellFormed = String.prototype.toWellFormed ? _callBind(String.prototype.toWellFormed) : null;
+    const _usv = v => { v = _toString(v); return _strToWellFormed ? _strToWellFormed(v) : v; };
+    const _arrAppend = (a, v) => _defineProperty(a, a.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
+    const cookieParse = JSON.parse, cookieFreeze = Object.freeze;
+    const CookieDate = Date, cookieDateString = _callBind(Date.prototype.toUTCString);
+    const cookieFinite = Number.isFinite, cookieTrunc = Math.trunc;
+    const cookieDispatch = _callBind(EventTarget.prototype.dispatchEvent);
+    const cookieToken = {};
+    let windowCookies = null;
+    const cookieError = () => { throw new _NativeTypeError("Invalid CookieStore arguments"); };
+    const cookieResult = result => {
+      if (result === "TypeError") cookieError();
+      if (result === "SecurityError") throw new DOMException("Cookies unavailable", "SecurityError");
+      return result;
+    };
+    const cookieList = items => {
+      const out = [];
+      if (items !== undefined) for (const item of items) _arrAppend(out, { ...item });
+      return cookieFreeze(out);
+    };
+    class CookieChangeEvent extends Event {
+      constructor(type, init = undefined, token = undefined) {
+        if (!arguments.length) throw new _NativeTypeError("Event type required");
+        super(type, init);
+        // Keep fresh host arrays away from a page-provided iterator.
+        const internal = token === cookieToken;
+        _defineProperty(this, "changed", { __proto__: null, enumerable: true,
+          value: internal ? cookieFreeze(init.changed) : cookieList(init?.changed) });
+        _defineProperty(this, "deleted", { __proto__: null, enumerable: true,
+          value: internal ? cookieFreeze(init.deleted) : cookieList(init?.deleted) });
+      }
+    }
+    let pending = null;
+    const cookieNotify = receipt => {
+      if (!receipt || !windowCookies) return;
+      const delta = cookieParse(receipt);
+      if (!pending) {
+        const store = windowCookies, batch = pending = { changed: [], deleted: [] };
+        _queueInternalTask(() => {
+          if (pending !== batch || store !== windowCookies) return;
+          pending = null; // Listener writes schedule their own later task.
+          cookieDispatch(store, new CookieChangeEvent("change", batch, cookieToken));
+        });
+      }
+      for (let i = 0; i < delta.changed.length; i++) _arrAppend(pending.changed, delta.changed[i]);
+      for (let i = 0; i < delta.deleted.length; i++) _arrAppend(pending.deleted, delta.deleted[i]);
+    };
+    const cookieRead = (store, first, query) => {
+      if (!windowCookies || store !== windowCookies) throw new _NativeTypeError("Illegal invocation");
+      const dictionary = typeof query === "object" || typeof query === "function";
+      const name = dictionary ? query?.name : query;
+      const url = dictionary ? query?.url : undefined;
+      const flags = (name !== undefined ? 1 : 0) | (url !== undefined ? 2 : 0);
+      if (!flags && first) cookieError();
+      const result = netHost(63, first ? 1 : 2, flags,
+        name === undefined ? "" : _usv(name), url === undefined ? "" : _usv(url));
+      const cookies = cookieParse(cookieResult(result));
+      return first ? (cookies.length ? cookies[0] : null) : cookies;
+    };
+    // Validate each bounded USVString before assembling one Set-Cookie line.
+    // The jar ignores overlong attributes, which would change a cookie's scope.
+    const cookieString = (value, limit) => {
+      const s = _toString(value);
+      if (s.length > limit) cookieError();
+      return _strToWellFormed ? _strToWellFormed(s) : s;
+    };
+    const cookieBytes = (s, limit) => {
+      if (s.length > limit) cookieError();
+      let bytes = 0;
+      for (let i = 0; i < s.length; i++) {
+        const c = _strCharCodeAt(s, i);
+        if ((c < 32 && c !== 9) || c === 127 || c === 59) cookieError();
+        if (c >= 0xd800 && c <= 0xdbff) { bytes += 4; i++; }
+        else bytes += c < 128 ? 1 : c < 2048 ? 2 : 3;
+      }
+      if (bytes > limit) cookieError();
+      return bytes;
+    };
+    const cookieLifetime = (expires, maxAge) => {
+      if (expires != null) {
+        const ms = +expires;
+        if (maxAge != null || !cookieFinite(ms)) cookieError();
+        if (ms <= 0) return "; Max-Age=0";
+        const text = cookieDateString(new CookieDate(ms));
+        if (text === "Invalid Date") cookieError();
+        return "; Expires=" + text;
+      }
+      if (maxAge == null) return "";
+      const seconds = cookieTrunc(+maxAge);
+      if (!cookieFinite(seconds)) cookieError();
+      return "; Max-Age=" + (seconds <= 0 ? 0 : seconds > 34560000 ? 34560000 : seconds);
+    };
+    const cookieWrite = (store, options, remove) => {
+      if (!windowCookies || store !== windowCookies) throw new _NativeTypeError("Illegal invocation");
+      if (options == null) cookieError();
+      const { name: key, domain: d, path: p, partitioned } = options;
+      const v = remove ? "" : options.value;
+      if (key === undefined || v === undefined) cookieError();
+      const name = cookieString(key, 4096), value = remove && !name ? "x" : cookieString(v, 4096);
+      cookieBytes(value, 4096 - cookieBytes(name, 4096));
+      if (_strIndexOf(name, "=") >= 0 || (!name && (!value || _strIndexOf(value, "=") >= 0))) cookieError();
+      const domain = d == null ? null : cookieString(d, 1024);
+      const path = p === undefined ? "/" : cookieString(p, 1024);
+      if (domain !== null) {
+        cookieBytes(domain, 1024);
+        if (!domain || _strStartsWith(domain, ".") || _strTrim(domain) !== domain) cookieError();
+      }
+      cookieBytes(path, 1024);
+      if (path && (!_strStartsWith(path, "/") || _strTrim(path) !== path)) cookieError();
+      const ss = remove ? undefined : options.sameSite;
+      const sameSite = ss === undefined ? "strict" : cookieString(ss, 6);
+      if (sameSite !== "strict" && sameSite !== "lax" && sameSite !== "none") cookieError();
+      const lifetime = remove ? "; Max-Age=0" : cookieLifetime(options.expires, options.maxAge);
+      // Secure is unconditional. Prefix, host, public suffix and HttpOnly
+      // checks run in the jar with the actual document URL.
+      const line = name + "=" + value + "; Secure; SameSite=" + sameSite +
+        (domain === null ? "" : "; Domain=" + domain) + (path ? "; Path=" + path : "") +
+        (partitioned ? "; Partitioned" : "") + lifetime;
+      cookieNotify(cookieResult(netHost(64, 1, 0, line, "")));
+    };
+    class CookieStore extends EventTarget {
+      constructor(token = undefined) {
+        super();
+        if (token !== cookieToken) throw new _NativeTypeError("Illegal constructor");
+        this.onchange = null;
+      }
+      async get(query) { return cookieRead(this, true, query); }
+      async getAll(query = undefined) { return cookieRead(this, false, query); }
+      async set(name, value = undefined) {
+        cookieWrite(this, arguments.length > 1 ? { __proto__: null, name, value } : name, false);
+      }
+      async delete(query) {
+        const options = typeof query === "object" || typeof query === "function" ? query : { __proto__: null, name: query };
+        cookieWrite(this, options, true);
+      }
+    }
+    const exposeCookieStore = secure => {
+      if (secure && !windowCookies) {
+        windowCookies = new CookieStore(cookieToken);
+        defGlobals({ CookieStore, CookieChangeEvent });
+        _defineProperty(global, "cookieStore", { __proto__: null, configurable: true, enumerable: true, get: () => windowCookies });
+      } else if (!secure && windowCookies) {
+        windowCookies = pending = null;
+        delete global.cookieStore;
+        delete global.CookieStore;
+        delete global.CookieChangeEvent;
+      }
+    };
+    return { cookieNotify, exposeCookieStore };
+  };
+  const { cookieNotify, exposeCookieStore } = installCookieStore(global, netHost, EventTarget, Event, DOMException, defGlobals, _queueInternalTask);
+  // XHR replies normally start with a numeric status. A leading object is
+  // the optional, host-filtered change list, outside the response headers.
+  const cookieAnswer = reply => {
+    if (_strCharCodeAt(reply, 0) !== 123) return reply;
+    const end = _strIndexOf(reply, "\u0001");
+    cookieNotify(_strSlice(reply, 0, end));
+    return _strSlice(reply, end + 1);
+  };
+
   global.__setUrl = u => {
     const p = _parseUrl(u);
     _pageHref = p ? p.href : "about:blank";
     _pageOrigin = p ? p.origin : "null";
     theLocation = new Location(u);
+    secureWindow = secureLocation(theLocation);
+    exposeCookieStore(secureWindow && !_fvIsWorker);
     theNavigation._initUrl(theLocation.href);
   };
   class History {
@@ -11023,9 +11200,56 @@
     lazyGlobal(["chrome"], ensureChrome, true);
   }
 
+  // Compile the same registration methods in each realm so promises,
+  // exceptions and arrays have the caller's own platform prototypes.
+  const installPush = (scope, DOMException, permission) => {
+    const define = Object.defineProperty, NativeTypeError = TypeError;
+    const encodings = Object.freeze(["aes128gcm"]), token = {};
+    class PushManager {
+      constructor(key = undefined) {
+        if (key !== token) throw new NativeTypeError("Illegal constructor");
+      }
+      static get supportedContentEncodings() { return encodings; }
+      #state() {
+        const state = permission();
+        return state === "default" ? "prompt" : state;
+      }
+      async permissionState() { return this.#state(); }
+      #subscription = null;
+      async getSubscription() { return this.#subscription; }
+      async subscribe() {
+        if (this.#state() !== "granted") throw new DOMException("Permission denied", "NotAllowedError");
+        throw new DOMException("Push service unavailable", "AbortError");
+      }
+    }
+    // No subscription can exist without a push service.
+    class PushSubscription {
+      constructor() { throw new NativeTypeError("Illegal constructor"); }
+      get endpoint() { throw new NativeTypeError("Illegal invocation"); }
+      get expirationTime() { throw new NativeTypeError("Illegal invocation"); }
+      get options() { throw new NativeTypeError("Illegal invocation"); }
+      getKey(name) { throw new NativeTypeError("Illegal invocation"); }
+      async unsubscribe() { throw new NativeTypeError("Illegal invocation"); }
+      toJSON() { throw new NativeTypeError("Illegal invocation"); }
+    }
+    for (const C of [PushManager, PushSubscription]) {
+      define(scope, C.name, { value: C, configurable: true, writable: true });
+      define(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    }
+    return registration => {
+      define(registration, "pushManager", { __proto__: null, enumerable: true, configurable: true, value: new PushManager(token) });
+      registration.showNotification = async title => {
+        if (permission() !== "granted") throw new NativeTypeError("Notification permission denied");
+      };
+      registration.getNotifications = async () => [];
+      return registration;
+    };
+  };
+  const registrationNotifications = installPush(global, DOMException, () => notificationPermission(netHost));
+
   // Compiled in the service worker's V8 context. Only serialized data crosses
   // the boundary. Native hooks and the dispatch table stay in lexical scope.
-  const startServiceWorker = (self, config, installPlatform) => {
+  const startServiceWorker = (self, config, installPush, notificationPermission, installCookieStore, installPlatform) => {
     "use strict";
     const { __fv: raw, __fvScript: runScript, __fvMonotonicNowMs: now } = self;
     const { scriptURL, scope, origin, pageUrl, type, updateViaCache, imports } = config;
@@ -11311,7 +11535,8 @@
     });
     self.fetch = async (input, init) => {
       const req = new Request(input, init);
-      const data = { url: req.url, method: req.method, headers: [...req.headers] };
+      const data = { url: req.url, method: req.method, headers: [...req.headers],
+        credentials: req.credentials, mode: req.mode, redirect: req.redirect };
       const body = req._body;
       if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) data.bodyB64 = u8ToB64(viewBytes(body));
       else if (body instanceof Blob) data.bodyB64 = u8ToB64(body._bytes());
@@ -11340,7 +11565,19 @@
     });
     registration.update = () => ask("update").then(() => registration);
     registration.unregister = () => ask("unregister");
-    readOnly(self, "registration", registration);
+    const permission = () => notificationPermission(op, origin);
+    class Notification extends EventTarget {
+      constructor() { throw new NativeTypeError("Use registration.showNotification() in a service worker"); }
+      static get permission() { return permission(); }
+      static get maxActions() { return 0; }
+    }
+    defineProperty(self, "Notification", { value: Notification, writable: true, configurable: true });
+    const attach = installPush(self, DOMException, permission);
+    readOnly(self, "registration", attach(registration));
+    if (secure) {
+      const enqueue = self.setTimeout;
+      installCookieStore(self, op, EventTarget, Event, DOMException, api => Object.assign(self, api), fn => enqueue(fn, 0)).exposeCookieStore(true);
+    }
 
     return (action, payload) => {
       importDeadline = 0;
@@ -11405,7 +11642,7 @@
     // supplied by page script. Compile them with this world's host functions.
     if (!swPlatformSource) {
       const src = swSource;
-      swPlatformSource = `globalThis.__fvBoot = config => (${src(startServiceWorker)})(globalThis, config,
+      swPlatformSource = `globalThis.__fvBoot = config => (${src(startServiceWorker)})(globalThis, config, ${src(installPush)}, ${src(notificationPermission)}, ${src(installCookieStore)},
         (self, op, EventTarget, report, {origin: SW_ORIG, scriptURL: SW_URL}) => {
         const call = op, OP = { GET: 24 }, abortKey = Symbol("abort"), global = self;
         const storage = (idbDelay, clearTimeout) => {
@@ -11463,6 +11700,9 @@
         "      const o = init || {};\n" +
         "      this.url = _resolveUrl(input instanceof Request ? input.url : input);\n" +
         "      this.signal = o.signal || input?.signal || new AbortController().signal;\n" +
+        "      this.credentials = o.credentials || input?.credentials || 'same-origin';\n" +
+        "      this.mode = o.mode || input?.mode || 'cors';\n" +
+        "      this.redirect = o.redirect || input?.redirect || 'follow';\n" +
         "      this.method = String(o.method || (input && input.method) || 'GET').toUpperCase();\n" +
         "      this.headers = new Headers(o.headers || (input && input.headers) || {});\n" +
         "      this._body = o.body !== undefined ? o.body : (input && input._body !== undefined ? input._body : null);\n" +
@@ -11638,7 +11878,7 @@
       const ctrl = new AbortController();
       entry.fetches.set(id, ctrl);
       try {
-        const resp = await global.fetch(rq.url, { method: rq.method, headers: rq.headers,
+        const resp = await global.fetch(rq.url, { method: rq.method, headers: rq.headers, credentials: rq.credentials, mode: rq.mode, redirect: rq.redirect,
           body: typeof rq.bodyB64 === "string" ? b64ToU8(rq.bodyB64) : rq.body ?? undefined,
           signal: ctrl.signal, _bypassSW: true });
         const bytes = new Uint8Array(await resp.arrayBuffer());
@@ -11729,7 +11969,7 @@
       w.state = state;
       w.dispatchEvent(new Event("statechange"));
     };
-    const makeRegObj = scope => Object.assign(new EventTarget(), {
+    const makeRegObj = scope => registrationNotifications(Object.assign(new EventTarget(), {
       scope,
       active: null,
       installing: null,
@@ -11752,14 +11992,7 @@
         dispose(entry);
         return true;
       },
-      showNotification: () => Promise.resolve(),
-      getNotifications: () => Promise.resolve([]),
-      pushManager: {
-        subscribe: () => Promise.reject(new DOMException("no push", "NotAllowedError")),
-        getSubscription: () => Promise.resolve(null),
-        permissionState: () => Promise.resolve("denied"),
-      },
-    });
+    }));
     const container = Object.assign(new EventTarget(), {
       controller: null,
       oncontrollerchange: null,
@@ -11928,7 +12161,7 @@
         }
       } catch (_) {}
     };
-    _swInterceptFetch = (url, method, headersList, body, binary) => {
+    _swInterceptFetch = (url, method, headersList, body, binary, credentials, mode, redirect) => {
       restorePersisted();
       let best = null, bestLen = -1;
       for (const [scope, entry] of regs) {
@@ -11945,7 +12178,7 @@
         if (!best.hasFetch || best.closed) return null;
       }
       // bodyOut has already packed binary bodies as one Latin-1 character per byte.
-      const request = { url, method, headers: headersList };
+      const request = { url, method, headers: headersList, credentials, mode, redirect };
       if (binary) request.bodyB64 = swBtoa(body);
       else request.body = body;
       const response = dispatch(best, "fetch", request);
@@ -12113,6 +12346,8 @@
   let _fvIsSharedWorker = false;
   global.__becomeWorker = (parent, url, own, code, isClassic, isShared, wname) => {
     _fvIsWorker = true;
+    exposeCookieStore(false);
+    delete global.Notification.requestPermission;
     _fvIsSharedWorker = !!isShared;
     workerParent = parent; workerOwn = own;
     try { Object.defineProperty(global, "document", { value: undefined, writable: true, configurable: true }); } catch (e) {}
@@ -13784,7 +14019,7 @@
       this.method = String(init.method || (from && from.method) || "GET").toUpperCase();
       this.headers = new Headers(init.headers || (from && from.headers) || {});
       this.mode = init.mode || (from && from.mode) || "cors"; this.credentials = init.credentials || (from && from.credentials) || "same-origin";
-      this.cache = init.cache || "default"; this.redirect = init.redirect || "follow"; this.referrer = init.referrer === undefined ? "about:client" : init.referrer;
+      this.cache = init.cache || "default"; this.redirect = init.redirect || (from && from.redirect) || "follow"; this.referrer = init.referrer === undefined ? "about:client" : init.referrer;
       this.referrerPolicy = init.referrerPolicy || ""; this.integrity = init.integrity || ""; this.keepalive = !!init.keepalive;
       this._signal = init.signal || (from && from.signal) || new AbortController().signal; this.destination = ""; this.priority = init.priority || "auto";
       const body = init.body !== undefined ? init.body : from ? from._body : null;
@@ -13981,20 +14216,79 @@
     _arrSort(out);
     return out;
   };
-  // a request to another origin, sent once its preflight (when it needs one) allows it; cb gets its answer, or a
-  // network error (status 0) when the server does not allow it (at once when sync)
-  const corsSend = (flags, method, url, lines, body, creds, cb, sync) => {
-    const fail = "0\u0001\u0001\u0001";
+  const redirectBodyHeaders = new _NativeSet([
+    "content-type", "content-language", "content-encoding", "content-location", "content-length",
+  ]);
+  const redirectHeaders = (lines, dropBody, newOrigin) => {
+    const forwarded = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const key = _strToLowerCase(_strTrim(_strSlice(line, 0, _strIndexOf(line, ":"))));
+      if (newOrigin && (key === "authorization" || key === "proxy-authorization")) continue;
+      if (dropBody && _setHas(redirectBodyHeaders, key)) continue;
+      _arrAppend(forwarded, line);
+    }
+    return forwarded;
+  };
+  // The host returns one HTTP response at a time and commits Set-Cookie
+  // before this callback. Each hop gets a new credential decision and a
+  // fresh Cookie header. Never forward the previous hop's wire headers.
+  const sendRequest = (flags, method, url, lines, body, opts, hops = 0, tainted = false) => {
+    const { mode, redirect, sync, done, stream, cancelled } = opts;
+    // Once a redirect crosses origins, returning to the original origin
+    // must not restore same-origin credentials on that request.
+    const cross = tainted || crossOrigin(url), creds = (flags & 128) !== 0;
+    const cors = cross && mode !== "no-cors";
+    if (cross && mode === "same-origin") return done(null);
     const send = (f, m, ls, b, then) => {
-      const payload = _joinArr(ls, "\n") + "\u0002" + b;
-      if (sync) then(call(62, f, 0, m + "\u0001" + url, payload));
-      else netStart(f, m + "\u0001" + url, payload, then);
+      const line = m + "\u0001" + url, payload = _joinArr(ls, "\n") + "\u0002" + b;
+      if (sync) then(cookieAnswer(netHost(62, f, 0, line, payload)));
+      else netStart(f, line, payload, then);
     };
-    const go = () => send(flags | 8 | (creds ? 0 : 4), method, lines, body, r => {
-      const p = _splitNetReply(r);
-      if (!p || !p.status || !corsOk(p.headers, creds)) return cb(fail);
-      cb(_toString(p.status) + "\u0001" + corsExposed(p.headers, creds) + "\u0001" + p.url + "\u0001" + p.body);
-    });
+    const accept = (status, headers, fin, stop, deliver) => {
+      if (cancelled && cancelled()) { stop(); return; }
+      const foreign = cross || crossOrigin(fin);
+      const checkCors = foreign && mode !== "no-cors";
+      if (!status || (foreign && mode === "same-origin") || (checkCors && !corsOk(headers, creds))) {
+        stop(); return done(null);
+      }
+      // Worker import revalidation (64) checks each hop in its own realm.
+      if (!(flags & 64) && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)) {
+        const location = _mapGet(corsHeaderMap(headers), "location");
+        if (location !== undefined) {
+          stop();
+          if (redirect === "manual") return done(null, "opaqueredirect");
+          if (redirect === "error" || hops >= 8) return done(null);
+          // Parse relative to the actual response URL. The serialized origin
+          // prefix also excludes URLs containing a username or password.
+          const next = _parseUrl(location, fin), prev = _parseUrl(fin);
+          if (!prev || !next || (next.protocol !== "http:" && next.protocol !== "https:") ||
+              !_strStartsWith(next.href, next.origin + "/")) return done(null);
+          const get = ((status === 301 || status === 302) && method === "POST") ||
+            (status === 303 && method !== "GET" && method !== "HEAD");
+          const forwarded = redirectHeaders(lines, get, prev.origin !== next.origin);
+          return sendRequest(flags, get ? "GET" : method, next.href, forwarded, get ? "" : body, opts, hops + 1, foreign);
+        }
+      }
+      deliver(checkCors ? corsExposed(headers, creds) : headers, checkCors ? "cors" : foreign ? "opaque" : "basic",
+        hops > 0 || _stripHash(fin) !== _stripHash(url));
+    };
+    const go = () => {
+      if (cancelled && cancelled()) return;
+      const f = flags | (cors ? 8 : 0) | (cross && !creds ? 4 : 0);
+      if (stream && !(cross && !cors) && !_strStartsWith(url, "chrome-extension://")) {
+        return stream(f, method + "\u0001" + url, _joinArr(lines, "\n") + "\u0002" + body, accept);
+      }
+      send(f, method, lines, body, r => {
+        const p = _splitNetReply(r);
+        if (!p) return done(null);
+        accept(p.status, p.headers, p.url || url, () => {}, (headers, type, redirected) => {
+          p.headers = headers;
+          done(p, type, redirected);
+        });
+      });
+    };
+    if (!cors) return go();
     const unsafe = _corsUnsafeHeaders(lines);
     const simple = _isSimpleMethod(method);
     if (simple && !unsafe.length) return go();
@@ -14004,14 +14298,14 @@
     send(8 | 4 | (flags & 16), "OPTIONS", pre, "", r => {
       const p = _splitNetReply(r);
       const st = p ? p.status : 0;
-      if (!(st >= 200 && st < 300) || !corsOk(p.headers, creds)) return cb(fail);
+      if (!(st >= 200 && st < 300) || !corsOk(p.headers, creds)) return done(null);
       const h = corsHeaderMap(p.headers);
       const ms = _corsCsvSet(_mapGet(h, "access-control-allow-methods"), false);
       const hs = _corsCsvSet(_mapGet(h, "access-control-allow-headers"), true);
-      if (!simple && !_setHas(ms, method) && !(_setHas(ms, "*") && !creds)) return cb(fail);
+      if (!simple && !_setHas(ms, method) && !(_setHas(ms, "*") && !creds)) return done(null);
       for (let i = 0; i < unsafe.length; i++) {
         const n = unsafe[i];
-        if (!_setHas(hs, n) && !(_setHas(hs, "*") && !creds && n !== "authorization")) return cb(fail);
+        if (!_setHas(hs, n) && !(_setHas(hs, "*") && !creds && n !== "authorization")) return done(null);
       }
       go();
     });
@@ -14033,14 +14327,18 @@
     const method = _strToUpperCase(_toString(o.method || (req && req.method) || "GET"));
     const hs = new Headers(o.headers || (req && req.headers) || {});
     const lines = []; _mapForEach(hs._m, (v, k) => { if (!forbiddenHeader(k)) _arrAppend(lines, k + ": " + v); });
+    const mode = o.mode || (req && req.mode) || "cors";
+    const cred = o.credentials || (req && req.credentials) || "same-origin";
+    const redirect = o.redirect || (req && req.redirect) || "follow";
     const given = o.body !== undefined ? o.body : req && req._body;
     requestLines(lines, method, given);
     const [body, bin] = bodyOut(given);
     if (!(o && o._bypassSW) && (_strStartsWith(url, "http://") || _strStartsWith(url, "https://"))) {
       if (!theSW) { try { theSW = makeSW(); } catch (_) {} }
       if (_swInterceptFetch) {
-        const hdrPairs = []; _mapForEach(hs._m, (v, k) => _arrAppend(hdrPairs, [k, v]));
-        const swHit = _swInterceptFetch(url, method, hdrPairs, given == null ? null : body, bin);
+        const hdrPairs = [];
+        _mapForEach(hs._m, (v, k) => { if (!forbiddenHeader(k)) _arrAppend(hdrPairs, [k, v]); });
+        const swHit = _swInterceptFetch(url, method, hdrPairs, given == null ? null : body, bin, cred, mode, redirect);
         if (swHit) { swHit.then(res, rej); return; }
       }
     }
@@ -14103,92 +14401,44 @@
       }
       return [h, statusText];
     };
-    const redirectMode = (o && o.redirect) || (req && req.redirect) || "follow";
-    const answer = r => {
-      const p = _splitNetReply(r);
-      const status = p ? p.status : 0;
-      if (!status) { rej(new _NativeTypeError("Failed to fetch")); return; }
-      const [h, statusText] = parseHeaders(p.headers);
-      const type = parsedUrl.origin === _pageOrigin ? "basic" : "cors";
-      const redirected = _stripHash(p.url) !== _stripHash(url);
-      if (redirected && redirectMode === "error") { rej(new _NativeTypeError("Failed to fetch: redirected")); return; }
-      if (redirected && redirectMode === "manual") { res(new Response(null, { status: 0, statusText: "", headers: {}, url: "", _type: "opaqueredirect" })); return; }
-      res(new Response(null, { status, statusText, headers: h, url: p.url, _raw: p.body, _type: type, _redirected: redirected }));
-    };
-    const cross = crossOrigin(url), mode = o.mode || (req && req.mode) || "cors", cred = o.credentials || (req && req.credentials) || "same-origin";
-    const ka = (o.keepalive || (req && req.keepalive) ? 16 : 0) | (o._sse ? 32 : 0) | (o === swImportOptions ? 64 : 0);
-    if (cross && mode === "same-origin") { rej(new _NativeTypeError("Failed to fetch: another origin in same-origin mode")); return; }
-    if (cross && mode === "no-cors") {
-      if (!_isSimpleMethod(method)) { rej(new _NativeTypeError("Failed to fetch: no-cors is for GET, HEAD and POST")); return; }
-      netStart((bin ? 1 : 0) | 2 | ka | (cred === "include" ? 0 : 4), method + "\u0001" + url, _joinArr(lines, "\n") + "\u0002" + body, r => {
-        const p = _splitNetReply(r);
-        if (!p || !p.status) rej(new _NativeTypeError("Failed to fetch"));
-        else res(new Response(null, { status: 0, statusText: "", headers: {}, url: "", _type: "opaque" }));
-      });
-      return;
+    const flags = (bin ? 1 : 0) | 2 | (cred === "omit" ? 4 : cred === "include" ? 128 : 0) |
+      (o.keepalive || (req && req.keepalive) ? 16 : 0) | (o._sse ? 32 : 0) | (o === swImportOptions ? 64 : 0);
+    if (mode === "no-cors" && !_isSimpleMethod(method)) {
+      rej(new _NativeTypeError("Failed to fetch: no-cors is for GET, HEAD and POST")); return;
     }
-    const startStream = (flags, isCors, withCreds) => {
-      const id = +raw(119, flags, workerOwn > 0 ? -workerOwn : 0, method + "\u0001" + url, _joinArr(lines, "\n") + "\u0002" + body);
+    const answer = (p, type, redirected) => {
+      if (type === "opaque" || type === "opaqueredirect") {
+        res(new Response(null, { status: 0, statusText: "", headers: {}, url: "", _type: type })); return;
+      }
+      if (!p) { rej(new _NativeTypeError("Failed to fetch")); return; }
+      const [h, statusText] = parseHeaders(p.headers);
+      res(new Response(null, { status: p.status, statusText, headers: h, url: p.url, _raw: p.body, _type: type, _redirected: redirected }));
+    };
+    const startStream = (f, line, payload, accept) => {
+      const id = +netHost(119, f, workerOwn > 0 ? -workerOwn : 0, line, payload);
       if (!(id > 0)) { setTimeout(() => rej(new _NativeTypeError("Failed to fetch")), 0); return; }
       let ctrl = null, headDone = false, aborted = false;
-      abortHook = reason => {
+      const stop = abortHook = reason => {
         if (aborted) return;
         aborted = true;
         _mapDelete(streamWaiting, id);
-        try { raw(119, id, 1, "", ""); } catch (e) {}
+        try { netHost(119, id, 1, "", ""); } catch (e) {}
         if (ctrl) try { ctrl.error(reason); } catch (e) {}
       };
       _mapSet(streamWaiting, id, {
         head(status, rawH, finalUrl) {
           if (aborted || headDone) return;
           headDone = true;
-          if (!status) {
-            _mapDelete(streamWaiting, id);
-            rej(new _NativeTypeError("Failed to fetch"));
-            return;
-          }
-          if (isCors) {
-            if (!corsOk(rawH, withCreds)) {
-              _mapDelete(streamWaiting, id);
-              try { raw(119, id, 1, "", ""); } catch (e) {}
-              rej(new _NativeTypeError("Failed to fetch"));
-              return;
-            }
-            rawH = corsExposed(rawH, withCreds);
-          }
-          const fin = finalUrl || url;
-          const redirected = _stripHash(fin) !== _stripHash(url);
-          if (mode === "same-origin" && crossOrigin(fin)) {
-            _mapDelete(streamWaiting, id);
-            try { raw(119, id, 1, "", ""); } catch (e) {}
-            rej(new _NativeTypeError("Failed to fetch: redirected to another origin in same-origin mode"));
-            return;
-          }
-          if (redirected && redirectMode === "error") {
-            _mapDelete(streamWaiting, id);
-            try { raw(119, id, 1, "", ""); } catch (e) {}
-            rej(new _NativeTypeError("Failed to fetch: redirected"));
-            return;
-          }
-          if (redirected && redirectMode === "manual") {
-            _mapDelete(streamWaiting, id);
-            try { raw(119, id, 1, "", ""); } catch (e) {}
-            res(new Response(null, { status: 0, statusText: "", headers: {}, url: "", _type: "opaqueredirect" }));
-            return;
-          }
-          const [h, statusText] = parseHeaders(rawH);
-          const type = parsedUrl.origin === _pageOrigin ? "basic" : "cors";
-          const stream = new global.ReadableStream({
-            start(c) { ctrl = c; },
-            cancel() {
-              if (!aborted) {
-                aborted = true;
-                _mapDelete(streamWaiting, id);
-                try { raw(119, id, 1, "", ""); } catch (e) {}
-              }
-            },
+          const fin = finalUrl || _strSlice(line, _strIndexOf(line, "\u0001") + 1);
+          accept(status, rawH, fin, stop, (headers, type, redirected) => {
+            if (type === "opaque") { stop(); return answer(null, type); }
+            const [h, statusText] = parseHeaders(headers);
+            const stream = new global.ReadableStream({
+              start(c) { ctrl = c; },
+              cancel() { ctrl = null; stop(); },
+            });
+            res(new Response(stream, { status, statusText, headers: h, url: fin, _type: type, _redirected: redirected }));
           });
-          res(new Response(stream, { status, statusText, headers: h, url: fin, _type: type, _redirected: redirected }));
         },
         chunk(rawChunk) {
           if (aborted || !ctrl) return;
@@ -14204,22 +14454,9 @@
         },
       });
     };
-    if (_strStartsWith(url, "data:") || _strStartsWith(url, "chrome-extension://")) {
-      netStart((bin ? 1 : 0) | 2 | ka | (cred === "omit" ? 4 : 0), method + "\u0001" + url, _joinArr(lines, "\n") + "\u0002" + body, answer);
-      return;
-    }
-    if (cross) {
-      const withCreds = cred === "include";
-      const unsafe = _corsUnsafeHeaders(lines);
-      const simple = _isSimpleMethod(method);
-      if (simple && !unsafe.length) {
-        startStream((bin ? 1 : 0) | 2 | 8 | ka | (withCreds ? 0 : 4), true, withCreds);
-      } else {
-        corsSend((bin ? 1 : 0) | 2 | ka, method, url, lines, body, withCreds, answer, false);
-      }
-      return;
-    }
-    startStream((bin ? 1 : 0) | 2 | ka | (cred === "omit" ? 4 : 0), false, cred !== "omit");
+    sendRequest(flags, method, url, lines, body, {
+      __proto__: null, mode, redirect, done: answer, stream: startStream, cancelled: () => over,
+    });
   });
   // EventSource (WHATWG HTML §9.2): Server-Sent Events over streaming fetch
   let _netExtraReady = false;
@@ -14568,9 +14805,8 @@
       const gen = this._gen;
       this._resp = undefined; this._doc = undefined;
       const fail = kind => { if (gen !== this._gen) return; this._gen++; this._rs = 4; this._send = false; this._raw = null; this._st = 0; this._stt = ""; this._rh = ""; this._emit("readystatechange"); if (this._sync) throw new DOMException("network error", "NetworkError"); if (this._upHad) { this._emit(kind, this.upload); this._emit("loadend", this.upload); } this._emit(kind); this._emit("loadend"); };
-      const done = r => {
+      const done = p => {
         if (gen !== this._gen) return;
-        const p = _splitNetReply(r);
         const st = p ? p.status : 0;
         if (!st) return fail("error");
         this._st = st; this._rh = p.headers; this._url = p.url || this._u; const raw = p.body;
@@ -14594,17 +14830,16 @@
         this._rs = 4; this._send = false; this._emit("readystatechange"); if (gen !== this._gen) return;
         this._emit("load", this, n, n); this._emit("loadend", this, n, n);
       };
-      // (to another origin: through CORS, with cookies only when withCredentials asks for them)
-      const cross = crossOrigin(this._u);
-      if (this._sync) { if (cross) corsSend((bin ? 1 : 0) | 2, this._m, this._u, this._h, out, this.withCredentials, done, true); else done(call(62, (bin ? 1 : 0) | 2, 0, this._m + "\u0001" + this._u, _joinArr(this._h, "\n") + "\u0002" + out)); return; }
+      const send = () => sendRequest((bin ? 1 : 0) | 2 | (this.withCredentials ? 128 : 0),
+        this._m, this._u, this._h, out, { __proto__: null, sync: this._sync, done, cancelled: () => gen !== this._gen });
+      if (this._sync) return send();
       this._send = true;
       // (upload events only when the page listens for them and there is a body, as the standard says)
       const up = this.upload; this._upHad = body != null && ((up._l && up._l.size > 0) || ["onloadstart", "onprogress", "onload", "onloadend", "onerror", "onabort", "ontimeout"].some(k => typeof up[k] === "function"));
       this._emit("loadstart");
       if (this._upHad) this._emit("loadstart", this.upload, 0, out.length);
       if (this._timeout) setTimeout(() => { if (gen === this._gen && this._rs !== 4) fail("timeout"); }, this._timeout);
-      if (cross) corsSend((bin ? 1 : 0) | 2, this._m, this._u, this._h, out, this.withCredentials, done, false);
-      else netStart((bin ? 1 : 0) | 2, this._m + "\u0001" + this._u, _joinArr(this._h, "\n") + "\u0002" + out, done);
+      send();
     }
   }
   for (const [k, v] of [["UNSENT", 0], ["OPENED", 1], ["HEADERS_RECEIVED", 2], ["LOADING", 3], ["DONE", 4]]) { Object.defineProperty(XMLHttpRequest, k, { value: v, enumerable: true }); Object.defineProperty(XMLHttpRequest.prototype, k, { value: v, enumerable: true }); }

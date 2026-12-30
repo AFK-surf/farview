@@ -51,6 +51,17 @@ pub struct Cookie {
   pub mut last_access_time : Int64
 }
 
+/// Optional per-operation receipt. Callers must apply the receiving document's
+/// visibility rules before exposing either list outside the host.
+pub struct CookieChanges {
+  pub changed : Array[Cookie]
+  pub deleted : Array[Cookie]
+}
+
+pub fn CookieChanges::new() -> CookieChanges {
+  CookieChanges::{ changed: [], deleted: [] }
+}
+
 pub struct SetCookieContext {
   pub url : String
   pub space_partition_key : String
@@ -73,6 +84,9 @@ pub struct RequestContext {
 
 pub struct CookieJar {
   cookies : Array[Cookie]
+  // A new jar can replace an existing nonempty one (clear-all). Access
+  // times are serialized on the next mutation, never a reason to write.
+  pub mut dirty : Bool
   pub max_per_domain : Int
   pub max_total : Int
   pub max_cookie_bytes : Int
@@ -81,6 +95,7 @@ pub struct CookieJar {
 pub fn CookieJar::new() -> CookieJar {
   CookieJar::{
     cookies: [],
+    dirty: true,
     max_per_domain: 180,
     max_total: 3000,
     max_cookie_bytes: 4096,
@@ -94,6 +109,7 @@ pub fn CookieJar::with_limits(
 ) -> CookieJar {
   CookieJar::{
     cookies: [],
+    dirty: true,
     max_per_domain: if max_per_domain > 0 { max_per_domain } else { 1 },
     max_total: if max_total > 0 { max_total } else { 1 },
     max_cookie_bytes: if max_cookie_bytes > 0 { max_cookie_bytes } else { 4096 },
@@ -256,11 +272,12 @@ pub fn parse_set_cookie(
   if !ctx.is_http_api && parsed.http_only {
     return None
   }
-  // RFC 6265bis §5.7 step 14: only secure origins may set Secure cookies
-  if parsed.secure && !req.is_secure {
+  // Use the same secure transport decision for setting, prefixes and retrieval.
+  let secure_origin = req.is_secure || cookie_loopback(req.scheme, req.host)
+  if parsed.secure && !secure_origin {
     return None
   }
-  match cookie::validate_cookie_prefixes(parsed, req.is_secure) {
+  match cookie::validate_cookie_prefixes(parsed, secure_origin) {
     Ok(_) => ()
     Err(_) => return None
   }
@@ -311,9 +328,16 @@ pub fn parse_set_cookie(
 
 // ----- 3D Partitioned CookieJar Operations -----
 
-fn set_ctx_is_secure(ctx : SetCookieContext) -> Bool {
-  match cookie::parse_request_url(ctx.url) {
-    Ok(r) => r.is_secure
+/// Keep the HTTP exception aligned with Window.isSecureContext. A DNS name
+/// beginning with "127." does not by itself designate a loopback address.
+fn cookie_loopback(scheme : String, host : String) -> Bool {
+  scheme == "http" && (host == "localhost" || host.ends_with(".localhost") ||
+    host == "127.0.0.1" || host == "[::1]")
+}
+
+pub fn secure_cookie_url(u : String) -> Bool {
+  match cookie::parse_request_url(u) {
+    Ok(r) => r.is_secure || cookie_loopback(r.scheme, r.host)
     Err(_) => false
   }
 }
@@ -349,6 +373,7 @@ pub fn CookieJar::purge_expired(self : CookieJar, now_secs : Int64) -> Unit {
   let mut i = 0
   while i < self.cookies.length() {
     if cookie_is_expired(self.cookies[i], now_secs) {
+      self.dirty = true
       array_remove_cookie(self.cookies, i)
     } else {
       i = i + 1
@@ -360,6 +385,7 @@ fn CookieJar::evict_lru_for_domain(
   self : CookieJar,
   space_key : String,
   domain : String,
+  on_evict : Option[(Cookie) -> Unit],
 ) -> Unit {
   let mut count = 0
   let mut oldest_idx = -1
@@ -377,6 +403,7 @@ fn CookieJar::evict_lru_for_domain(
     i = i + 1
   }
   while count >= self.max_per_domain && oldest_idx >= 0 {
+    if on_evict is Some(visit) { visit(self.cookies[oldest_idx]) }
     array_remove_cookie(self.cookies, oldest_idx)
     count = 0
     oldest_idx = -1
@@ -396,7 +423,7 @@ fn CookieJar::evict_lru_for_domain(
   }
 }
 
-fn CookieJar::evict_lru_global(self : CookieJar) -> Unit {
+fn CookieJar::evict_lru_global(self : CookieJar, on_evict : Option[(Cookie) -> Unit]) -> Unit {
   while self.cookies.length() >= self.max_total {
     let mut oldest_idx = 0
     let mut oldest_time = self.cookies[0].last_access_time
@@ -408,6 +435,7 @@ fn CookieJar::evict_lru_global(self : CookieJar) -> Unit {
       }
       i = i + 1
     }
+    if on_evict is Some(visit) { visit(self.cookies[oldest_idx]) }
     array_remove_cookie(self.cookies, oldest_idx)
   }
 }
@@ -419,17 +447,40 @@ pub fn CookieJar::set_cookie(
   self : CookieJar,
   header : String,
   ctx : SetCookieContext,
+  changes~ : Option[CookieChanges] = None,
 ) -> Bool {
+  self.store(header, ctx, changes=changes) is Some(_)
+}
+
+///| Return the validated record, including a tombstone for an accepted
+///| expiry. It is distinct from the change event visible to a document.
+pub fn CookieJar::store(
+  self : CookieJar,
+  header : String,
+  ctx : SetCookieContext,
+  changes~ : Option[CookieChanges] = None,
+  on_evict~ : Option[(Cookie) -> Unit] = None,
+) -> Option[Cookie] {
   let parsed = match parse_set_cookie(header, ctx, self.max_cookie_bytes) {
     Some(c) => c
-    None => return false
+    None => return None
   }
+  self.store_parsed(parsed, ctx, changes, on_evict)
+}
+
+fn CookieJar::store_parsed(
+  self : CookieJar,
+  parsed : Cookie,
+  ctx : SetCookieContext,
+  changes : Option[CookieChanges],
+  on_evict : Option[(Cookie) -> Unit],
+) -> Option[Cookie] {
   self.purge_expired(ctx.now_secs)
 
   // RFC 6265bis §5.7 step 16 ("leave secure cookies alone"): a non-secure origin
   // cannot shadow a Secure cookie of the same name in the same Arc Space whose
   // domain domain-matches either way and whose path is path-matched by the new path.
-  if !parsed.secure && !set_ctx_is_secure(ctx) {
+  if !parsed.secure && !secure_cookie_url(ctx.url) {
     let mut si = 0
     while si < self.cookies.length() {
       let old = self.cookies[si]
@@ -439,7 +490,7 @@ pub fn CookieJar::set_cookie(
       (cookie::domain_matches(old.domain, parsed.domain) ||
         cookie::domain_matches(parsed.domain, old.domain)) &&
       cookie::path_matches(parsed.path, old.path) {
-        return false
+        return None
       }
       si = si + 1
     }
@@ -460,11 +511,15 @@ pub fn CookieJar::set_cookie(
     let existing = self.cookies[existing_idx]
     // Non-HTTP API (document.cookie) cannot overwrite or delete HttpOnly cookies
     if !ctx.is_http_api && existing.http_only {
-      return false
+      return None
     }
     if cookie_is_expired(parsed, ctx.now_secs) {
+      self.dirty = true
       array_remove_cookie(self.cookies, existing_idx)
-      return true
+      if changes is Some(out) {
+        out.deleted.push(existing)
+      }
+      return Some(parsed)
     }
     let updated = Cookie::{
       name: parsed.name,
@@ -483,19 +538,72 @@ pub fn CookieJar::set_cookie(
       creation_time: existing.creation_time,
       last_access_time: ctx.now_secs,
     }
+    if !updated.same_attributes(existing) || updated.origin != existing.origin {
+      self.dirty = true
+    }
     self.cookies[existing_idx] = updated
-    return true
+    if changes is Some(out) {
+      if updated.http_only && !existing.http_only {
+        out.deleted.push(existing)
+      } else {
+        out.changed.push(updated)
+      }
+    }
+    return Some(updated)
   }
 
   // New cookie that is already expired does not need to be stored
   if cookie_is_expired(parsed, ctx.now_secs) {
-    return true
+    return Some(parsed)
   }
 
-  self.evict_lru_for_domain(parsed.space_partition_key, parsed.domain)
-  self.evict_lru_global()
-  self.cookies.push(parsed)
-  true
+  self.insert(parsed, on_evict=on_evict)
+  if changes is Some(out) {
+    out.changed.push(parsed)
+  }
+  Some(parsed)
+}
+
+fn CookieJar::insert(self : CookieJar, c : Cookie, on_evict~ : Option[(Cookie) -> Unit] = None) -> Unit {
+  self.dirty = true
+  self.evict_lru_for_domain(c.space_partition_key, c.domain, on_evict)
+  self.evict_lru_global(on_evict)
+  self.cookies.push(c)
+}
+
+///| Validate legacy and automation records by the same policy as HTTP.
+///| Keep the absolute deadline and the tail-match flag from the file.
+pub fn CookieJar::import_netscape(
+  self : CookieJar, line : String, space : String, now : Int64,
+  on_evict~ : Option[(Cookie) -> Unit] = None,
+) -> Option[Cookie] {
+  let hidden = line.starts_with("#HttpOnly_")
+  if line == "" || (line.starts_with("#") && !hidden) || line.contains(";") || line.contains("\n") || line.contains("\r") {
+    return None
+  }
+  let fields = (if hidden { line.slice(10, line.length()) } else { line }).split("\t")
+  if fields.length() != 7 || !fields[2].starts_with("/") || fields[5].contains("=") {
+    return None
+  }
+  guard parse_signed_i64(fields[4]) is Some(exp) else { return None }
+  let domain = strs::to_ascii_lower(if fields[0].starts_with(".") { fields[0].slice(1, fields[0].length()) } else { fields[0] })
+  let tail = strs::to_ascii_lower(fields[1]) == "true"
+  let secure = strs::to_ascii_lower(fields[3]) == "true"
+  let ctx = SetCookieContext::{
+    url: (if secure { "https://" } else { "http://" }) + domain + "/",
+    space_partition_key: space,
+    top_level_site: "",
+    is_http_api: true,
+    now_secs: now,
+  }
+  let header = fields[5] + "=" + fields[6] + "; Path=" + fields[2] +
+  (if tail { "; Domain=" + domain } else { "" }) +
+  (if secure { "; Secure" } else { "" }) + (if hidden { "; HttpOnly" } else { "" })
+  guard parse_set_cookie(header, ctx, self.max_cookie_bytes) is Some(parsed) else { return None }
+  if parsed.domain != domain || parsed.path != fields[2] || parsed.name != fields[5] || parsed.host_only == tail {
+    return None
+  }
+  self.store_parsed(Cookie::{ ..parsed, expires: if exp == 0L { None } else { Some(exp) } }, ctx, None, on_evict)
 }
 
 /// Returns all matching cookies for `ctx`, ordered per RFC 6265 §5.4
@@ -504,12 +612,18 @@ pub fn CookieJar::matching_cookies(
   self : CookieJar,
   ctx : RequestContext,
 ) -> Array[Cookie] {
+  matching_cookies(self.cookies, ctx)
+}
+
+/// Apply the same visibility policy to a jar or a batch of mutations.
+pub fn matching_cookies(cookies : Array[Cookie], ctx : RequestContext) -> Array[Cookie] {
   let req = match cookie::parse_request_url(ctx.url) {
     Ok(r) => r
     Err(_) => return []
   }
   let req_host = req.host
   let req_path = req.path
+  let secure = ctx.is_https || cookie_loopback(req.scheme, req.host)
   let req_origin = match url::parse_url(ctx.url) {
     Some(u) => Origin::from_url(u)
     None => Origin::opaque()
@@ -518,8 +632,8 @@ pub fn CookieJar::matching_cookies(
 
   let matched : Array[Cookie] = []
   let mut i = 0
-  while i < self.cookies.length() {
-    let c = self.cookies[i]
+  while i < cookies.length() {
+    let c = cookies[i]
     let mut ok = true
     if cookie_is_expired(c, ctx.now_secs) {
       ok = false
@@ -548,7 +662,7 @@ pub fn CookieJar::matching_cookies(
       ok = false
     }
     // 5. Secure transport
-    if ok && c.secure && !ctx.is_https {
+    if ok && c.secure && !secure {
       ok = false
     }
     // 6. HttpOnly gate (blocks document.cookie exposure)
@@ -569,7 +683,7 @@ pub fn CookieJar::matching_cookies(
           }
         }
         SameSite::None => {
-          if !ctx.is_https {
+          if !secure {
             ok = false
           }
         }
@@ -633,9 +747,14 @@ pub fn CookieJar::cookie_header(self : CookieJar, ctx : RequestContext) -> Strin
 
 /// Clears all cookies belonging to a specific Arc Space partition.
 pub fn CookieJar::clear_space(self : CookieJar, space_partition_key : String) -> Unit {
+  self.remove_where(fn(c) { c.space_partition_key == space_partition_key })
+}
+
+pub fn CookieJar::remove_where(self : CookieJar, matches : (Cookie) -> Bool) -> Unit {
   let mut i = 0
   while i < self.cookies.length() {
-    if self.cookies[i].space_partition_key == space_partition_key {
+    if matches(self.cookies[i]) {
+      self.dirty = true
       array_remove_cookie(self.cookies, i)
     } else {
       i = i + 1
@@ -646,28 +765,27 @@ pub fn CookieJar::clear_space(self : CookieJar, space_partition_key : String) ->
 // ----- Persistence Serialization / Deserialization -----
 
 fn escape_field(s : String) -> String {
-  let b = s.to_bytes()
   let sb = StringBuilder::new()
+  let mut start = 0
   let mut i = 0
-  while i < b.length() {
-    let c = b[i].to_int() & 0xFF
-    if c == 92 {
-      sb.write_string("\\\\")
-    } else if c == 9 {
-      sb.write_string("\\t")
-    } else if c == 10 {
-      sb.write_string("\\n")
-    } else if c == 13 {
-      sb.write_string("\\r")
-    } else {
-      sb.write_char(c.unsafe_to_char())
+  while i < s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c == 92 || c == 9 || c == 10 || c == 13 {
+      sb.write_string(s.slice(start, i))
+      sb.write_string(if c == 92 { "\\\\" } else if c == 9 { "\\t" } else if c == 10 { "\\n" } else { "\\r" })
+      start = i + 1
     }
-    i = i + 1
+    i += 1
   }
+  if start == 0 {
+    return s
+  }
+  sb.write_string(s.slice(start, s.length()))
   sb.to_string()
 }
 
 fn unescape_field(s : String) -> String {
+  if !s.contains("\\") { return s }
   let b = s.to_bytes()
   let n = b.length()
   let out : Array[Int] = []
@@ -722,6 +840,76 @@ fn str_to_same_site(s : String) -> SameSite {
   } else {
     SameSite::Lax
   }
+}
+
+///| Same identity as cookie_same_key. Fields may contain horizontal tabs.
+fn Cookie::key(self : Cookie) -> String {
+  [escape_field(self.space_partition_key), if self.partitioned { "1" } else { "0" },
+    escape_field(self.top_level_site), escape_field(self.domain), if self.host_only { "1" } else { "0" },
+    escape_field(self.path), escape_field(self.name)].join("\t")
+}
+
+fn CookieJar::records(self : CookieJar, now : Int64) -> Map[String, Cookie] {
+  let out : Map[String, Cookie] = Map::new()
+  self.each_live(now, fn(c) { out.set(c.key(), c) })
+  out
+}
+
+fn Cookie::same_attributes(self : Cookie, other : Cookie) -> Bool {
+  self.value == other.value && self.expires.unwrap_or(0L) == other.expires.unwrap_or(0L) &&
+  self.secure == other.secure && self.http_only == other.http_only && self.same_site.eq(other.same_site)
+}
+
+///| Before the first successful sync there is no baseline for detecting
+///| edits. Only fill unused slots, even when a domain is at its LRU limit.
+pub fn CookieJar::add_missing(self : CookieJar, extra : CookieJar, now : Int64) -> Unit {
+  self.purge_expired(now)
+  let known = self.records(now)
+  let counts : Map[String, Int] = Map::new()
+  for c in self.cookies {
+    let group = escape_field(c.space_partition_key) + "\t" + c.domain
+    counts.set(group, counts.get(group).unwrap_or(0) + 1)
+  }
+  extra.each_live(now, fn(c) {
+    let group = escape_field(c.space_partition_key) + "\t" + c.domain
+    let count = counts.get(group).unwrap_or(0)
+    if self.cookies.length() < self.max_total && count < self.max_per_domain && !known.contains(c.key()) {
+      self.cookies.push(c)
+      counts.set(group, count + 1)
+      known.set(c.key(), c)
+      self.dirty = true
+    }
+  })
+}
+
+///| Apply this tab's edits to the latest file. Reading a cookie changes
+///| last_access_time only and must never undo another tab's logout.
+pub fn CookieJar::merge(self : CookieJar, previous : CookieJar, disk : CookieJar, now : Int64) -> CookieJar {
+  let before = previous.records(now)
+  let mine = self.records(now)
+  let result = CookieJar::with_limits(self.max_per_domain, self.max_total, self.max_cookie_bytes)
+  disk.each_live(now, fn(remote) {
+    let key = remote.key()
+    match (before.get(key), mine.get(key)) {
+      (Some(_), None) => () // local deletion
+      (Some(b), Some(c)) if c.same_attributes(b) => result.cookies.push(remote)
+      (_, Some(c)) => result.cookies.push(c)
+      _ => result.cookies.push(remote)
+    }
+    let _ = mine.remove(key)
+  })
+  // Preserve creation order when appending this tab's new keys. For a
+  // remote deletion, keep only a concurrent write to the same key.
+  self.each_live(now, fn(c) {
+    let key = c.key()
+    if mine.contains(key) {
+      match before.get(key) {
+        Some(b) if c.same_attributes(b) => ()
+        _ => result.insert(c)
+      }
+    }
+  })
+  result
 }
 
 /// Serializes the entire `CookieJar` (including `partitioned`, `top_level_site`,

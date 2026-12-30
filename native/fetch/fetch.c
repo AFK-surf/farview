@@ -40,7 +40,56 @@ __asm__(".linker_option \"-lc++\"\n"
         ".linker_option \"-liconv\"\n");
 #endif
 
-typedef struct { char* p; size_t n; } Buf;
+// The host is single threaded. At the header callback the effective URL
+// still belongs to this response, including intermediate 3xx responses.
+// Keep no header queue and never pass a script or omit request here.
+typedef void (*CookieObserver)(const char*, const char*, int32_t);
+static CookieObserver cookie_observer;
+static unsigned cookie_partition;
+static int mirror_pending;
+
+void fv_defer_cookie_mirror(void) { mirror_pending = 1; }
+
+// curl has already parsed each field by the time the observer checks it.
+// Repair the shared mirror once at the end of the block, before a redirect.
+// A zero-length notification carries no URL or header.
+static void flush_cookie_mirror(void) {
+  if (!mirror_pending || !cookie_observer) return;
+  mirror_pending = 0;
+  cookie_observer(NULL, NULL, 0);
+}
+
+// An incomplete header block can be interrupted, or another transfer on
+// the multi handle can send first. Never use a pending mirror in either case.
+static int before_cookie_request(void* client, char* remote, char* local, int port, int local_port) {
+  (void)client; (void)remote; (void)local; (void)port; (void)local_port;
+  flush_cookie_mirror();
+  return CURL_PREREQFUNC_OK;
+}
+
+void fv_set_cookie_observer(CookieObserver f) { cookie_observer = f; }
+void fv_advance_cookie_partition(void) { ++cookie_partition; }
+unsigned fv_cookie_partition(void) { return cookie_partition; }
+
+size_t fv_observe_header(CURL* c, unsigned partition, const char* d, size_t n) {
+  if (!c || !cookie_observer) return n;
+  if (partition != cookie_partition) return 0;
+  if (n >= 11 && !strncasecmp(d, "Set-Cookie:", 11)) {
+    char* url = NULL;
+    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &url);
+    if (url) cookie_observer(url, d, (int32_t)n);
+  } else if ((n == 2 && d[0] == '\r' && d[1] == '\n') || (n == 1 && d[0] == '\n')) {
+    flush_cookie_mirror();
+  }
+  return n;
+}
+
+typedef struct { char* p; size_t n; CURL* source; unsigned partition; } Buf;
+
+static size_t observe_header(char* d, size_t s, size_t m, void* u) {
+  Buf* b = u;
+  return fv_observe_header(b->source, b->partition, d, s * m);
+}
 
 static size_t take(char* d, size_t s, size_t m, void* u) {
   Buf* b = u;
@@ -67,7 +116,7 @@ static CURL* handle = 0;
 static void setup(CURL* c, const char* url, Buf* b, int creds);
 
 moonbit_bytes_t fv_get(moonbit_bytes_t url) {
-  Buf b = {0, 0};
+  Buf b = {0};
   if (!handle) handle = curl_easy_init();
   CURL* c = handle;
   curl_easy_reset(c);
@@ -104,8 +153,16 @@ moonbit_bytes_t fv_get(moonbit_bytes_t url) {
   return out;
 }
 
-// one cookie jar (and DNS, TLS sessions and connections) for every request: a page's logins stay on the host, as a browser's do;
-// FV_COOKIE_JAR keeps them in a file between runs
+// Credentialed resources and WebSocket handshakes share the active Space's
+// mirror, DNS, TLS sessions and connections. Page hosts own persistence.
+// Only a standalone user of the fetch library lets curl read/write a file.
+void fv_enable_cookies(CURL* c) {
+  if (cookie_observer) curl_easy_setopt(c, CURLOPT_PREREQFUNCTION, before_cookie_request);
+  const char* jar = cookie_observer ? NULL : getenv("FV_COOKIE_JAR");
+  curl_easy_setopt(c, CURLOPT_COOKIEFILE, jar ? jar : "");
+  if (jar && *jar) curl_easy_setopt(c, CURLOPT_COOKIEJAR, jar);
+}
+
 static CURLSH* share = 0;
 static void lock_cb(CURL* h, curl_lock_data d, curl_lock_access a, void* u) { (void)h; (void)d; (void)a; (void)u; }
 
@@ -146,6 +203,7 @@ static CURLSH* the_bare_share(void) {
     bare_share = curl_share_init();
     curl_share_setopt(bare_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
     curl_share_setopt(bare_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    curl_share_setopt(bare_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
     curl_share_setopt(bare_share, CURLSHOPT_LOCKFUNC, lock_cb);
     curl_share_setopt(bare_share, CURLSHOPT_UNLOCKFUNC, lock_cb);
   }
@@ -570,28 +628,34 @@ static void fv_fetch_apply_system_proxy(CURL* c, const char* url) {
 static void setup(CURL* c, const char* url, Buf* b, int creds) {
   set_referer(c, url);
   fv_fetch_apply_system_proxy(c, url);
+  // A proxy's CONNECT response is never an origin header block.
+  curl_easy_setopt(c, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+  // Bit 8 shares credentialed transport only. Host-owned hops supply their
+  // own Cookie header and must not read or update curl's cookie mirror.
+  curl_easy_setopt(c, CURLOPT_SHARE, (creds & (1 | 8)) ? the_share() : the_bare_share());
   if (creds & 1) {
-    curl_easy_setopt(c, CURLOPT_SHARE, the_share());
-    const char* jar = getenv("FV_COOKIE_JAR");
-    curl_easy_setopt(c, CURLOPT_COOKIEFILE, jar ? jar : "");
-    if (jar) curl_easy_setopt(c, CURLOPT_COOKIEJAR, jar);
-  } else {
-    curl_easy_setopt(c, CURLOPT_SHARE, the_bare_share());
+    b->source = c;
+    b->partition = cookie_partition;
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, observe_header);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, b);
+    fv_enable_cookies(c);
   }
   curl_easy_setopt(c, CURLOPT_URL, url);
   // only the web's own schemes, a redirect too: never file://, ftp:, dict:, gopher: and the like (a page's request,
   // or a redirect it is sent, reading the person's files or reaching other services)
   curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
   curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-  const int no_redir = (creds & 2) != 0;
-  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, no_redir ? 0L : 1L);
+  // Worker imports (2) have a short watchdog. Other script requests (4)
+  // also return each hop to the host, with the normal download timeouts.
+  const int worker_import = (creds & 2) != 0;
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, (creds & 6) ? 0L : 1L);
   curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
   // Synchronous worker imports must return before the script watchdog.
   // Ordinary downloads can take up to two minutes while making progress.
-  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, no_redir ? 3L : 15L);
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, worker_import ? 3L : 15L);
   curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
-  curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, no_redir ? 4L : 20L);
-  curl_easy_setopt(c, CURLOPT_TIMEOUT, no_redir ? 5L : 120L);
+  curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, worker_import ? 4L : 20L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, worker_import ? 5L : 120L);
   curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
   // Chrome as sites see it: its TLS and HTTP/2 handshakes and its headers (curl-impersonate); sites behind bot checks
   // turn away a client whose handshake is not a browser's
@@ -769,7 +833,10 @@ moonbit_bytes_t fv_get_many(moonbit_bytes_t list) {
   return out;
 }
 
-static size_t take_header(char* d, size_t s, size_t m, void* u) { return take(d, s, m, u); }
+static size_t take_header(char* d, size_t s, size_t m, void* u) {
+  if (!observe_header(d, s, m, u)) return 0;
+  return take(d, s, m, u);
+}
 
 // A request as a page's script makes it (XMLHttpRequest, fetch, a form sent): method, URL, headers ("Name: value"
 // lines), body. Out: status (4 bytes), then the response's headers, final URL and body, each with its length (4 bytes).
@@ -777,6 +844,8 @@ static size_t take_header(char* d, size_t s, size_t m, void* u) { return take(d,
 // The header list it returns is freed when the request is done.
 static struct curl_slist* prepare(CURL* c, const char* m, const char* url, const char* headers, const char* body, int32_t body_n, Buf* b, Buf* h, int creds) {
   setup(c, url, b, creds);
+  h->source = b->source;
+  h->partition = b->partition;
   curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, take_header);
   curl_easy_setopt(c, CURLOPT_HEADERDATA, h);
   struct curl_slist* hs = phone ? phone_headers(0) : 0;
@@ -832,7 +901,7 @@ static unsigned char* put_answer(unsigned char* o, long status, Buf* h, const ch
 // lines), body. Out: status (4 bytes), then the response's headers, final URL and body, each with its length (4 bytes).
 // (creds 0: no cookies go with it or are kept from it)
 moonbit_bytes_t fv_request(moonbit_bytes_t method, moonbit_bytes_t url, moonbit_bytes_t headers, moonbit_bytes_t body, int32_t body_n, int32_t creds) {
-  Buf b = {0, 0}, h = {0, 0};
+  Buf b = {0}, h = {0};
   CURL* c = curl_easy_init();
   struct curl_slist* hs = prepare(c, (const char*)method, (const char*)url, (const char*)headers, (const char*)body, body_n, &b, &h, creds);
   long status = 0;
@@ -986,6 +1055,7 @@ typedef struct {
   Buf h;
   struct curl_slist* hs;
   int head_sent;
+  int single_hop;
   int aborted;
   int is_lb;
   int added;
@@ -995,7 +1065,7 @@ static CURLM* smulti = 0;
 static StreamReq** streams = 0;
 static int nstream = 0, capstream = 0;
 static int stream_lb_in_flight = 0;
-static Buf stream_ev = {0, 0};
+static Buf stream_ev = {0};
 
 static void stream_admit_loopback(void) {
   if (!smulti) return;
@@ -1042,13 +1112,14 @@ static void emit_stream_head(StreamReq* p, long status, const char* fin) {
 static size_t take_stream_header(char* d, size_t s, size_t m, void* u) {
   StreamReq* p = (StreamReq*)u;
   if (p->aborted) return 0;
-  size_t k = take(d, s, m, &p->h);
-  // End of a response header block: if this is not a 1xx informational or 3xx redirect response, emit HEAD now
-  // so SSE / slow-first-chunk streams resolve fetch() and open EventSource as soon as headers arrive.
+  size_t k = take_header(d, s, m, &p->h);
+  if (!k) return 0;
+  // Expose final headers immediately, including redirects handled by the
+  // caller. It can follow Location without waiting for the old body.
   if (!p->head_sent && ((k == 2 && d[0] == '\r' && d[1] == '\n') || (k == 1 && d[0] == '\n'))) {
     long status = 0;
     curl_easy_getinfo(p->c, CURLINFO_RESPONSE_CODE, &status);
-    if (status >= 200 && (status < 300 || status >= 400)) {
+    if (status >= 200 && (p->single_hop || status < 300 || status >= 400)) {
       char* fin = 0;
       curl_easy_getinfo(p->c, CURLINFO_EFFECTIVE_URL, &fin);
       emit_stream_head(p, status, fin);
@@ -1084,9 +1155,10 @@ int32_t fv_stream_start(moonbit_bytes_t method, moonbit_bytes_t url, moonbit_byt
   }
   StreamReq* p = calloc(1, sizeof(StreamReq));
   streams[nstream++] = p;
+  p->single_hop = (creds & 6) != 0;
   p->id = next_id++;
   p->c = curl_easy_init();
-  Buf dummy = {0, 0};
+  Buf dummy = {0};
   p->hs = prepare(p->c, (const char*)method, (const char*)url, (const char*)headers, (const char*)body, body_n, &dummy, &p->h, creds);
   curl_easy_setopt(p->c, CURLOPT_WRITEFUNCTION, take_stream_body);
   curl_easy_setopt(p->c, CURLOPT_WRITEDATA, p);
@@ -1200,17 +1272,26 @@ moonbit_bytes_t fv_stream_poll(int32_t wait_ms) {
   return out;
 }
 
+// A single, non-transferring handle for inspecting and updating the mirror.
+// The host and its header callbacks use curl on the same thread.
+static CURL* cookie_handle(void) {
+  static CURL* c;
+  if (!c) {
+    c = curl_easy_init();
+    curl_easy_setopt(c, CURLOPT_SHARE, the_share());
+    curl_easy_setopt(c, CURLOPT_COOKIEFILE, "");
+  }
+  return c;
+}
+
 // The cookie jar's lines (Netscape format, "#HttpOnly_" before a script-hidden cookie's domain).
 moonbit_bytes_t fv_cookies(void) {
-  CURL* c = curl_easy_init();
-  curl_easy_setopt(c, CURLOPT_SHARE, the_share());
-  curl_easy_setopt(c, CURLOPT_COOKIEFILE, "");
+  flush_cookie_mirror();
   struct curl_slist* list = 0;
-  curl_easy_getinfo(c, CURLINFO_COOKIELIST, &list);
-  Buf b = {0, 0};
+  curl_easy_getinfo(cookie_handle(), CURLINFO_COOKIELIST, &list);
+  Buf b = {0};
   for (struct curl_slist* l = list; l; l = l->next) { take(l->data, 1, strlen(l->data), &b); take("\n", 1, 1, &b); }
   curl_slist_free_all(list);
-  curl_easy_cleanup(c);
   moonbit_bytes_t out = moonbit_make_bytes(b.n, 0);
   if (b.n) memcpy(out, b.p, b.n);
   free(b.p);
@@ -1219,11 +1300,8 @@ moonbit_bytes_t fv_cookies(void) {
 
 // A cookie a script sets: a Set-Cookie line (with its domain made explicit) into the jar.
 void fv_set_cookie(moonbit_bytes_t line) {
-  CURL* c = curl_easy_init();
-  curl_easy_setopt(c, CURLOPT_SHARE, the_share());
-  curl_easy_setopt(c, CURLOPT_COOKIEFILE, "");
-  curl_easy_setopt(c, CURLOPT_COOKIELIST, (const char*)line);
-  curl_easy_cleanup(c);
+  if (!strcmp((const char*)line, "ALL")) mirror_pending = 0;
+  curl_easy_setopt(cookie_handle(), CURLOPT_COOKIELIST, (const char*)line);
 }
 
 // A picture in a format the client does not decode (lossy WebP, AVIF, HEIC, TIFF...) made a PNG by the system's
@@ -1779,6 +1857,7 @@ static void* dl_worker_main(void* arg) {
   curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
   curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
   fv_fetch_apply_system_proxy(c, t->url);
+  curl_easy_setopt(c, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);

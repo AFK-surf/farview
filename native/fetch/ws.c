@@ -13,6 +13,9 @@
 
 CURL_EXTERN CURLcode curl_easy_impersonate(CURL* curl, const char* target, int default_headers);
 extern CURLSH* fv_the_share(void);
+extern void fv_enable_cookies(CURL*);
+extern unsigned fv_cookie_partition(void);
+extern size_t fv_observe_header(CURL*, unsigned, const char*, size_t);
 extern void fv_apply_connect_to(CURL* c);
 
 typedef struct { char* p; size_t n; size_t cap; } WBuf;
@@ -49,6 +52,7 @@ typedef struct {
   struct curl_slist* hs;
   int state;
   int sock;
+  unsigned partition;
   WBuf hdrs;
   WBuf rx;
   int rx_active;
@@ -104,6 +108,7 @@ static void emit_ws_error(int32_t id) {
 static size_t ws_take_header(char* d, size_t s, size_t m, void* u) {
   WsConn* w = (WsConn*)u;
   size_t k = s * m;
+  if (!fv_observe_header(w->c, w->partition, d, k)) return 0;
   wbuf_append(&w->hdrs, d, k);
   return k;
 }
@@ -214,11 +219,11 @@ int32_t fv_ws_open(moonbit_bytes_t url, moonbit_bytes_t origin, moonbit_bytes_t 
   w->state = WS_CONNECTING;
   w->sock = -1;
   w->c = curl_easy_init();
+  w->partition = fv_cookie_partition();
 
   curl_easy_setopt(w->c, CURLOPT_SHARE, fv_the_share());
-  const char* jar = getenv("FV_COOKIE_JAR");
-  curl_easy_setopt(w->c, CURLOPT_COOKIEFILE, jar ? jar : "");
-  if (jar) curl_easy_setopt(w->c, CURLOPT_COOKIEJAR, jar);
+  fv_enable_cookies(w->c);
+  curl_easy_setopt(w->c, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   curl_easy_setopt(w->c, CURLOPT_URL, (const char*)url);
   curl_easy_setopt(w->c, CURLOPT_CONNECT_ONLY, 2L);
   curl_easy_setopt(w->c, CURLOPT_CONNECTTIMEOUT, 15L);
