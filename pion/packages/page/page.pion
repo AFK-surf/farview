@@ -27,6 +27,12 @@ import "fvjson"
 
 // A page on the host: its document, its scripts and its layout.
 
+struct SheetEntry {
+  ok : Bool
+  text : String
+  final_url : String
+}
+
 ///|
 struct State {
   mut doc : html::Node
@@ -37,6 +43,7 @@ struct State {
   mut media : String
   fonts : layout::Fonts
   sheets : Map[String, String]
+  sheet_entries : Map[String, SheetEntry]
   mut dirty : Bool
   // counts changes to the document, so scripts can keep what they read from it until it changes
   mut version : Int
@@ -69,6 +76,7 @@ let st : State = {
   media: "screen",
   fonts: make_host_fonts(),
   sheets: Map::new(),
+  sheet_entries: Map::new(),
   dirty: true,
   style_ok: false,
   engine_key: 0L,
@@ -2275,31 +2283,330 @@ fn style_display_none(n : html::Node) -> Bool {
   }
 }
 
-///|
-fn computed(n : html::Node, prop : String, pseudo~ : String = "") -> String {
+let manual_slot_nodes : intmap::IntMap[Array[Int]] = intmap::IntMap::new()
+let manual_node_slot : intmap::IntMap[Int] = intmap::IntMap::new()
+let slot_assign_ver : Ref[Int] = Ref::{ v: 1 }
+
+struct ShadowSlotCache {
+  dom_ver : Int
+  slot_ver : Int
+  named_first : Map[String, html::Node]
+  all_slots : intmap::IntMap[html::Node]
+  assigned_slots : intmap::IntMap[Bool]
+}
+
+let sr_slot_cache : intmap::IntMap[ShadowSlotCache] = intmap::IntMap::new()
+let sr_slot_dom_ver : Ref[Int] = Ref::{ v: -1 }
+let sr_slot_assign_ver : Ref[Int] = Ref::{ v: -1 }
+let sr_engine_cache : intmap::IntMap[css::Engine] = intmap::IntMap::new()
+let sr_engine_dom_ver : Ref[Int] = Ref::{ v: -1 }
+let shadow_styles_cache : intmap::IntMap[css::Style] = intmap::IntMap::new()
+let shadow_styles_dom_ver : Ref[Int] = Ref::{ v: -1 }
+let shadow_styles_slot_ver : Ref[Int] = Ref::{ v: -1 }
+
+fn clear_shadow_caches() -> Unit {
+  if sr_engine_cache.len() > 0 {
+    sr_engine_cache.clear()
+  }
+  sr_engine_dom_ver.v = -1
+  if sr_slot_cache.len() > 0 {
+    sr_slot_cache.clear()
+  }
+  sr_slot_dom_ver.v = -1
+  sr_slot_assign_ver.v = -1
+  if shadow_styles_cache.len() > 0 {
+    shadow_styles_cache.clear()
+  }
+  shadow_styles_dom_ver.v = -1
+  shadow_styles_slot_ver.v = -1
+}
+
+fn cleanup_manual_slot_uid(uid : Int) -> Unit {
+  if manual_slot_nodes.len() == 0 && manual_node_slot.len() == 0 {
+    return
+  }
+  match intmap::get(manual_node_slot, uid) {
+    Some(sl_uid) => {
+      let _ = manual_node_slot.delete(uid)
+      match intmap::get(manual_slot_nodes, sl_uid) {
+        Some(arr) => {
+          let kept_arr : Array[Int] = []
+          let mut i = 0
+          while i < arr.length() {
+            if arr[i] != uid {
+              kept_arr.push(arr[i])
+            }
+            i += 1
+          }
+          if kept_arr.length() == 0 {
+            let _ = manual_slot_nodes.delete(sl_uid)
+          } else {
+            manual_slot_nodes.set(sl_uid, kept_arr)
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  match intmap::get(manual_slot_nodes, uid) {
+    Some(kids) => {
+      let _ = manual_slot_nodes.delete(uid)
+      let mut i = 0
+      while i < kids.length() {
+        let cu = kids[i]
+        if intmap::get(manual_node_slot, cu) == Some(uid) {
+          let _ = manual_node_slot.delete(cu)
+        }
+        i += 1
+      }
+    }
+    None => ()
+  }
+}
+
+fn cleanup_manual_slot_subtree(root : html::Node) -> Unit {
+  if manual_slot_nodes.len() == 0 && manual_node_slot.len() == 0 {
+    return
+  }
+  let stack : Array[html::Node] = [root]
+  while stack.length() > 0 {
+    match stack.pop() {
+      Some(x) => {
+        cleanup_manual_slot_uid(x.uid)
+        match x.get_shadow() {
+          Some(sr) => stack.push(sr)
+          None => ()
+        }
+        match x.get_template_content() {
+          Some(tc) => stack.push(tc)
+          None => ()
+        }
+        let mut ci = x.children.length() - 1
+        while ci >= 0 {
+          stack.push(x.children[ci])
+          ci -= 1
+        }
+      }
+      None => break
+    }
+  }
+}
+
+fn shadow_engine_cached(sr : html::Node) -> css::Engine {
+  if sr_engine_dom_ver.v != st.version {
+    if sr_engine_cache.len() > 0 {
+      sr_engine_cache.clear()
+    }
+    sr_engine_dom_ver.v = st.version
+  } else {
+    match intmap::get(sr_engine_cache, sr.uid) {
+      Some(se) => return se
+      None => ()
+    }
+  }
+  let se = css::Engine::new({ width: st.w, height: st.h, media: st.media, dpr: css::media_dpr() })
+  add_sheets(sr, se)
+  sr_engine_cache.set(sr.uid, se)
+  se
+}
+
+fn get_shadow_slot_cache(sr : html::Node) -> ShadowSlotCache {
+  if sr_slot_dom_ver.v != st.version || sr_slot_assign_ver.v != slot_assign_ver.v {
+    if sr_slot_cache.len() > 0 {
+      sr_slot_cache.clear()
+    }
+    sr_slot_dom_ver.v = st.version
+    sr_slot_assign_ver.v = slot_assign_ver.v
+  } else {
+    match intmap::get(sr_slot_cache, sr.uid) {
+      Some(c) => return c
+      None => ()
+    }
+  }
+  let named_first : Map[String, html::Node] = Map::new()
+  let all_slots : intmap::IntMap[html::Node] = intmap::IntMap::new()
+  let assigned_slots : intmap::IntMap[Bool] = intmap::IntMap::new()
+  let is_manual = sr.shadow_slot_assignment() == "manual"
+  let walk : Array[html::Node] = [sr]
+  while walk.length() > 0 {
+    match walk.pop() {
+      Some(x) => {
+        if x.kind == html::Kind::Element && x.ns == html::Ns::Html && x.tag == "slot" {
+          all_slots.set(x.uid, x)
+          if !is_manual {
+            let sname = x.attr("name").unwrap_or("")
+            if !named_first.contains(sname) {
+              named_first.set(sname, x)
+            }
+          }
+        }
+        let mut i = x.children.length() - 1
+        while i >= 0 {
+          walk.push(x.children[i])
+          i -= 1
+        }
+      }
+      None => break
+    }
+  }
+  match sr.get_host() {
+    Some(h) => {
+      let mut ci = 0
+      while ci < h.children.length() {
+        let ch = h.children[ci]
+        if ch.kind == html::Kind::Element || ch.kind == html::Kind::Text {
+          if is_manual {
+            match intmap::get(manual_node_slot, ch.uid) {
+              Some(sl_uid) => if intmap::get(all_slots, sl_uid).is_some() {
+                assigned_slots.set(sl_uid, true)
+              }
+              None => ()
+            }
+          } else {
+            let sn = if ch.kind == html::Kind::Element { ch.attr("slot").unwrap_or("") } else { "" }
+            match named_first.get(sn) {
+              Some(sl) => assigned_slots.set(sl.uid, true)
+              None => ()
+            }
+          }
+        }
+        ci += 1
+      }
+    }
+    None => ()
+  }
+  let cache = ShadowSlotCache::{
+    dom_ver: st.version,
+    slot_ver: slot_assign_ver.v,
+    named_first: named_first,
+    all_slots: all_slots,
+    assigned_slots: assigned_slots,
+  }
+  sr_slot_cache.set(sr.uid, cache)
+  cache
+}
+
+fn assigned_slot_of(sr : html::Node, x : html::Node) -> Option[html::Node] {
+  let cache = get_shadow_slot_cache(sr)
+  if sr.shadow_slot_assignment() == "manual" {
+    match intmap::get(manual_node_slot, x.uid) {
+      Some(sl_uid) => intmap::get(cache.all_slots, sl_uid)
+      None => None
+    }
+  } else if x.kind == html::Kind::Element {
+    cache.named_first.get(x.attr("slot").unwrap_or(""))
+  } else if x.kind == html::Kind::Text {
+    cache.named_first.get("")
+  } else {
+    None
+  }
+}
+
+fn slot_has_assigned_nodes(slot_el : html::Node) -> Bool {
+  let mut cur : Option[html::Node] = slot_el.parent
+  while cur is Some(x) {
+    match x.parent {
+      Some(p) => cur = Some(p)
+      None => {
+        if x.kind == html::Kind::Fragment && x.has_host() {
+          let cache = get_shadow_slot_cache(x)
+          return intmap::get(cache.assigned_slots, slot_el.uid).unwrap_or(false)
+        }
+        return false
+      }
+    }
+  }
+  false
+}
+
+fn ancestor_or_self_display_none(s : css::Style) -> Bool {
+  let mut cur : Option[css::Style] = Some(s)
+  while cur is Some(st_cur) {
+    if st_cur.word_id(css::p_display) == "none" {
+      return true
+    }
+    cur = st_cur.parent_style()
+  }
+  false
+}
+
+fn is_rendered_document(doc : html::Node) -> Bool {
+  if doc.kind != html::Kind::Document {
+    return false
+  }
+  if doc.uid == st.doc.uid {
+    return true
+  }
+  for f in frames {
+    if f.doc.uid == doc.uid {
+      match compute_style_for(f.el, "") {
+        Some((_, fs, _, _)) => return !ancestor_or_self_display_none(fs)
+        None => return false
+      }
+    }
+  }
+  false
+}
+
+fn compute_style_for(n : html::Node, pseudo : String) -> Option[(css::Engine, css::Style, Bool, Bool)] {
   ensure_style()
+  if shadow_styles_dom_ver.v != st.version || shadow_styles_slot_ver.v != slot_assign_ver.v {
+    shadow_styles_cache.clear()
+    shadow_styles_dom_ver.v = st.version
+    shadow_styles_slot_ver.v = slot_assign_ver.v
+  }
   let chain : Array[html::Node] = []
   let mut p : Option[html::Node] = Some(n)
   let mut top = n
+  let mut slotted_into : Option[(html::Node, html::Node)] = None
   while p is Some(x) {
     if x.kind == html::Kind::Element {
       chain.push(x)
     }
     top = x
-    p = x.parent
+    match x.parent {
+      Some(par) => {
+        if par.kind == html::Kind::Element {
+          if par.ns == html::Ns::Html && par.tag == "slot" && slot_has_assigned_nodes(par) {
+            return None
+          }
+          match par.get_shadow() {
+            Some(sr) => {
+              match assigned_slot_of(sr, x) {
+                Some(sl) => {
+                  slotted_into = Some((sl, sr))
+                  // Find enclosing tree root of `par` (for `e` selection) without continuing `chain` above `x`.
+                  let mut tr = par
+                  let mut tp = par.parent
+                  while tp is Some(y) {
+                    tr = y
+                    tp = y.parent
+                  }
+                  top = tr
+                  break
+                }
+                None => return None
+              }
+            }
+            None => ()
+          }
+        }
+        p = Some(par)
+      }
+      None => break
+    }
   }
-  // an element inside a shadow tree is styled by its shadow root's own sheets (style elements + adoptedStyleSheets)
   let in_shadow = top.kind == html::Kind::Fragment && top.has_host()
-  // an element of another document (a frame's) is styled by that document's sheets
-  let other = top.kind == html::Kind::Document && !((top).uid == (st.doc).uid)
-  // (a frame's: its own engine, kept with what it matched, as the page's is; a frame's script reading a style (jQuery
-  // asks each element's display as it shows and hides it) made an engine and read every sheet again for each)
+  let other = top.kind == html::Kind::Document && !(top.uid == st.doc.uid)
+  if !in_shadow && !is_rendered_document(top) {
+    return None
+  }
   let framed = if other { frame_engine(top) } else { None }
-  let kept = (!other && !in_shadow) || framed is Some(_)
+  let kept = (!other && !in_shadow && slotted_into.is_none()) || (framed is Some(_) && slotted_into.is_none())
+  let can_resolve = !other || framed is Some(_)
   let e = if in_shadow {
-    let se = css::Engine::new({ width: st.w, height: st.h, media: st.media, dpr: css::media_dpr() })
-    add_sheets(top, se)
-    se
+    shadow_engine_cached(top)
   } else if framed is Some(fe) {
     fe
   } else if other {
@@ -2313,66 +2620,128 @@ fn computed(n : html::Node, prop : String, pseudo~ : String = "") -> String {
   } else {
     match st.engine {
       Some(e) => e
-      None => return ""
+      None => return None
     }
   }
-  // computed styles are kept for the layout they were computed in, each from its parent's
-  let mut style : Option[css::Style] = None
+  // Fast O(1) cache hit for shadow / slotted elements (valid for current (st.version, slot_assign_ver))
+  if !kept && pseudo == "" && chain.length() > 0 {
+    match intmap::get(shadow_styles_cache, n.uid) {
+      Some(cached_s) => return Some((e, cached_s, other, can_resolve))
+      None => ()
+    }
+  }
+  let mut style : Option[css::Style] = match slotted_into {
+    Some((sl, _)) => match compute_style_for(sl, "") {
+      Some((_, sl_s, _, _)) => Some(sl_s)
+      None => return None
+    }
+    None => if in_shadow {
+      match top.get_host() {
+        Some(h) => match compute_style_for(h, "") {
+          Some((_, hs, _, _)) => Some(hs)
+          None => return None
+        }
+        None => return None
+      }
+    } else {
+      None
+    }
+  }
   let mut from = chain.length() - 1
   for i in 0..<chain.length() {
-    if !kept {
-      break
-    }
-    match intmap::get(st.styles, id_of(chain[i])) {
-      Some(s) => {
-        style = Some(s)
-        from = i - 1
-        break
+    if kept {
+      match intmap::get(st.styles, id_of(chain[i])) {
+        Some(s) => {
+          style = Some(s)
+          from = i - 1
+          break
+        }
+        None => ()
       }
-      None => ()
+    } else {
+      match intmap::get(shadow_styles_cache, chain[i].uid) {
+        Some(s) => {
+          style = Some(s)
+          from = i - 1
+          break
+        }
+        None => ()
+      }
     }
   }
   let mut host_se : Option[css::Engine] = None
   for i = from; i >= 0; i = i - 1 {
     let cur_el = chain[i]
+    let slot_in : Option[css::SlottedInput] = if i == chain.length() - 1 {
+      match slotted_into {
+        Some((sl, sr)) => Some(css::SlottedInput::{ engine: shadow_engine_cached(sr), slot: sl })
+        None => None
+      }
+    } else {
+      None
+    }
     style = match cur_el.get_shadow() {
       Some(sr) => {
-        let se = css::Engine::new({ width: st.w, height: st.h, media: st.media, dpr: css::media_dpr() })
-        add_sheets(sr, se)
+        let se = shadow_engine_cached(sr)
         if i == 0 {
           host_se = Some(se)
         }
-        e.style_of_full(cur_el, style, "", Some(se), None)
+        e.style_of_full(cur_el, style, "", Some(se), slot_in)
       }
-      None => e.style_of(cur_el, style)
+      None => match slot_in {
+        Some(_) => e.style_of_full(cur_el, style, "", None, slot_in)
+        None => e.style_of(cur_el, style)
+      }
     }
     match style {
       Some(s) if kept => st.styles.set(id_of(cur_el), s)
+      Some(s) => shadow_styles_cache.set(cur_el.uid, s)
       _ => ()
     }
   }
-  // a pseudo-element's style (getComputedStyle(e, "::before")), from the element's: as its rules say, unanimated
-  // (Proton reads its layout breakpoint from body::before's content, a box it never shows)
   if pseudo != "" {
     if host_se.is_none() {
       match n.get_shadow() {
         Some(sr) => {
-          let se = css::Engine::new({ width: st.w, height: st.h, media: st.media, dpr: css::media_dpr() })
-          add_sheets(sr, se)
-          host_se = Some(se)
+          host_se = Some(shadow_engine_cached(sr))
         }
         None => ()
       }
     }
     return match style {
-      Some(s) =>
-      match e.style_of_full(n, Some(s), pseudo, host_se, None) {
-        Some(ps) => value_text(ps, prop)
-        None => ""
+      Some(s) => match e.style_of_full(n, Some(s), pseudo, host_se, None) {
+        Some(ps) => Some((e, ps, other, can_resolve))
+        None => Some((e, s.anonymous(), other, can_resolve))
       }
-      None => ""
+      None => None
     }
   }
+  match style {
+    Some(s) => Some((e, s, other, can_resolve))
+    None => None
+  }
+}
+
+///|
+fn computed(n : html::Node, prop : String, pseudo~ : String = "") -> String {
+  let (_, s, other, kept) = match compute_style_for(n, pseudo) {
+    Some(v) => v
+    None => return ""
+  }
+  if pseudo != "" {
+    if prop == "content" && (pseudo == "before" || pseudo == "after") && s.get("content").length() == 0 {
+      return "none"
+    }
+    return if prop.starts_with("--") {
+      match s.vars.get(prop) {
+        Some(v) => css::serialize_value(v).trim()
+        None => ""
+      }
+    } else {
+      value_text(s, prop)
+    }
+  }
+  let style : Option[css::Style] = Some(s)
   // (a script reading the style is a style change event: transitions it starts start now)
   match style {
     Some(s) if !other && rendered(s) && in_any_document(n) => {
@@ -2770,6 +3139,16 @@ fn resolved_grid(b : layout::Box, s : css::Style, prop : String, is_col : Bool, 
       }
     }
     None => None
+  }
+}
+
+///|
+/// Lists active custom properties (`--*`) on `n` via `VarMap::active_keys()` (O(active vars), zero tree scan).
+/// Returns `\u0000` when `n` has no active computed style (detached, unslotted light child, or unmatched pseudo).
+fn computed_extra_prop_names(n : html::Node, pseudo~ : String = "") -> String {
+  match compute_style_for(n, pseudo) {
+    Some((_, s, _, _)) => s.vars.active_keys().join("\n")
+    None => "\u{00}"
   }
 }
 
@@ -3611,23 +3990,62 @@ fn subtree_has_doc_named(root : html::Node) -> Bool {
   false
 }
 
-fn subtree_has_active_kind(parent : html::Node) -> Int {
+fn shadow_has_style_or_link(sr : html::Node) -> Bool {
+  let mut i = 0
+  let n = sr.children.length()
+  while i < n {
+    let c = sr.children[i]
+    if c.kind == html::Kind::Element {
+      let t = c.tag
+      if t == "style" || t == "link" {
+        return true
+      }
+      match c.get_shadow() {
+        Some(nsr) => if shadow_has_style_or_link(nsr) { return true }
+        None => ()
+      }
+      if c.children.length() > 0 && shadow_has_style_or_link(c) {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn subtree_has_active_kind(parent : html::Node, include_self_shadow : Bool) -> Int {
+  let mut mask = 0
+  if include_self_shadow {
+    match parent.get_shadow() {
+      Some(sr) => if shadow_has_style_or_link(sr) { mask = mask | 2 }
+      None => ()
+    }
+  }
   let mut i = 0
   let n = parent.children.length()
   while i < n {
     let c = parent.children[i]
     if c.kind == html::Kind::Element {
       let t = c.tag
-      if t == "link" || t == "script" || t == "iframe" {
-        return 1
+      if t == "link" || t == "script" || t == "iframe" || t == "style" {
+        mask = mask | 1
       }
-      if c.children.length() > 0 && subtree_has_active_kind(c) != 0 {
-        return 1
+      if (mask & 2) == 0 {
+        match c.get_shadow() {
+          Some(sr) => if shadow_has_style_or_link(sr) { mask = mask | 2 }
+          None => ()
+        }
+      }
+      if c.children.length() > 0 && mask != 3 {
+        mask = mask | subtree_has_active_kind(c, false)
+      }
+      if mask == 3 {
+        return 3
       }
     }
     i = i + 1
   }
-  0
+  mask
 }
 
 fn bump_version() -> Unit {
@@ -3919,8 +4337,8 @@ fn host_int(op : Int, a : Int, b : Int) -> Int {
       None => 0
     }
     110 | 111 => {
-      if op == 110 && b == 2 {
-        return subtree_has_active_kind(n)
+      if op == 110 && (b == 2 || b == 3) {
+        return subtree_has_active_kind(n, b == 2)
       }
       let k = n.children
       let first = op == 110
@@ -3973,6 +4391,8 @@ fn host_int(op : Int, a : Int, b : Int) -> Int {
         }
         if kind == 1 {
           kind | (ns << 8) | (tag_code(n.tag) << 12)
+        } else if kind == 11 && n.has_host() {
+          kind | 256
         } else {
           kind | (ns << 8)
         }
@@ -4507,7 +4927,16 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
       match st.root {
         Some(root) if xy.length() == 2 =>
         match layout::node_at(root, xy[0], xy[1]) {
-          Some(n) => id_of(svg_target(root, if n.kind == html::Kind::Element { n } else { n.parent.unwrap_or(n) }, xy[0], xy[1])).to_string()
+          Some(n) => {
+            let mut target = if n.kind == html::Kind::Element { n } else { n.parent.unwrap_or(n) }
+            if target.kind == html::Kind::Fragment {
+              match target.get_host() {
+                Some(h) => target = h
+                None => ()
+              }
+            }
+            id_of(svg_target(root, target, xy[0], xy[1])).to_string()
+          }
           None => "0"
         }
         _ => "0"
@@ -4947,7 +5376,11 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
       ""
     }
     61 => {
-      cssom_rules.set(a, s)
+      if b == 1 {
+        let _ = cssom_rules.delete(a)
+      } else {
+        cssom_rules.set(a, s)
+      }
       bump_svg_cache()
       touch()
       ""
@@ -5398,7 +5831,21 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
       path_sb.reset()
       res
     }
-    19 => html::inner_html(at(a))
+    19 =>
+    if b == 0 {
+      html::inner_html(at(a))
+    } else {
+      let sr_uids : Array[Int] = []
+      if s != "" {
+        for part in s.split(",") {
+          let id = css::parse_double(part).to_int()
+          if id > 0 {
+            sr_uids.push(at(id).uid)
+          }
+        }
+      }
+      html::get_html(at(a), b == 2, sr_uids)
+    }
     // an element's or fragment's children all replaced by one text node of s (none when s is ""), as setting
     // textContent does (DOM §4.2.4 "string replace all"), in one call: what ops 10 and 9 do for each, once
     113 => {
@@ -5821,6 +6268,13 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
     } else if b == 2 || b == 3 {
       // b 2, 3: of its ::before, ::after
       computed(at(a), s, pseudo=if b == 2 { "before" } else { "after" })
+    } else if b == 7 {
+      // b 7: named valid pseudo-element in t (e.g. "marker", "first-line", "first-letter", "placeholder", "backdrop")
+      computed(at(a), s, pseudo=t)
+    } else if b == 4 || b == 5 || b == 6 || b == 8 {
+      // b 4, 5, 6, 8: active custom properties (--*) for element, ::before, ::after, or named pseudo in t
+      let pe = if b == 5 { "before" } else if b == 6 { "after" } else if b == 8 { t } else { "" }
+      computed_extra_prop_names(at(a), pseudo=pe)
     } else {
       computed(at(a), s)
     }
@@ -6068,7 +6522,16 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
       _ => id_of(html::parse("<!doctype html><html><head></head><body></body></html>")).to_string()
     }
     32 =>
-    if a == 1 {
+    if a == 2 {
+      if load_style_imports(at(b)) { "1" } else { "0" }
+    } else if a == 3 {
+      if b > 0 {
+        pending_style_loads.v += 1
+      } else if pending_style_loads.v > 0 {
+        pending_style_loads.v -= 1
+      }
+      ""
+    } else if a == 1 {
       let rules = css::sheet_rules(s)
       let b = StringBuilder::new()
       b.write_char('[')
@@ -6129,24 +6592,110 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
       ""
     }
     34 => {
-      touch_at(at(a), children_changed=true, bulk_assets_checked=true)
-      let sr = at(b)
-      invalidate_swept_held_count(at(a))
-      if loose_roots.len() > 0 && loose_roots.contains(sr.uid) {
-        loose_roots.erase(sr.uid)
-        dirty_loose_roots.erase(sr.uid)
-        swept_held_count.erase(sr.uid)
-        loose_root_ctx.erase(sr.uid)
-        if swept_loose_roots.contains(sr.uid) {
-          swept_loose_roots.erase(sr.uid)
-          loose_full_needed.v = true
+      let host = at(a)
+      if b == -2 {
+        // HTMLSlotElement.assign(...nodes): sync manual slot assignments on host side
+        let slot_uid = host.uid
+        match intmap::get(manual_slot_nodes, slot_uid) {
+          Some(old_uids) => {
+            let mut oi = 0
+            while oi < old_uids.length() {
+              let cu = old_uids[oi]
+              if intmap::get(manual_node_slot, cu) == Some(slot_uid) {
+                manual_node_slot.delete(cu)
+              }
+              oi += 1
+            }
+          }
+          None => ()
         }
+        let next_uids : Array[Int] = []
+        if s != "" {
+          let parts = s.split(",")
+          let mut pi = 0
+          while pi < parts.length() {
+            let nid = css::parse_double(parts[pi]).to_int()
+            if nid > 0 {
+              let cn = at(nid)
+              match intmap::get(manual_node_slot, cn.uid) {
+                Some(prev_sl) if prev_sl != slot_uid => {
+                  match intmap::get(manual_slot_nodes, prev_sl) {
+                    Some(prev_arr) => {
+                      let kept_arr : Array[Int] = []
+                      let mut ki = 0
+                      while ki < prev_arr.length() {
+                        if prev_arr[ki] != cn.uid {
+                          kept_arr.push(prev_arr[ki])
+                        }
+                        ki += 1
+                      }
+                      if kept_arr.length() == 0 {
+                        let _ = manual_slot_nodes.delete(prev_sl)
+                      } else {
+                        manual_slot_nodes.set(prev_sl, kept_arr)
+                      }
+                    }
+                    None => ()
+                  }
+                }
+                _ => ()
+              }
+              manual_node_slot.set(cn.uid, slot_uid)
+              next_uids.push(cn.uid)
+            }
+            pi += 1
+          }
+        }
+        if next_uids.length() == 0 {
+          let _ = manual_slot_nodes.delete(slot_uid)
+        } else {
+          manual_slot_nodes.set(slot_uid, next_uids)
+        }
+        slot_assign_ver.v += 1
+        touch()
+        ""
+      } else if b == 0 && s == "claim" {
+        match host.get_shadow() {
+          Some(sr) => {
+            let fl = sr.shadow_flags()
+            if (fl & html::SHADOW_DECLARATIVE) != 0 {
+              sr.set_shadow_flags(fl - html::SHADOW_DECLARATIVE)
+            }
+          }
+          None => ()
+        }
+        ""
+      } else if host.has_shadow() {
+        "ERR"
+      } else {
+        touch_at(host, children_changed=true, bulk_assets_checked=true)
+        let sr = at(b)
+        invalidate_swept_held_count(host)
+        if loose_roots.len() > 0 && loose_roots.contains(sr.uid) {
+          loose_roots.erase(sr.uid)
+          dirty_loose_roots.erase(sr.uid)
+          swept_held_count.erase(sr.uid)
+          loose_root_ctx.erase(sr.uid)
+          if swept_loose_roots.contains(sr.uid) {
+            swept_loose_roots.erase(sr.uid)
+            loose_full_needed.v = true
+          }
+        }
+        host.set_shadow(Some(sr))
+        sr.set_host(Some(host))
+        let mode_val = if s == "" { "open" } else { s }
+        let fl = if t != "" {
+          css::parse_double(t).to_int()
+        } else if mode_val == "closed" {
+          html::SHADOW_CLOSED
+        } else {
+          0
+        }
+        sr.set_shadow_flags(fl)
+        sr.push_attr({ prefix: "", name: "mode", value: mode_val, ns: "" })
+        html::bump_tree_changes()
+        ""
       }
-      at(a).set_shadow(Some(sr))
-      sr.set_host(Some(at(a)))
-      sr.push_attr({ prefix: "", name: "mode", value: if s == "" { "open" } else { s }, ns: "" })
-      html::bump_tree_changes()
-      ""
     }
     36 => {
       let n = html::Node::new(html::Kind::Doctype)
@@ -6173,10 +6722,19 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
       }
     }
     39 =>
-    // an element's shadow root, if it has one: its id and mode
-    match at(a).get_shadow() {
-      Some(r) => id_of(r).to_string() + " " + r.attr("mode").unwrap_or("open")
-      None => "0"
+    if b == 1 {
+      // shadow root -> host id, mode, and shadow_flags
+      let r = at(a)
+      match r.get_host() {
+        Some(h) => id_of(h).to_string() + " " + r.shadow_mode() + " " + r.shadow_flags().to_string()
+        None => "0"
+      }
+    } else {
+      // host -> shadow root id, mode, and shadow_flags
+      match at(a).get_shadow() {
+        Some(r) => id_of(r).to_string() + " " + r.shadow_mode() + " " + r.shadow_flags().to_string()
+        None => "0"
+      }
     }
     38 => {
       // a tree's adopted sheets, kept as its root's text
@@ -6244,16 +6802,152 @@ fn walk_meta_charset(n : html::Node, found : Array[String]) -> Unit {
   }
 }
 
-fn sheet_of(url : String) -> String {
-  match st.sheets.get(url) {
-    Some(t) => t
-    None => {
-      let (body, _) = fc_get(url, resource_type="stylesheet")
-      let t = utf8_decode_lossy(body)
-      st.sheets.set(url, t)
-      t
-    }
+fn mime_essence(ct : String) -> String {
+  let raw = match str_find(ct, ";") {
+    Some(i) => ct.slice(0, i)
+    None => ct
   }
+  strs::to_ascii_lower(raw.trim())
+}
+
+fn data_url_mime_essence(u : String) -> String {
+  let rest = u.slice(5, u.length())
+  let head = match str_find(rest, ",") {
+    Some(i) => rest.slice(0, i)
+    None => return ""
+  }
+  let raw = match str_find(head, ";") {
+    Some(i) => head.slice(0, i)
+    None => head
+  }
+  strs::to_ascii_lower(raw.trim())
+}
+
+fn sheet_mime_allowed(ct : String, req_url : String, final_url : String) -> Bool {
+  let ess = mime_essence(ct)
+  if ess == "" || ess == "text/css" {
+    return true
+  }
+  // CSS Cascade §6.3 / HTML quirks mode: non-text/css MIME is allowed ONLY in quirks mode when
+  // both the request URL and final response URL are same-origin with the document.
+  if st.doc.is_quirks() {
+    let doc_orig = origin_of(st.url)
+    return doc_orig != "" && origin_of(req_url) == doc_orig && origin_of(final_url) == doc_orig
+  }
+  false
+}
+
+fn fetch_sheet_entry(url : String, base : String, changed : Ref[Bool]) -> SheetEntry {
+  match st.sheet_entries.get(url) {
+    Some(entry) => return entry
+    None => ()
+  }
+  // Preserve pre-populated test sheets (st.sheets.set in unit tests)
+  match st.sheets.get(url) {
+    Some(t) => {
+      let entry = SheetEntry::{ ok: true, text: t, final_url: url }
+      st.sheet_entries.set(url, entry)
+      return entry
+    }
+    None => ()
+  }
+  let entry = if url.starts_with("data:") {
+    let ess = data_url_mime_essence(url)
+    if ess != "" && ess != "text/css" {
+      SheetEntry::{ ok: false, text: "", final_url: url }
+    } else {
+      match url::data_url_bytes(url) {
+        Option::Some(b) => SheetEntry::{ ok: true, text: utf8_decode_lossy(b), final_url: url }
+        Option::None => SheetEntry::{ ok: false, text: "", final_url: url }
+      }
+    }
+  } else if url.starts_with("file://") {
+    // Security gate: only file:// documents/stylesheets may load file:// @import targets.
+    if base.starts_with("file://") {
+      let path = file_url_to_path(url)
+      match posix_read_bytes(path) {
+        Option::Some(b) => SheetEntry::{ ok: true, text: utf8_decode_lossy(b), final_url: url }
+        Option::None => SheetEntry::{ ok: false, text: "", final_url: url }
+      }
+    } else {
+      SheetEntry::{ ok: false, text: "", final_url: url }
+    }
+  } else if url.starts_with("http://") || url.starts_with("https://") {
+    let (status, ct, body, fin) = fc_get_sheet(url)
+    if status >= 200 && status < 300 && sheet_mime_allowed(ct, url, fin) {
+      SheetEntry::{ ok: true, text: utf8_decode_lossy(body), final_url: fin }
+    } else {
+      SheetEntry::{ ok: false, text: "", final_url: fin }
+    }
+  } else {
+    SheetEntry::{ ok: false, text: "", final_url: url }
+  }
+  st.sheet_entries.set(url, entry)
+  if entry.ok {
+    st.sheets.set(url, entry.text)
+    changed.v = true
+  }
+  entry
+}
+
+fn load_style_imports_rec(
+  text : String,
+  e : css::Engine,
+  base : String,
+  depth : Int,
+  changed : Ref[Bool],
+) -> Bool {
+  if depth >= 4 || text == "" {
+    return true
+  }
+  let items = css::sheet_preamble(text)
+  let mut ok = true
+  let mut i = 0
+  while i < items.length() {
+    match items[i] {
+      css::SheetPreamble::LayerStmt(_) => ()
+      css::SheetPreamble::ImportRule(r) => {
+        if e.import_applies(r) {
+          let full = fetch::resolve(base, r.url)
+          let entry = fetch_sheet_entry(full, base, changed)
+          if entry.ok {
+            if !load_style_imports_rec(entry.text, e, entry.final_url, depth + 1, changed) {
+              ok = false
+            }
+          } else {
+            ok = false
+          }
+        }
+      }
+    }
+    i += 1
+  }
+  ok
+}
+
+fn load_style_imports(n : html::Node) -> Bool {
+  if n.kind != html::Kind::Element || n.tag != "style" || !css_style(n) {
+    return true
+  }
+  let text = match intmap::get(cssom_rules, n.js_id) {
+    Some(t) if n.js_id != 0 => t
+    _ => html::text_content(n)
+  }
+  let top = top_ancestor(n)
+  let base = doc_base_url(top, st.url)
+  let e = css::Engine::new({ width: st.w, height: st.h, media: st.media, dpr: css::media_dpr() })
+  let changed : Ref[Bool] = Ref::{ v: false }
+  let ok = load_style_imports_rec(text, e, base, 0, changed)
+  if changed.v {
+    touch()
+  }
+  ok
+}
+
+fn sheet_of(url : String) -> String {
+  let dummy : Ref[Bool] = Ref::{ v: false }
+  let entry = fetch_sheet_entry(url, st.url, dummy)
+  if entry.ok { entry.text } else { "" }
 }
 
 ///|
@@ -6299,10 +6993,12 @@ fn add_css_host(text : String, e : css::Engine, base : String, depth : Int, scop
         css::SheetPreamble::ImportRule(r) => {
           if e.import_applies(r) {
             let full = (page_sheets.resolve)(base, r.url)
-            let sub = (page_sheets.sheet_of)(full)
+            let dummy : Ref[Bool] = Ref::{ v: false }
+            let entry = fetch_sheet_entry(full, base, dummy)
+            let sub = if entry.ok { entry.text } else { "" }
             match r.layer {
-              Some(l) => e.in_layer(l, fn() { add_css_host(sub, e, full, depth + 1, scope_owner=scope_owner) })
-              None => add_css_host(sub, e, full, depth + 1, scope_owner=scope_owner)
+              Some(l) => e.in_layer(l, fn() { add_css_host(sub, e, entry.final_url, depth + 1, scope_owner=scope_owner) })
+              None => add_css_host(sub, e, entry.final_url, depth + 1, scope_owner=scope_owner)
             }
           }
         }
@@ -6399,8 +7095,13 @@ fn add_sheets_walk(
         match n.attr("href") {
           Some(href) if href != "" => {
             let full = (page_sheets.resolve)(base, href)
-            let text = (page_sheets.sheet_of)(full)
-            add_one(text, full, css::scope_owner_of(n))
+            let dummy : Ref[Bool] = Ref::{ v: false }
+            let entry = fetch_sheet_entry(full, base, dummy)
+            if entry.ok {
+              add_one(entry.text, entry.final_url, css::scope_owner_of(n))
+            } else {
+              record_empty()
+            }
           }
           _ => record_empty()
         }
@@ -8628,6 +9329,7 @@ fn discard_detached_child(c : html::Node) -> Unit {
     }
   }
   if !c.is_of_template() && !html::held_in(c) {
+    cleanup_manual_slot_subtree(c)
     html::cut_detached(c)
   } else {
     note_loose_subtree(c)
@@ -8777,6 +9479,7 @@ fn loose_visit_root(uid : Int) -> Unit {
           swept_loose_roots.erase(uid)
           swept_held_count.erase(uid)
           if !r.is_of_template() {
+            cleanup_manual_slot_subtree(r)
             html::cut_detached(r)
           }
         } else {
@@ -8936,6 +9639,7 @@ fn reap_dead_ctx_loose_roots(dead_ctx : Int) -> Unit {
             if swept_loose_roots.len() > 0 { swept_loose_roots.erase(uid) }
             if swept_held_count.len() > 0 { swept_held_count.erase(uid) }
             loose_root_ctx.erase(uid)
+            cleanup_manual_slot_subtree(r)
             reap_and_cut_single_ctx(r, dead_ctx, ctx_len)
             continue
           }
@@ -8952,6 +9656,7 @@ fn reap_dead_ctx_loose_roots(dead_ctx : Int) -> Unit {
             if swept_loose_roots.len() > 0 { swept_loose_roots.erase(uid) }
             if swept_held_count.len() > 0 { swept_held_count.erase(uid) }
             if loose_root_ctx.len() > 0 { loose_root_ctx.erase(uid) }
+            cleanup_manual_slot_subtree(r)
             reap_and_cut_single_ctx(r, dead_ctx, ctx_len)
             continue
           }
@@ -8972,6 +9677,7 @@ fn reap_dead_ctx_loose_roots(dead_ctx : Int) -> Unit {
             false
           }
           if !keep_leaf {
+            cleanup_manual_slot_uid(uid)
             loose_roots.erase(uid)
             if dirty_loose_roots.len() > 0 { dirty_loose_roots.erase(uid) }
             if swept_loose_roots.len() > 0 { swept_loose_roots.erase(uid) }
@@ -8990,6 +9696,7 @@ fn reap_dead_ctx_loose_roots(dead_ctx : Int) -> Unit {
           swept_held_count.erase(uid)
           loose_root_ctx.erase(uid)
           if !r.is_of_template() {
+            cleanup_manual_slot_subtree(r)
             html::cut_detached(r)
           }
         } else {
@@ -9242,8 +9949,11 @@ fn loose_ib_visit_root(uid : Int, ctx : Int, ctx_len : Int) -> Unit {
           swept_loose_roots.erase(uid)
           swept_held_count.erase(uid)
           loose_root_ctx.erase(uid)
-          if r.children.length() > 0 && !r.is_of_template() {
-            html::cut_detached(r)
+          if !r.is_of_template() {
+            cleanup_manual_slot_subtree(r)
+            if r.children.length() > 0 {
+              html::cut_detached(r)
+            }
           }
         }
         return
@@ -9278,6 +9988,7 @@ fn loose_ib_visit_root(uid : Int, ctx : Int, ctx_len : Int) -> Unit {
             swept_held_count.erase(uid)
             loose_root_ctx.erase(uid)
             if !r.is_of_template() {
+              cleanup_manual_slot_subtree(r)
               html::cut_detached(r)
             }
           }
@@ -9431,6 +10142,7 @@ fn release_ids_from_intbuf(count : Int) -> Unit {
             }
             fids.push(i)
             if r.children.length() == 0 && (r.rare is None || (!r.has_shadow() && !r.has_template_content())) {
+              cleanup_manual_slot_uid(r.uid)
               if !r.is_of_template() && has_loose && loose_roots.contains(r.uid) {
                 loose_roots.erase(r.uid)
                 if dirty_loose_roots.len() > 0 { dirty_loose_roots.erase(r.uid) }
@@ -9454,6 +10166,7 @@ fn release_ids_from_intbuf(count : Int) -> Unit {
                           if swept_loose_roots.len() > 0 { swept_loose_roots.erase(last_root_uid) }
                           if loose_root_ctx.len() > 0 { loose_root_ctx.erase(last_root_uid) }
                         }
+                        cleanup_manual_slot_subtree(lr)
                         html::cut_detached(lr)
                         direct_cut = true
                       }
@@ -9499,6 +10212,7 @@ fn release_ids_from_intbuf(count : Int) -> Unit {
               if swept_loose_roots.len() > 0 { swept_loose_roots.erase(last_root_uid) }
               if loose_root_ctx.len() > 0 { loose_root_ctx.erase(last_root_uid) }
             }
+            cleanup_manual_slot_subtree(lr)
             html::cut_detached(lr)
             direct_cut = true
           }
@@ -9636,6 +10350,7 @@ fn query_star_kn_to_intbuf(from : html::Node) -> String {
 /// The document changed: its layout and the styles kept are made again when next needed.
 fn touch() -> Unit {
   layout::style_changed()
+  clear_shadow_caches()
   // (a change not at one node: every element matches its rules again)
   match st.engine {
     Some(e) => e.forget_all()
@@ -10240,6 +10955,11 @@ pub fn load(
   pictures_ver.v += 1
   fonts_ver.v += 1
   // (and its fonts got ahead that its layout never took)
+  st.sheet_entries.clear()
+  manual_slot_nodes.clear()
+  manual_node_slot.clear()
+  clear_shadow_caches()
+  slot_assign_ver.v += 1
   fc_forget()
   fonts_ahead.clear()
   fonts_ahead_for.v = ([], 0)
@@ -10299,6 +11019,7 @@ pub fn load(
   changed_whole.v = false
   cur_ctx.v = 0
   load_waited.v = -1
+  pending_style_loads.v = 0
   messages.clear()
   js::set_origin(0, origin_of(st.url))
   run_prelude()
@@ -10760,10 +11481,11 @@ pub fn has_active_raf() -> Bool {
 }
 
 let load_waited : Ref[Int] = Ref::{ v: -1 }
+let pending_style_loads : Ref[Int] = Ref::{ v: 0 }
 
 ///|
 fn frames_waiting() -> Bool {
-  to_start.length() > 0 || to_fetch.length() > 0
+  to_start.length() > 0 || to_fetch.length() > 0 || pending_style_loads.v > 0
 }
 
 ///|
@@ -11304,7 +12026,7 @@ pub fn act(verb : String, selector : String, text : String) -> Hit {
   // shortcuts listen on the document for keys pressed outside its fields)
   if verb == "key" && selector == "" {
     let id = css::parse_double(
-      js::run("String((document.activeElement && document.activeElement._id) || (document.body && document.body._id) || 0)"),
+      js::run("String(((document._active && document._active.isConnected ? document._active : document.activeElement) && (document._active && document._active.isConnected ? document._active : document.activeElement)._id) || (document.body && document.body._id) || 0)"),
     ).to_int()
     return if id > 0 { press_key(id, text) } else { Nothing }
   }
@@ -13210,6 +13932,7 @@ fn release_id_list(ids : Array[Int]) -> Unit {
             free_ids.push(i)
             // (each tree once: what it holds is walked once however many of its nodes go)
             if r.children.length() == 0 && (r.rare is None || (!r.has_shadow() && !r.has_template_content())) {
+              cleanup_manual_slot_uid(r.uid)
               if !r.is_of_template() && loose_roots.len() > 0 {
                 loose_roots.erase(r.uid)
                 dirty_loose_roots.erase(r.uid)
@@ -13256,6 +13979,7 @@ fn release_id_list(ids : Array[Int]) -> Unit {
               if swept_loose_roots.len() > 0 { swept_loose_roots.erase(last_root_uid) }
               if loose_root_ctx.len() > 0 { loose_root_ctx.erase(last_root_uid) }
             }
+            cleanup_manual_slot_subtree(lr)
             html::cut_detached(lr)
             direct_cut = true
           }
@@ -13311,6 +14035,7 @@ fn release_finish_roots(release_roots : Array[html::Node]) -> Unit {
           if swept_loose_roots.len() > 0 { swept_loose_roots.erase(r.uid) }
           if loose_root_ctx.len() > 0 { loose_root_ctx.erase(r.uid) }
         }
+        cleanup_manual_slot_subtree(r)
         html::cut_detached(r)
       }
     } else if swept_held_count.len() > 0 {
