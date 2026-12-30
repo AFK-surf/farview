@@ -3273,15 +3273,122 @@ fn fast_frag_tag_eq(s : String, start : Int, end : Int, tag : String) -> Bool {
   true
 }
 
+// Simple fragments contain only HTML elements and text (empty tag).
+// The snapshot has no parent links, wrappers or live mutable attributes.
+struct ParsedNode {
+  tag : String
+  text : String
+  attrs : Array[Attr]
+  children : Array[ParsedNode]
+}
+
+struct ParsedBody {
+  tag : String
+  attrs : Array[Attr]
+  opening : String
+  source : String
+  children : Array[ParsedNode]
+}
+
+// One fragment per page, populated only after a second large write to
+// the same context. Match disjoint spans (at most 64 KiB in total).
+pub struct FragmentCache {
+  mut context_uid : Int
+  mut bodies : Array[ParsedBody]
+}
+
+pub fn FragmentCache::new() -> FragmentCache {
+  { context_uid: -1, bodies: [] }
+}
+
+pub fn FragmentCache::clear(self : FragmentCache) -> Unit {
+  self.context_uid = -1
+  self.bodies.clear()
+}
+
+let no_bodies : Array[ParsedBody] = []
+let no_parsed_children : Array[ParsedNode] = []
+
+fn parsed_children(n : Node) -> Array[ParsedNode] {
+  let ch = n.children
+  if ch.length() == 0 {
+    return no_parsed_children
+  }
+  let result : Array[ParsedNode] = Array::with_capacity(ch.length())
+  for c in ch {
+    result.push(ParsedNode::{
+      tag: c.tag,
+      text: c.data,
+      attrs: if c.attrs.length() > 0 { clone_attrs(c.attrs) } else { EMPTY_ATTRS },
+      children: parsed_children(c),
+    })
+  }
+  result
+}
+
+fn restore_children(parent : Node, items : Array[ParsedNode]) -> Unit {
+  let children : Array[Node] = Array::with_capacity(items.length())
+  for i, item in items {
+    let c = if item.tag == "" {
+      Node::text(item.text)
+    } else {
+      Node::element(Html, item.tag, if item.attrs.length() > 0 { clone_attrs(item.attrs) } else { EMPTY_ATTRS })
+    }
+    c.pos = i
+    c.parent = Some(parent)
+    if item.children.length() > 0 {
+      restore_children(c, item.children)
+    }
+    if c.rare.is_some() { parent.note_child_kinds(c) }
+    children.push(c)
+  }
+  parent.children = children
+}
+
 ///| General HTML5-equivalent fast-path fragment parser for well-formed simple HTML fragments.
 ///| Returns `None` on any edge case (entities, comments, non-whitelisted tags, implicit closes,
 ///| unclosed tags, rawtext/table/foreign contexts) so callers fall back to `parse_fragment`.
-pub fn try_parse_fragment_fast(s : String, context : Node) -> Option[Array[Node]] {
+pub fn try_parse_fragment_fast(
+  s : String,
+  context : Node,
+  cache~ : Option[FragmentCache] = None,
+) -> Option[Array[Node]] {
   if !fast_frag_ctx_ok(context) {
     return None
   }
+  let roots : Array[Node] = []
+  let use_cache = if s.length() >= 1024 && s.length() <= 65536 && cache is Some(c) {
+    if c.context_uid == context.uid {
+      cache
+    } else {
+      c.clear()
+      c.context_uid = context.uid
+      None
+    }
+  } else { None }
+  let prev = if use_cache is Some(c) { c.bodies } else { no_bodies }
+  let saved : Array[ParsedBody] = if use_cache.is_some() { [] } else { no_bodies }
+  let result = parse_simple_fragment(s, roots, use_cache.is_some(), prev, saved)
+  if result.is_none() {
+    // Discard speculative parent/child cycles before the full parser runs.
+    for r in roots { cut_detached(r) }
+  } else if use_cache is Some(c) {
+    c.bodies = saved
+  }
+  result
+}
+
+fn parse_simple_fragment(
+  s : String,
+  root_children : Array[Node],
+  cached : Bool,
+  prev : Array[ParsedBody],
+  saved : Array[ParsedBody],
+) -> Option[Array[Node]] {
+  let mut body_start = 0
+  let mut tag_start = 0
+  let mut cursor = 0
   let n = s.length()
-  let root_children : Array[Node] = []
   let stack : Array[Node] = []
   let mut open_p = 0
   let mut open_a = 0
@@ -3413,6 +3520,19 @@ pub fn try_parse_fragment_fast(s : String, context : Node) -> Option[Array[Node]
           }
           i = i + 1
         }
+        if cached && slen == 1 {
+          if i - body_start >= 64 {
+            saved.push(ParsedBody::{
+              tag: ttag,
+              attrs: clone_attrs(top.attrs),
+              opening: s.slice(tag_start, body_start),
+              source: s.slice(body_start, i),
+              children: parsed_children(top),
+            })
+          }
+          // Never compare a large old body with unbounded small siblings.
+          cursor += 1
+        }
         let _ = stack.pop()
         if (open_p | open_a | open_btn | open_form | open_label | open_heading) != 0 {
           if ttag == "p" {
@@ -3473,6 +3593,26 @@ pub fn try_parse_fragment_fast(s : String, context : Node) -> Option[Array[Node]
           let ptag = stack[slen - 1].tag
           if (tcls == 3 && ptag == "li") || (tcls == 4 && (ptag == "dt" || ptag == "dd")) {
             return None
+          }
+        }
+        if cached && slen == 0 && !is_void {
+          tag_start = tstart - 1
+          // Only a complete, previously accepted top-level element is
+          // interchangeable here. There are no open ancestor constraints.
+          if cursor < prev.length() {
+            let item = prev[cursor]
+            let middle = tag_start + item.opening.length()
+            let end = middle + item.source.length()
+            if end <= n && s.slice(tag_start, middle) == item.opening && s.slice(middle, end) == item.source {
+              let fresh = Node::element(Html, item.tag, clone_attrs(item.attrs))
+              restore_children(fresh, item.children)
+              fresh.pos = root_children.length()
+              root_children.push(fresh)
+              saved.push(item)
+              cursor += 1
+              i = end
+              continue
+            }
           }
         }
         // Parse attributes
@@ -3648,6 +3788,31 @@ pub fn try_parse_fragment_fast(s : String, context : Node) -> Option[Array[Node]
           par.push_child(el)
         }
         if !is_void {
+          if cached && slen == 0 {
+            // If only attributes changed, keep the freshly parsed opening
+            // and match through the end tag. Look ahead one entry for a deletion.
+            body_start = i
+            let mut k = cursor
+            while k < prev.length() && k <= cursor + 1 {
+              let old = prev[k]
+              let end = i + old.source.length()
+              if old.tag == tag && end <= n && s.slice(i, end) == old.source {
+                restore_children(el, old.children)
+                // Retain the new opening so earlier, larger attribute values
+                // cannot accumulate across successive replacements.
+                saved.push(ParsedBody::{
+                  tag, attrs: clone_attrs(el.attrs),
+                  opening: s.slice(tag_start, i),
+                  source: old.source, children: old.children,
+                })
+                cursor = k + 1
+                i = end
+                break
+              }
+              k += 1
+            }
+            if i != body_start { continue }
+          }
           stack.push(el)
           if tcls >= 5 {
             if tcls == 5 { open_p = open_p + 1 }

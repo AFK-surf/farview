@@ -141,25 +141,47 @@ fn note_loose_subtree(r : html::Node) -> Unit {
   }
 }
 
-fn id_of_connected(n : html::Node) -> Int {
-  if n.js_id == 0 {
-    match free_ids.pop() {
-      Some(slot) if slot > 0 && slot < st.nodes.length() => {
-        st.nodes[slot] = Some(n)
-        if slot < id_owner_ctx.length() {
-          id_owner_ctx[slot] = cur_ctx.v
-        }
-        n.js_id = slot
+// Borrow the wrapper tables once for a whole connected-tree traversal.
+// No script runs while the int buffer is filled.
+struct StarQuery {
+  nodes : Array[Option[html::Node]]
+  free : Array[Int]
+  owners : Array[Int]
+  ctx : Int
+  codes : Map[String, Int]
+  in_loose : Bool
+  cap : Int
+  mut pos : Int
+}
+
+fn assign_node_id(
+  n : html::Node,
+  nodes : Array[Option[html::Node]],
+  free : Array[Int],
+  owners : Array[Int],
+  ctx : Int,
+) -> Unit {
+  match free.pop() {
+    Some(slot) if slot > 0 && slot < nodes.length() => {
+      nodes[slot] = Some(n)
+      if slot < owners.length() {
+        owners[slot] = ctx
       }
-      _ => {
-        st.nodes.push(Some(n))
-        id_owner_ctx.push(cur_ctx.v)
-        n.js_id = st.nodes.length() - 1
-      }
+      n.js_id = slot
     }
-    n.mark_ancestors_loose()
-  } else if n.js_id > 0 && n.js_id < id_owner_ctx.length() && id_owner_ctx[n.js_id] != cur_ctx.v {
-    id_owner_ctx[n.js_id] = -1
+    _ => {
+      nodes.push(Some(n))
+      owners.push(ctx)
+      n.js_id = nodes.length() - 1
+    }
+  }
+}
+
+fn StarQuery::id_of_connected(q : StarQuery, n : html::Node) -> Int {
+  if n.js_id == 0 {
+    assign_node_id(n, q.nodes, q.free, q.owners, q.ctx)
+  } else if n.js_id > 0 && n.js_id < q.owners.length() && q.owners[n.js_id] != q.ctx {
+    q.owners[n.js_id] = -1
     cross_ctx_seen.v = true
   }
   n.js_id
@@ -167,20 +189,7 @@ fn id_of_connected(n : html::Node) -> Int {
 
 fn id_of(n : html::Node) -> Int {
   if n.js_id == 0 {
-    match free_ids.pop() {
-      Some(slot) if slot > 0 && slot < st.nodes.length() => {
-        st.nodes[slot] = Some(n)
-        if slot < id_owner_ctx.length() {
-          id_owner_ctx[slot] = cur_ctx.v
-        }
-        n.js_id = slot
-      }
-      _ => {
-        st.nodes.push(Some(n))
-        id_owner_ctx.push(cur_ctx.v)
-        n.js_id = st.nodes.length() - 1
-      }
-    }
+    assign_node_id(n, st.nodes, free_ids, id_owner_ctx, cur_ctx.v)
     n.mark_ancestors_loose()
     if n.parent is None && !n.has_host() && (n.kind != html::Kind::Document || !shown_root(n)) {
       loose_roots.set(n.uid, n)
@@ -280,13 +289,17 @@ fn sb_write_int(b : StringBuilder, v : Int) -> Unit {
 }
 
 fn el_kn(c : html::Node) -> Int {
+  encode_el_kn(c, tag_codes)
+}
+
+fn encode_el_kn(c : html::Node, codes : Map[String, Int]) -> Int {
   let ns = match c.ns {
     Html => 0
     Svg => 1
     MathMl => 2
     Other => 3
   }
-  1 | (ns << 8) | (tag_code(c.tag) << 12)
+  1 | (ns << 8) | (lookup_tag_code(codes, c.tag) << 12)
 }
 
 fn csv_with_kn(list : Array[html::Node]) -> String {
@@ -344,6 +357,8 @@ fn csv(list : Array[html::Node]) -> String {
   csv_sb.reset()
   out
 }
+
+let fragment_cache : html::FragmentCache = html::FragmentCache::new()
 
 ///|
 /// Documents (main or iframe, by uid) confirmed to contain no `<base>` element; cleared whenever
@@ -436,6 +451,13 @@ struct AttrIndex {
   dirty : Map[String, Bool]
 }
 
+// The subtree hint is a wrapper slot and its uid, not a strong reference.
+// The last field records a first-only read since the last replacement.
+enum ClassRebuild {
+  FullClassScan
+  LocalClassScan(Int, Int, Bool)
+}
+
 struct ClassIndex {
   mut root_uid : Int
   mut tree_ver : Int
@@ -443,7 +465,7 @@ struct ClassIndex {
   mut seen_root_uid : Int
   mut seen_insert_ver : Int
   map : Map[String, Array[html::Node]]
-  dirty : Map[String, Bool]
+  dirty : Map[String, ClassRebuild]
 }
 
 let attr_index_gen : Ref[Int] = Ref::{ v: 1 }
@@ -493,7 +515,7 @@ fn is_class_ws(c : Int) -> Bool {
   c <= 32 && (c == 32 || (c >= 9 && c <= 13 && c != 11))
 }
 
-fn class_idx_mark_tokens_dirty(idx : ClassIndex, cv : String) -> Unit {
+fn class_idx_mark_tokens_dirty(idx : ClassIndex, target : html::Node, cv : String) -> Unit {
   let n = cv.length()
   let mut i = 0
   while i < n {
@@ -506,8 +528,27 @@ fn class_idx_mark_tokens_dirty(idx : ClassIndex, cv : String) -> Unit {
     }
     if i > start {
       let tok = if start == 0 && i == n { cv } else { cv.slice(start, i) }
-      let _ = idx.map.remove(tok)
-      idx.dirty.set(tok, true)
+      match idx.dirty.get(tok) {
+        Some(FullClassScan) => ()
+        Some(LocalClassScan(_, uid, read)) =>
+        if uid != target.uid || target.js_id <= 0 {
+          idx.dirty.set(tok, FullClassScan)
+        } else if read {
+          idx.dirty.set(tok, LocalClassScan(target.js_id, uid, false))
+        }
+        None => {
+          // Descendants are contiguous in tree order. If both ends are
+          // inside target, replacing its children cannot miss an outside hit.
+          let local = if target.js_id > 0 && idx.tree_ver == html::tree_changes_count() {
+            match idx.map.get(tok) {
+              None => true
+              Some(a) => a.length() > 0 && is_descendant_of_uid(a[0], target.uid) && is_descendant_of_uid(a[a.length() - 1], target.uid)
+            }
+          } else { false }
+          let _ = idx.map.remove(tok)
+          idx.dirty.set(tok, if local { LocalClassScan(target.js_id, target.uid, false) } else { FullClassScan })
+        }
+      }
     }
   }
 }
@@ -557,7 +598,7 @@ fn class_idx_mark_diff_tokens(idx : ClassIndex, a : String, b : String) -> Unit 
       let tok = if start == 0 && i == n { a } else { a.slice(start, i) }
       if !class_str_has_tok(b, tok) {
         let _ = idx.map.remove(tok)
-        idx.dirty.set(tok, true)
+        idx.dirty.set(tok, FullClassScan)
       }
     }
   }
@@ -607,7 +648,10 @@ fn class_idx_insert_tokens_into(
     }
     if i > start {
       let tok = if start == 0 && i == len { cv } else { cv.slice(start, i) }
-      if !idx.dirty.contains(tok) {
+      if idx.dirty.contains(tok) {
+        // An arbitrary insertion can add matches outside a previous scope.
+        idx.dirty.set(tok, FullClassScan)
+      } else {
         if is_append && clean_tree {
           match idx.map.get(tok) {
             None => idx.map.set(tok, [n])
@@ -622,7 +666,7 @@ fn class_idx_insert_tokens_into(
                     arr.push(n)
                   } else {
                     let _ = idx.map.remove(tok)
-                    idx.dirty.set(tok, true)
+                    idx.dirty.set(tok, FullClassScan)
                   }
                 }
               }
@@ -630,7 +674,7 @@ fn class_idx_insert_tokens_into(
           }
         } else {
           let _ = idx.map.remove(tok)
-          idx.dirty.set(tok, true)
+          idx.dirty.set(tok, FullClassScan)
         }
       }
     }
@@ -710,15 +754,15 @@ fn class_idx_on_insert(parent : html::Node, inserted : html::Node, is_append : B
   }
 }
 
-fn class_idx_mark_subtree_dirty_one(idx : ClassIndex, n : html::Node) -> Unit {
+fn class_idx_mark_subtree_dirty_one(idx : ClassIndex, target : html::Node, n : html::Node) -> Unit {
   if n.kind == html::Kind::Element && n.attrs.length() > 0 {
     if n.class_bloom_valid {
       if n.class_bloom != 0L {
-        class_idx_mark_tokens_dirty(idx, n.class_val)
+        class_idx_mark_tokens_dirty(idx, target, n.class_val)
       }
     } else {
       match n.attr("class") {
-        Some(cv) => class_idx_mark_tokens_dirty(idx, cv)
+        Some(cv) => class_idx_mark_tokens_dirty(idx, target, cv)
         None => ()
       }
     }
@@ -729,7 +773,7 @@ fn class_idx_mark_subtree_dirty_one(idx : ClassIndex, n : html::Node) -> Unit {
   while i < len {
     let c = ch[i]
     if c.kind == html::Kind::Element || c.kind == html::Kind::Fragment {
-      class_idx_mark_subtree_dirty_one(idx, c)
+      class_idx_mark_subtree_dirty_one(idx, target, c)
     }
     i += 1
   }
@@ -748,7 +792,7 @@ fn class_idx_mark_subtrees_dirty(target : html::Node, rch : Array[html::Node]) -
     let c = rch[ri]
     if c.kind == html::Kind::Element || c.kind == html::Kind::Fragment {
       if a_hit {
-        class_idx_mark_subtree_dirty_one(class_idx_a, c)
+        class_idx_mark_subtree_dirty_one(class_idx_a, target, c)
         if class_idx_a.root_uid < 0 {
           a_hit = false
         } else if class_idx_a.dirty.length() > 64 {
@@ -759,7 +803,7 @@ fn class_idx_mark_subtrees_dirty(target : html::Node, rch : Array[html::Node]) -
         }
       }
       if b_hit {
-        class_idx_mark_subtree_dirty_one(class_idx_b, c)
+        class_idx_mark_subtree_dirty_one(class_idx_b, target, c)
         if class_idx_b.root_uid < 0 {
           b_hit = false
         } else if class_idx_b.dirty.length() > 64 {
@@ -836,9 +880,25 @@ fn class_index_lookup(root : html::Node, cls : String, cls_mask : Int64, first :
   let tc = html::tree_changes_count()
   let iv = class_insert_gen.v
   if idx.root_uid == ruid && idx.insert_ver == iv {
-    if idx.dirty.contains(cls) {
+    if idx.dirty.get(cls) is Some(rebuild) {
+      let mut from = root
+      if rebuild is LocalClassScan(slot, uid, read) && slot < st.nodes.length() && idx.tree_ver == tc {
+        if st.nodes[slot] is Some(n) && n.uid == uid && (uid == ruid || is_descendant_of_uid(n, ruid)) {
+          // Only the first read can stop early. Repeated reads of a late
+          // match should amortize the walk over a complete ordered bucket.
+          if first && !read {
+            if query_walk_class(n, cls, cls_mask, true, out) {
+              idx.dirty.set(cls, LocalClassScan(slot, uid, true))
+            } else {
+              let _ = idx.dirty.remove(cls)
+            }
+            return
+          }
+          from = n
+        }
+      }
       let bucket : Array[html::Node] = []
-      let _ = query_walk_class(root, cls, cls_mask, false, bucket)
+      let _ = query_walk_class(from, cls, cls_mask, false, bucket)
       if bucket.length() == 0 {
         let _ = idx.map.remove(cls)
       } else {
@@ -3925,12 +3985,16 @@ let tag_codes : Map[String, Int] = Map::new()
 
 ///|
 fn tag_code(t : String) -> Int {
-  match tag_codes.get(t) {
+  lookup_tag_code(tag_codes, t)
+}
+
+fn lookup_tag_code(codes : Map[String, Int], t : String) -> Int {
+  match codes.get(t) {
     Some(c) => c
     None => {
       let c = tag_names.length()
       tag_names.push(t)
-      tag_codes[t] = c
+      codes[t] = c
       c
     }
   }
@@ -6153,7 +6217,7 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
           let asset_adds0 = html::asset_adds_count()
           let struct_asset_adds0 = html::struct_asset_adds_count()
           let class_adds0 = html::class_attr_adds_count()
-          let rch = match html::try_parse_fragment_fast(s, context) {
+          let rch = match html::try_parse_fragment_fast(s, context, cache=Some(fragment_cache)) {
             Some(ch) => ch
             None => {
               let root = html::parse_fragment(s, context, true)
@@ -9425,10 +9489,9 @@ struct LooseEmitState {
   mut tree_count : Int
   mut has_template : Bool
   mut has_other_ctx : Bool
-  mut has_shared_ctx : Bool
 }
 
-let loose_emit : LooseEmitState = LooseEmitState::{ emitted: 0, tree_started: false, tree_count: 0, has_template: false, has_other_ctx: false, has_shared_ctx: false }
+let loose_emit : LooseEmitState = LooseEmitState::{ emitted: 0, tree_started: false, tree_count: 0, has_template: false, has_other_ctx: false }
 
 fn id_visible_to_cur_ctx(id : Int) -> Bool {
   id > 0 && (id >= id_owner_ctx.length() || id_owner_ctx[id] == cur_ctx.v || id_owner_ctx[id] == -1)
@@ -9829,276 +9892,116 @@ fn loose_trees() -> String {
   out
 }
 
+///| One cursor per sweep. Only a nonempty group consumes a separator.
 struct LooseIntBufState {
+  ctx : Int
+  owners : Array[Int]
+  cap : Int
   mut pos : Int
-  mut cap : Int
-  mut overflow : Bool
+  mut other_ctx : Int
+  mut shared : Bool
+  mut has_template : Bool
 }
 
-let loose_ib : LooseIntBufState = { pos: 0, cap: 0, overflow: false }
-
-unsafe fn loose_ib_emit_held(id : Int, ibp : Ptr) -> Unit {
-  if loose_ib.overflow {
-    return
-  }
-  loose_emit.tree_count += 1
-  if !loose_emit.tree_started {
-    if loose_emit.emitted > 0 {
-      if loose_ib.pos + 2 > loose_ib.cap {
-        loose_ib.overflow = true
-        return
+unsafe fn loose_ib_emit_subtree(buf : LooseIntBufState, n : html::Node, ibp : Ptr) -> Bool {
+  let id = n.js_id
+  if id > 0 {
+    let owner = if id < buf.owners.length() { buf.owners[id] } else { buf.ctx }
+    if owner == buf.ctx || owner < 0 {
+      if buf.pos >= buf.cap {
+        return false
       }
-      ptr_write_i32(ibp, (loose_ib.pos * 4).to_int64(), -1)
-      loose_ib.pos += 1
-    } else if loose_ib.pos + 1 > loose_ib.cap {
-      loose_ib.overflow = true
-      return
+      ptr_write_i32(ibp, (buf.pos * 4).to_int64(), id)
+      buf.pos += 1
+      if owner < 0 { buf.shared = true }
+    } else {
+      if buf.other_ctx >= 0 && buf.other_ctx != owner { buf.shared = true }
+      buf.other_ctx = owner
     }
-    ptr_write_i32(ibp, (loose_ib.pos * 4).to_int64(), id)
-    loose_ib.pos += 1
-    loose_emit.emitted += 1
-    loose_emit.tree_started = true
+  }
+  if n.subtree_has_loose {
+    let children = n.children
+    let mut i = 0
+    while i < children.length() {
+      let c = children[i]
+      if (c.js_id > 0 || c.subtree_has_loose || c.rare.is_some()) && !loose_ib_emit_subtree(buf, c, ibp) {
+        return false
+      }
+      i += 1
+    }
+  }
+  if n.rare is Some(r) {
+    if r.template_content.is_some() { buf.has_template = true }
+    if r.shadow is Some(sh) {
+      return loose_ib_emit_subtree(buf, sh, ibp)
+    }
+  }
+  true
+}
+
+unsafe fn loose_ib_visit_root(buf : LooseIntBufState, uid : Int, ibp : Ptr) -> Bool {
+  guard intmap::get(loose_roots, uid) is Some(r) else { return true }
+  if r.parent is Some(_) || r.has_host() || (r.kind == html::Kind::Document && shown_root(r)) {
+    loose_roots.erase(uid)
+    swept_loose_roots.erase(uid)
+    swept_held_count.erase(uid)
+    loose_root_ctx.erase(uid)
+    return true
+  }
+  if intmap::get(loose_root_ctx, uid) is Some(owner) && owner >= 0 && owner != buf.ctx {
+    dirty_loose_roots.set(uid, r)
+    return true
+  }
+  // Reserve a delimiter, but commit it only if this context can see an id.
+  let before = buf.pos
+  let start = if before > 1 { before + 1 } else { before }
+  buf.pos = start
+  buf.other_ctx = -1
+  buf.shared = false
+  buf.has_template = false
+  if !loose_ib_emit_subtree(buf, r, ibp) {
+    return false
+  }
+  let count = buf.pos - start
+  if count == 0 {
+    buf.pos = before
+    if buf.other_ctx >= 0 || (buf.has_template && html::held_in(r)) {
+      // A scan from a different frame can also prove exclusive ownership.
+      // New wrappers and moves invalidate loose_root_ctx as for a local scan.
+      if buf.other_ctx >= 0 && !buf.shared && !buf.has_template {
+        loose_root_ctx.set(uid, buf.other_ctx)
+      }
+      dirty_loose_roots.set(uid, r)
+    } else {
+      loose_roots.erase(uid)
+      swept_loose_roots.erase(uid)
+      swept_held_count.erase(uid)
+      loose_root_ctx.erase(uid)
+      if !r.is_of_template() {
+        cleanup_manual_slot_subtree(r)
+        html::cut_detached(r)
+      }
+    }
+    return true
+  }
+  if before > 1 {
+    ptr_write_i32(ibp, (before * 4).to_int64(), -1)
+  }
+  swept_loose_roots.set(uid, true)
+  if buf.other_ctx >= 0 {
+    dirty_loose_roots.set(uid, r)
+  }
+  if buf.other_ctx < 0 && !buf.has_template {
+    swept_held_count.set(uid, count)
+    if !buf.shared {
+      loose_root_ctx.set(uid, buf.ctx)
+      return true
+    }
   } else {
-    if loose_ib.pos + 1 > loose_ib.cap {
-      loose_ib.overflow = true
-      return
-    }
-    ptr_write_i32(ibp, (loose_ib.pos * 4).to_int64(), id)
-    loose_ib.pos += 1
+    swept_held_count.erase(uid)
   }
-}
-
-unsafe fn loose_ib_emit_subtree_ctx(x : html::Node, ctx : Int, ctx_len : Int, ctxs : Array[Int], ibp : Ptr) -> Unit {
-  let children = x.children
-  let n = children.length()
-  let mut i = 0
-  while i < n {
-    let c = children[i]
-    let cid = c.js_id
-    if cid > 0 {
-      let own = if cid < ctx_len { ctxs[cid] } else { ctx }
-      if own == ctx || own < 0 {
-        if own < 0 { loose_emit.has_shared_ctx = true }
-        if loose_emit.tree_started {
-          let pos = loose_ib.pos
-          if pos + 1 > loose_ib.cap {
-            loose_ib.overflow = true
-            return
-          }
-          ptr_write_i32(ibp, (pos * 4).to_int64(), cid)
-          loose_ib.pos = pos + 1
-          loose_emit.emitted += 1
-          loose_emit.tree_count += 1
-        } else {
-          loose_ib_emit_held(cid, ibp)
-          if loose_ib.overflow {
-            return
-          }
-        }
-      } else {
-        loose_emit.has_other_ctx = true
-      }
-    }
-    if c.kind != html::Kind::Text && c.kind != html::Kind::Comment {
-      if c.has_template_content() {
-        loose_emit.has_template = true
-      }
-      if c.subtree_has_loose {
-        let cn = c.children.length()
-        if cn == 1 && !c.has_shadow() {
-          let gc = c.children[0]
-          if gc.kind == html::Kind::Text || (gc.children.length() == 0 && (gc.rare is None || (!gc.has_shadow() && !gc.has_template_content()))) {
-            let gcid = gc.js_id
-            if gcid > 0 {
-              let own = if gcid < ctx_len { ctxs[gcid] } else { ctx }
-              if own == ctx || own < 0 {
-                if own < 0 { loose_emit.has_shared_ctx = true }
-                if loose_emit.tree_started {
-                  let pos = loose_ib.pos
-                  if pos + 1 > loose_ib.cap {
-                    loose_ib.overflow = true
-                    return
-                  }
-                  ptr_write_i32(ibp, (pos * 4).to_int64(), gcid)
-                  loose_ib.pos = pos + 1
-                  loose_emit.emitted += 1
-                  loose_emit.tree_count += 1
-                } else {
-                  loose_ib_emit_held(gcid, ibp)
-                  if loose_ib.overflow {
-                    return
-                  }
-                }
-              } else {
-                loose_emit.has_other_ctx = true
-              }
-            }
-            i = i + 1
-            continue
-          }
-        }
-        if cn > 0 || c.has_shadow() {
-          loose_ib_emit_subtree_ctx(c, ctx, ctx_len, ctxs, ibp)
-          if loose_ib.overflow {
-            return
-          }
-        }
-      } else if c.has_shadow() {
-        loose_ib_emit_subtree_ctx(c, ctx, ctx_len, ctxs, ibp)
-        if loose_ib.overflow {
-          return
-        }
-      }
-    }
-    i = i + 1
-  }
-  match x.get_shadow() {
-    Some(sh) => {
-      if loose_ib.overflow {
-        return
-      }
-      let sid = sh.js_id
-      if sid > 0 {
-        if sid >= ctx_len || ctxs[sid] == ctx || ctxs[sid] < 0 {
-          loose_ib_emit_held(sid, ibp)
-        } else {
-          loose_emit.has_other_ctx = true
-        }
-      }
-      if (sh.subtree_has_loose && sh.children.length() > 0) || sh.has_shadow() {
-        loose_ib_emit_subtree_ctx(sh, ctx, ctx_len, ctxs, ibp)
-      }
-    }
-    None => ()
-  }
-}
-
-fn loose_ib_visit_root(uid : Int, ctx : Int, ctx_len : Int) -> Unit {
-  if loose_ib.overflow {
-    return
-  }
-  match intmap::get(loose_roots, uid) {
-    None => ()
-    Some(r) => {
-      if r.parent is Some(_) || r.has_host() || (r.kind == html::Kind::Document && shown_root(r)) {
-        loose_roots.erase(uid)
-        swept_loose_roots.erase(uid)
-        swept_held_count.erase(uid)
-        loose_root_ctx.erase(uid)
-        return
-      }
-      if loose_root_ctx.len() > 0 {
-        match intmap::get(loose_root_ctx, uid) {
-          Some(owner) if owner >= 0 && owner != ctx => {
-            dirty_loose_roots.set(uid, r)
-            return
-          }
-          _ => ()
-        }
-      }
-      if (r.children.length() == 0 || !r.subtree_has_loose) && !r.has_shadow() && !r.has_template_content() {
-        let rid = r.js_id
-        if rid > 0 {
-          let own = if rid < ctx_len { id_owner_ctx[rid] } else { ctx }
-          if own == ctx || own < 0 {
-            let ibp = unsafe { js::intbuf_ptr() }
-            if loose_emit.emitted > 0 {
-              if loose_ib.pos + 2 > loose_ib.cap {
-                loose_ib.overflow = true
-                return
-              }
-              unsafe { ptr_write_i32(ibp, (loose_ib.pos * 4).to_int64(), -1) }
-              loose_ib.pos += 1
-            } else if loose_ib.pos + 1 > loose_ib.cap {
-              loose_ib.overflow = true
-              return
-            }
-            unsafe { ptr_write_i32(ibp, (loose_ib.pos * 4).to_int64(), rid) }
-            loose_ib.pos += 1
-            loose_emit.emitted += 1
-            swept_loose_roots.set(uid, true)
-            if own >= 0 { loose_root_ctx.set(uid, own) } else { loose_root_ctx.erase(uid) }
-            if !r.has_template_content() {
-              swept_held_count.set(uid, 1)
-            } else {
-              swept_held_count.erase(uid)
-            }
-          } else {
-            loose_root_ctx.set(uid, own)
-            dirty_loose_roots.set(uid, r)
-          }
-        } else {
-          loose_roots.erase(uid)
-          swept_loose_roots.erase(uid)
-          swept_held_count.erase(uid)
-          loose_root_ctx.erase(uid)
-          if !r.is_of_template() {
-            cleanup_manual_slot_subtree(r)
-            if r.children.length() > 0 {
-              html::cut_detached(r)
-            }
-          }
-        }
-        return
-      }
-      loose_emit.tree_started = false
-      loose_emit.tree_count = 0
-      loose_emit.has_template = r.has_template_content()
-      loose_emit.has_other_ctx = false
-      loose_emit.has_shared_ctx = false
-      let ibp = unsafe { js::intbuf_ptr() }
-      let rid = r.js_id
-      if rid > 0 {
-        let own = if rid < ctx_len { id_owner_ctx[rid] } else { ctx }
-        if own == ctx || own < 0 {
-          if own < 0 { loose_emit.has_shared_ctx = true }
-          unsafe { loose_ib_emit_held(rid, ibp) }
-        } else {
-          loose_emit.has_other_ctx = true
-        }
-      }
-      unsafe { loose_ib_emit_subtree_ctx(r, ctx, ctx_len, id_owner_ctx, ibp) }
-      if loose_ib.overflow {
-        return
-      }
-      if !loose_emit.tree_started {
-        if !loose_emit.has_other_ctx {
-          if (loose_emit.has_template || r.has_template_content()) && html::held_in(r) {
-            dirty_loose_roots.set(uid, r)
-          } else {
-            loose_roots.erase(uid)
-            swept_loose_roots.erase(uid)
-            swept_held_count.erase(uid)
-            loose_root_ctx.erase(uid)
-            if !r.is_of_template() {
-              cleanup_manual_slot_subtree(r)
-              html::cut_detached(r)
-            }
-          }
-        } else {
-          dirty_loose_roots.set(uid, r)
-        }
-      } else {
-        swept_loose_roots.set(uid, true)
-        if loose_emit.has_other_ctx {
-          dirty_loose_roots.set(uid, r)
-          swept_held_count.erase(uid)
-          loose_root_ctx.erase(uid)
-        } else {
-          if !loose_emit.has_shared_ctx && !loose_emit.has_template {
-            loose_root_ctx.set(uid, ctx)
-          } else {
-            loose_root_ctx.erase(uid)
-          }
-          if !loose_emit.has_template && loose_emit.tree_count > 0 {
-            swept_held_count.set(uid, loose_emit.tree_count)
-          } else {
-            swept_held_count.erase(uid)
-          }
-        }
-      }
-    }
-  }
+  loose_root_ctx.erase(uid)
+  true
 }
 
 fn loose_trees_intbuf() -> Int {
@@ -10106,47 +10009,31 @@ fn loose_trees_intbuf() -> Int {
   if cap < 4 {
     return -1
   }
-  let ctx = cur_ctx.v
-  let ctx_len = id_owner_ctx.length()
-  if loose_full_needed.v {
-    loose_full_needed.v = false
-    dirty_loose_roots.clear()
-    unsafe { js::intbuf_set(0, 70) }
-    if loose_roots.len() == 0 {
-      return 1
-    }
-    loose_ib.pos = 1
-    loose_ib.cap = cap
-    loose_ib.overflow = false
-    loose_emit.emitted = 0
-    let root_uids = loose_roots.keys()
-    for uid in root_uids {
-      loose_ib_visit_root(uid, ctx, ctx_len)
-      if loose_ib.overflow {
-        loose_full_needed.v = true
-        return -1
-      }
-    }
-    return loose_ib.pos
-  }
-  if dirty_loose_roots.len() == 0 {
+  let full = loose_full_needed.v
+  if !full && dirty_loose_roots.len() == 0 {
     return 0
   }
-  unsafe { js::intbuf_set(0, 73) }
-  loose_ib.pos = 1
-  loose_ib.cap = cap
-  loose_ib.overflow = false
-  loose_emit.emitted = 0
-  let root_uids = dirty_loose_roots.keys()
+  loose_full_needed.v = false
+  unsafe { js::intbuf_set(0, if full { 70 } else { 73 }) }
+  let root_uids = if full { loose_roots.keys() } else { dirty_loose_roots.keys() }
   dirty_loose_roots.clear()
+  let buf : LooseIntBufState = {
+    ctx: cur_ctx.v,
+    owners: id_owner_ctx,
+    cap,
+    pos: 1,
+    other_ctx: -1,
+    shared: false,
+    has_template: false,
+  }
+  let ibp = unsafe { js::intbuf_ptr() }
   for uid in root_uids {
-    loose_ib_visit_root(uid, ctx, ctx_len)
-    if loose_ib.overflow {
+    if !(unsafe { loose_ib_visit_root(buf, uid, ibp) }) {
       loose_full_needed.v = true
       return -1
     }
   }
-  loose_ib.pos
+  buf.pos
 }
 
 fn release_ids_from_intbuf(count : Int) -> Unit {
@@ -10378,22 +10265,28 @@ fn el_kn_to_intbuf(list : Array[html::Node]) -> String {
   "I" + n.to_string()
 }
 
-unsafe fn query_star_kn_to_intbuf_walk(n : html::Node, pos : Ref[Int], cap : Int, in_loose : Bool, ibp : Ptr) -> Bool {
+unsafe fn query_star_kn_to_intbuf_walk(n : html::Node, q : StarQuery, ibp : Ptr) -> Bool {
   let children = n.children
   let len = children.length()
   let mut i = 0
   while i < len {
     let c = children[i]
     if c.kind == html::Kind::Element {
-      let off = pos.v
-      if off + 2 > cap {
+      let off = q.pos
+      if off + 2 > q.cap {
         return false
       }
-      ptr_write_i32(ibp, (off * 4).to_int64(), if in_loose { id_of(c) } else { id_of_connected(c) })
-      ptr_write_i32(ibp, ((off + 1) * 4).to_int64(), el_kn(c))
-      pos.v = off + 2
+      // Every element child gets an id. Propagate once per parent, even
+      // when the buffer fills and the remaining walk falls back to CSV.
+      if !q.in_loose && !n.subtree_has_loose {
+        n.subtree_has_loose = true
+        n.mark_ancestors_loose()
+      }
+      ptr_write_i32(ibp, (off * 4).to_int64(), if q.in_loose { id_of(c) } else { q.id_of_connected(c) })
+      ptr_write_i32(ibp, ((off + 1) * 4).to_int64(), encode_el_kn(c, q.codes))
+      q.pos = off + 2
       if c.children.length() > 0 {
-        if !query_star_kn_to_intbuf_walk(c, pos, cap, in_loose, ibp) {
+        if !query_star_kn_to_intbuf_walk(c, q, ibp) {
           return false
         }
       }
@@ -10414,8 +10307,17 @@ fn query_star_kn_to_intbuf(from : html::Node) -> String {
     return r
   }
   let in_loose = loose_roots.len() > 0 && loose_roots.contains(tree_root(from).uid)
-  let pos : Ref[Int] = { v: 0 }
-  if !(unsafe { query_star_kn_to_intbuf_walk(from, pos, cap, in_loose, js::intbuf_ptr()) }) {
+  let q : StarQuery = {
+    nodes: st.nodes,
+    free: free_ids,
+    owners: id_owner_ctx,
+    ctx: cur_ctx.v,
+    codes: tag_codes,
+    in_loose,
+    cap,
+    pos: 0,
+  }
+  if !(unsafe { query_star_kn_to_intbuf_walk(from, q, js::intbuf_ptr()) }) {
     csv_sb.reset()
     star_csv_count.v = 0
     query_star_kn_to_csv_sb(from)
@@ -10423,10 +10325,10 @@ fn query_star_kn_to_intbuf(from : html::Node) -> String {
     csv_sb.reset()
     return r
   }
-  if pos.v == 0 {
+  if q.pos == 0 {
     return ""
   }
-  "I" + (pos.v / 2).to_string()
+  "I" + (q.pos / 2).to_string()
 }
 
 ///|
@@ -10988,6 +10890,7 @@ pub fn load(
     old_f.reuse.drop_all()
   }
   html::drop_dom_tree(st.doc)
+  fragment_cache.clear()
   st.nodes.clear()
   st.nodes.push(None)
   id_owner_ctx.clear()
