@@ -6,6 +6,8 @@ import "security"
 import "browser_ctx"
 import "os_platform"
 import "strs"
+import "fvjson"
+import "url"
 
 struct PageSecurityState {
   mut coop : security::CoopPolicy
@@ -54,8 +56,10 @@ pub fn set_space_partition_key(key : String) -> Unit {
   if next != sec_state.space_partition_key {
     fc_history_forget_all()
     fcache.cache.clear()
+    sec_state.space_partition_key = next
+    fetch::advance_cookie_partition()
+    refresh_cookie_mirror()
   }
-  sec_state.space_partition_key = next
 }
 
 ///| The Space partition documents are fetched and kept in now (the cookie partition key of the active Space).
@@ -88,6 +92,7 @@ pub fn page_cookie_jar() -> security::CookieJar {
 
 pub fn clear_page_cookie_jar() -> Unit {
   sec_state.cookie_jar = security::CookieJar::new()
+  fetch::jar_add("ALL")
   fc_history_forget_all()
 }
 
@@ -110,7 +115,7 @@ fn sec_is_safe_method(method : String) -> Bool {
   m == "get" || m == "head" || m == "options" || m == "trace"
 }
 
-///| Parses COOP, COEP, Referrer-Policy, and Set-Cookie headers from a navigation response,
+///| Parses COOP, COEP and Referrer-Policy from the final navigation response,
 ///| updating `sec_state` and computing `window.crossOriginIsolated`.
 ///| `history`: the document is the history's own copy (Back/Forward), not a response received now. Its policies are
 ///| the document's own again (COOP/COEP/Referrer-Policy as it had them), but nothing is taken as new: no cookies are
@@ -145,10 +150,103 @@ fn sec_apply_nav_headers(prev_url : String, next_url : String, resp_headers : St
     next_coop,
     next_coep,
   )
+}
 
-  if !history {
-    sec_ingest_set_cookies(next_url, resp_headers, top_level_override=next_url)
+///| Both GET and form POST use a fresh cookie selection per hop. Only the
+///| last response reaches history and document policy processing.
+fn document_request(method : String, target : String, headers : String, body : Bytes) -> fetch::Answer {
+  let mut u = target
+  let mut verb = method
+  let mut data = body
+  let mut hops = 0
+  while true {
+    let mut lines : Array[String] = []
+    for line in headers.split("\n") {
+      let lower = strs::to_ascii_lower(line.trim())
+      if lower == "" || lower.starts_with("cookie:") || (verb == "GET" && lower.starts_with("content-type:")) {
+        continue
+      }
+      lines.push(line)
+    }
+    let ck = sec_cookie_header_for_request(u, true, verb)
+    if ck != "" {
+      lines.push("Cookie: " + ck)
+    }
+    let r = fetch::request_single_hop(verb, u, lines.join("\n"), data)
+    if r.status > 0 {
+      sec_ingest_set_cookies(r.url, r.headers, top_level_override=r.url)
+    }
+    if r.status != 301 && r.status != 302 && r.status != 303 && r.status != 307 && r.status != 308 {
+      return r
+    }
+    let loc = page_aux::header_value(r.headers, "location").trim()
+    if loc == "" {
+      return r
+    }
+    let next = fetch::resolve(r.url, loc)
+    if hops >= 8 || !fc_is_http_url(next) {
+      break
+    }
+    if verb == "POST" && (r.status == 301 || r.status == 302 || r.status == 303) {
+      verb = "GET"
+      data = Bytes::new(0)
+    }
+    u = next
+    hops += 1
   }
+  fetch::Answer::{ status: 0, headers: "", url: u, body: Bytes::new(0) }
+}
+
+///| Remove untrusted Cookie fields *before* applying privileged overrides.
+fn script_headers(headers : String) -> String {
+  let lines : Array[String] = []
+  for line in headers.split("\n") {
+    if line == "" || line.contains("\r") {
+      continue
+    }
+    if str_find(line, ":") is Some(i) {
+      let name = strs::to_ascii_lower(line.slice(0, i).trim())
+      if name == "cookie" || name == "cookie2" {
+        continue
+      }
+    }
+    lines.push(line)
+  }
+  lines.join("\n")
+}
+
+///| Run after extension URL/header rewrites. Bit 2 omits credentials,
+///| bit 7 explicitly includes them across origins. The default is same-origin.
+///| A trusted DNR or CDP Cookie replaces the jar selection for this hop.
+fn script_cookies(flags : Int, method : String, target : String, headers : String) -> (String, Bool) {
+  let with_creds = (flags & 4) == 0 && ((flags & 128) != 0 ||
+    security::Origin::parse(cur_url()).is_same_origin(security::Origin::parse(target)))
+  let lines : Array[String] = []
+  let mut override = false
+  for line in headers.split("\n") {
+    if line != "" {
+      if str_find(line, ":") is Some(i) && strs::to_ascii_lower(line.slice(0, i).trim()) == "cookie" {
+        override = true
+      }
+      lines.push(line)
+    }
+  }
+  let extra = cdp_extra_headers()
+  for name in extra.keys() {
+    if extra.get(name) is Some(value) {
+      if strs::to_ascii_lower(name.trim()) == "cookie" {
+        override = true
+      }
+      lines.push(name + ": " + value)
+    }
+  }
+  if with_creds && !override {
+    let value = sec_cookie_header_for_request(target, false, method)
+    if value != "" {
+      lines.push("Cookie: " + value)
+    }
+  }
+  (lines.join("\n"), with_creds)
 }
 
 ///| Computes the outgoing `Referer` header value using the active document's `Referrer-Policy`.
@@ -189,11 +287,54 @@ fn sec_coep_active() -> Bool {
   !sec_state.coep.value.eq(security::CoepValue::UnsafeNone)
 }
 
+///| curl's Netscape format distinguishes host-only FALSE from a tail
+///| match TRUE. It has no partition key. Never flatten CHIPS into it.
+fn mirror_cookie(c : security::Cookie, now : Int64, evicted~ : Bool = false) -> Unit {
+  if c.partitioned || c.space_partition_key != sec_space_partition() ||
+  c.name.contains("\t") || c.path.contains("\t") {
+    return
+  }
+  let deadline = c.expires.unwrap_or(0L)
+  let deleted = evicted || (c.expires.is_some() && deadline <= now) || c.value.contains("\t")
+  let expiry = if deleted { "1" } else { deadline.to_string() }
+  let line = (if c.http_only { "#HttpOnly_" } else { "" }) +
+  (if c.host_only { c.domain + "\tFALSE" } else { "." + c.domain + "\tTRUE" }) +
+  "\t" + c.path + (if c.secure { "\tTRUE\t" } else { "\tFALSE\t" }) +
+  expiry + "\t" + c.name + "\t" + (if deleted { "" } else { c.value })
+  fetch::jar_add(line)
+}
+
+fn mirror_eviction(c : security::Cookie) -> Unit {
+  mirror_cookie(c, 0L, evicted=true)
+}
+
+pub fn refresh_cookie_mirror() -> Unit {
+  fetch::jar_add("ALL")
+  let now = sec_now_secs()
+  sec_state.cookie_jar.each_live(now, fn(c) { mirror_cookie(c, now) })
+}
+
+///| The native header callback sees the actual URL before curl follows
+///| Location. Only credentialed subresources and WebSocket handshakes use
+///| this path. Script responses and navigations are consumed separately.
+extern "C" fn native_cookie_header(raw_url : Ptr, raw : Ptr, n : Int) -> Unit {
+  if n == 0 {
+    refresh_cookie_mirror()
+    return
+  }
+  let u = unsafe { cstr_to_str(raw_url) }
+  let target = if u.starts_with("wss:") || u.starts_with("ws:") { "http" + u.slice(2, u.length()) } else { u }
+  let line = unsafe { bytes_from_ptr(raw, n) }.to_string()
+  sec_ingest_set_cookies(target, line, native=true)
+}
+
 ///| Extracts all `Set-Cookie:` headers from `resp_headers` and stores them into `sec_state.cookie_jar`.
 fn sec_ingest_set_cookies(
   res_url : String,
   resp_headers : String,
   top_level_override~ : String = "",
+  native~ : Bool = false,
+  changes~ : Option[security::CookieChanges] = None,
 ) -> Unit {
   if resp_headers == "" || res_url == "" {
     return
@@ -217,14 +358,23 @@ fn sec_ingest_set_cookies(
           is_http_api: true,
           now_secs: now,
         }
-        let _ = sec_state.cookie_jar.set_cookie(ck_val, ctx)
+        match sec_state.cookie_jar.store(ck_val, ctx, changes=changes, on_evict=Some(mirror_eviction)) {
+          Some(c) if native && c.partitioned => unsafe { fetch::defer_cookie_mirror() }
+          Some(c) => mirror_cookie(c, now)
+          None => if native { unsafe { fetch::defer_cookie_mirror() } }
+        }
       }
     }
   }
 }
 
 ///| Stores a `document.cookie` assignment into `sec_state.cookie_jar` with RFC 6265bis + CHIPS validation.
-pub fn sec_set_doc_cookie(doc_url : String, cookie_str : String) -> Bool {
+pub fn sec_set_doc_cookie(
+  doc_url : String,
+  cookie_str : String,
+  changes~ : Option[security::CookieChanges] = None,
+  store~ : Bool = false,
+) -> Bool {
   let tls = sec_top_level_site(doc_url)
   let ctx = security::SetCookieContext::{
     url: doc_url,
@@ -233,21 +383,22 @@ pub fn sec_set_doc_cookie(doc_url : String, cookie_str : String) -> Bool {
     is_http_api: false,
     now_secs: sec_now_secs(),
   }
-  let accepted = sec_state.cookie_jar.set_cookie(cookie_str, ctx)
-  if accepted {
-    let lower = strs::to_ascii_lower(cookie_str)
-    if !lower.contains("partitioned") {
-      fetch::set_cookie(doc_url, cookie_str)
+  let jar = sec_state.cookie_jar
+  match jar.store(cookie_str, ctx, changes=changes, on_evict=Some(mirror_eviction)) {
+    Some(c) => {
+      mirror_cookie(c, ctx.now_secs)
+      true
     }
+    // Blocked writes must not reveal the existence of HttpOnly cookies.
+    None => store && security::parse_set_cookie(cookie_str, ctx, jar.max_cookie_bytes) is Some(_)
   }
-  accepted
 }
 
-///| Returns the `document.cookie` string for `doc_url` (excluding `HttpOnly` cookies, honoring CHIPS).
-pub fn sec_get_doc_cookie(doc_url : String) -> String {
+///| Shared by document.cookie, CookieStore reads and cookie change events.
+fn sec_doc_cookie_context(doc_url : String) -> security::RequestContext {
   let is_https = doc_url.starts_with("https://") || doc_url.starts_with("wss://")
   let tls = sec_top_level_site(doc_url)
-  let ctx = security::RequestContext::{
+  security::RequestContext::{
     url: doc_url,
     space_partition_key: sec_state.space_partition_key,
     top_level_site: tls,
@@ -258,14 +409,105 @@ pub fn sec_get_doc_cookie(doc_url : String) -> String {
     include_http_only: false,
     now_secs: sec_now_secs(),
   }
-  let from_jar = sec_state.cookie_jar.cookie_header(ctx)
-  if from_jar != "" {
-    return from_jar
+}
+
+///| Returns the visible document cookies, excluding HttpOnly and honoring CHIPS.
+pub fn sec_get_doc_cookie(doc_url : String) -> String {
+  // An empty Space must stay empty, even if another one populated curl.
+  sec_state.cookie_jar.cookie_header(sec_doc_cookie_context(doc_url))
+}
+
+///| CookieListItem. Host-only cookies have a null domain. Deleted items
+///| have no value member. All fields originate from the parsed jar record.
+fn sec_cookie_items(
+  cookies : Array[security::Cookie],
+  name~ : Option[String] = None,
+  first~ : Bool = false,
+  deleted~ : Bool = false,
+) -> String {
+  let items : Array[String] = []
+  for c in cookies {
+    if c.http_only || (name is Some(key) && key != c.name) {
+      continue
+    }
+    let domain = if c.host_only { "null" } else { fvjson::quote(c.domain) }
+    let value = if deleted { "" } else { ",\"value\":" + fvjson::quote(c.value) }
+    let expires = match c.expires {
+      Some(secs) => (secs * 1000L).to_string()
+      None => "null"
+    }
+    let same_site = match c.same_site {
+      security::SameSite::Strict => "strict"
+      security::SameSite::Lax => "lax"
+      security::SameSite::None => "none"
+    }
+    items.push(
+      "{\"name\":" + fvjson::quote(c.name) + value + ",\"domain\":" + domain +
+      ",\"path\":" + fvjson::quote(c.path) + ",\"expires\":" + expires +
+      ",\"secure\":" + c.secure.to_string() + ",\"sameSite\":" + fvjson::quote(same_site) +
+      ",\"partitioned\":" + c.partitioned.to_string() + "}",
+    )
+    if first {
+      break
+    }
   }
-  if sec_state.cookie_jar.len() == 0 && !is_host_ephemeral() {
-    return fetch::cookies_for(doc_url)
+  "[" + items.join(",") + "]"
+}
+
+///| op 63. A Window may only query its creation URL, ignoring the fragment.
+///| The supplied URL is a constraint, never the source of cookie authority.
+fn sec_cookie_store_read(doc_url : String, first : Bool, flags : Int, name : String, query : String) -> String {
+  if !security::secure_cookie_url(doc_url) {
+    return "SecurityError"
   }
-  ""
+  if (flags & 2) != 0 {
+    let base = match url::parse_url(doc_url) {
+      Some(u) => u
+      None => return "SecurityError"
+    }
+    match url::parse_url_with(query, Some(base), true) {
+      Some(u) if url::url_href(u, true) == url::url_href(base, true) => ()
+      _ => return "TypeError"
+    }
+  }
+  let visible = sec_state.cookie_jar.matching_cookies(sec_doc_cookie_context(doc_url))
+  sec_cookie_items(visible, name=if (flags & 1) != 0 { Some(name) } else { None }, first=first)
+}
+
+fn sec_cookie_events(doc_url : String, changes : security::CookieChanges) -> String {
+  if (changes.changed.is_empty() && changes.deleted.is_empty()) || !security::secure_cookie_url(doc_url) {
+    return ""
+  }
+  let ctx = sec_doc_cookie_context(doc_url)
+  let changed = security::matching_cookies(changes.changed, ctx)
+  let deleted = security::matching_cookies(changes.deleted, ctx)
+  if changed.is_empty() && deleted.is_empty() {
+    return ""
+  }
+  "{\"changed\":" + sec_cookie_items(changed) + ",\"deleted\":" + sec_cookie_items(deleted, deleted=true) + "}"
+}
+
+///| op 64. Both script interfaces use the non-HTTP write path.
+fn sec_cookie_write(doc_url : String, line : String, store : Bool) -> String {
+  if store && !security::secure_cookie_url(doc_url) {
+    return "SecurityError"
+  }
+  let changes = security::CookieChanges::new()
+  if !sec_set_doc_cookie(doc_url, line, changes=Some(changes), store=store) && store {
+    return "TypeError"
+  }
+  sec_cookie_events(doc_url, changes)
+}
+
+///| Drop Set-Cookie from the script-facing headers. Only an authorized,
+///| document-filtered change list crosses into the requesting context.
+fn sec_response_cookies(doc_url : String, res_url : String, headers : String) -> String {
+  if !strs::to_ascii_lower(headers).contains("set-cookie:") {
+    return ""
+  }
+  let changes = security::CookieChanges::new()
+  sec_ingest_set_cookies(res_url, headers, changes=Some(changes))
+  sec_cookie_events(doc_url, changes)
 }
 
 ///| Computes the outgoing `Cookie` header value for an HTTP request, enforcing SameSite + CHIPS.
@@ -362,8 +604,18 @@ fn clipboard_host_op(a : Int, b : Int, s : String, t : String) -> String {
 
 let vault_magic : String = "FVVAULT1\n"
 
+// The OS profile key is process-wide. Never cache a failed lookup or a
+// headless override, which can change between test cases.
+let profile_vault_key : Ref[Option[Bytes]] = Ref::{ v: None }
+
 fn vault_master_key() -> Option[Bytes] {
-  os_platform::vault_get_or_create_master_key("com.farview.browser", "profile-vault")
+  if env_has("FV_VAULT_TEST_KEY") {
+    return os_platform::vault_get_or_create_master_key("com.farview.browser", "profile-vault")
+  }
+  if profile_vault_key.v is None {
+    profile_vault_key.v = os_platform::vault_get_or_create_master_key("com.farview.browser", "profile-vault")
+  }
+  profile_vault_key.v
 }
 
 ///| Encrypts `plaintext` with AES-256-GCM via `os_platform::vault_seal` and writes atomically to `path`.
@@ -700,31 +952,159 @@ pub fn consume_site_permission(
   }
 }
 
-///| Persists the current page `security::CookieJar` encrypted with AES-256-GCM to `<profile_dir>/cookies.vault`.
-pub fn save_cookies_to_profile(profile_dir : String) -> Bool {
+///| A snapshot per process. The partition is part of each cookie key,
+///| so a single profile can hold multiple Spaces without sharing their jar.
+let cookies_met : Ref[(String, String)] = Ref::{ v: ("", "") }
+let cookies_synced : Ref[Bool] = Ref::{ v: false }
+
+// An ignored non-record line in FVCOOKIE1. Commit migration and its marker
+// atomically so an old cookies.txt cannot sign a tab back in after logout.
+let cookies_imported : String = "# imported cookies.txt\n"
+
+pub fn import_cookie_line(line : String) -> Bool {
+  let now = sec_now_secs()
+  guard sec_state.cookie_jar.import_netscape(line, sec_space_partition(), now, on_evict=Some(mirror_eviction)) is Some(c) else { return false }
+  mirror_cookie(c, now)
+  true
+}
+
+fn remember_cookies(path : String, data : String, jar : security::CookieJar) -> Unit {
+  jar.dirty = false
+  sec_state.cookie_jar = jar
+  cookies_met.v = (path, data)
+  cookies_synced.v = true
+}
+
+///| Return success and whether the active Space's mirror needs rebuilding.
+fn merge_profile_cookies(path : String) -> (Bool, Bool) {
+  let latest = match safe_storage_read_file(path, "farview-cookies-v1") {
+    Some(s) if s.starts_with("FVCOOKIE1\n") => s
+    // A missing file can be created. Never clobber an unreadable vault.
+    None if !posix_exists(path) => ""
+    _ => return (false, false)
+  }
+  let synced = cookies_synced.v && cookies_met.v.0 == path
+  let previous = if synced { cookies_met.v.1 } else { "" }
+  let merged = if latest == previous {
+    sec_state.cookie_jar
+  } else if !synced {
+    // A timed-out load can be followed by an anonymous response. Without
+    // a snapshot there is no evidence that this tab edited the disk key.
+    let disk = security::CookieJar::deserialize(latest)
+    disk.add_missing(sec_state.cookie_jar, sec_now_secs())
+    disk
+  } else {
+    sec_state.cookie_jar.merge(
+      security::CookieJar::deserialize(previous),
+      security::CookieJar::deserialize(latest),
+      sec_now_secs(),
+    )
+  }
+  let data = merged.serialize() + (if latest.ends_with(cookies_imported) { cookies_imported } else { "" })
+  if latest != data && !safe_storage_write_file(path, data, "farview-cookies-v1") {
+    return (false, false)
+  }
+  remember_cookies(path, data, merged)
+  (true, latest != previous)
+}
+
+///| Use the same bounded backoff for flock and LockFileEx. Leave the
+///| underlying nonblocking primitive unchanged for IndexedDB leases.
+fn with_cookie_lock(profile_dir : String, run : (String) -> (Bool, Bool)) -> Bool {
   if profile_dir == "" {
     return false
   }
   posix_mkdir_p(profile_dir)
-  let serialized = sec_state.cookie_jar.serialize()
-  safe_storage_write_file(profile_dir + "/cookies.vault", serialized, "farview-cookies-v1")
-}
-
-///| Restores `sec_state.cookie_jar` from `<profile_dir>/cookies.vault` (encrypted or legacy plaintext).
-pub fn load_cookies_from_profile(profile_dir : String) -> Bool {
-  if profile_dir == "" {
+  let path = profile_dir + "/cookies.vault"
+  let lock = path + ".lock"
+  let deadline = unsafe { fetch::now_us() } + 5000000L
+  let mut handle = page_aux::idb_lock_try_open(lock)
+  let mut wait = 1
+  while handle == 0L {
+    let remaining = deadline - unsafe { fetch::now_us() }
+    if remaining <= 0L {
+      return false
+    }
+    page_aux::idb_sleep_ms(imin(wait, ((remaining + 999L) / 1000L).to_int()))
+    wait = imin(wait * 2, 50)
+    handle = page_aux::idb_lock_try_open(lock)
+  }
+  if handle < 0L {
     return false
   }
-  match safe_storage_read_file(profile_dir + "/cookies.vault", "farview-cookies-v1") {
-    Some(data) => {
-      if data.starts_with("FVCOOKIE1") {
-        sec_state.cookie_jar = security::CookieJar::deserialize(data)
-        return true
-      }
-      false
-    }
-    None => false
+  let (ok, refresh) = run(path)
+  page_aux::idb_lock_close(handle)
+  if refresh {
+    refresh_cookie_mirror()
   }
+  ok
+}
+
+///| A read-only tab can pull an atomically replaced snapshot without
+///| taking the writer lock. A missing or unreadable file is rechecked
+///| under the lock, as is every merge that might write to disk.
+pub fn save_cookies_to_profile(profile_dir : String) -> Bool {
+  let path = profile_dir + "/cookies.vault"
+  if cookies_synced.v && cookies_met.v.0 == path && !sec_state.cookie_jar.dirty &&
+  safe_storage_read_file(path, "farview-cookies-v1") is Some(data) && data.starts_with("FVCOOKIE1\n") {
+    if data != cookies_met.v.1 {
+      remember_cookies(path, data, security::CookieJar::deserialize(data))
+      refresh_cookie_mirror()
+    }
+    return true
+  }
+  with_cookie_lock(profile_dir, merge_profile_cookies)
+}
+
+fn legacy_partition(profile_dir : String) -> String {
+  guard current_host_space() is Some(cfg) && cfg.profile_dir == profile_dir else { return sec_space_partition() }
+  let default_space = browser_ctx::Space::new("default", cfg.profile.id, "default", browser_ctx::default_auto_archive_secs())
+  match browser_ctx::derive_storage_partition(cfg.profile, default_space) {
+    Ok(part) => part.cookie_partition_key
+    Err(_) => ""
+  }
+}
+
+///| An older profile may have a valid vault and HTTP logins stored only in
+///| the Netscape file. Prefer the vault on conflicts and import any missing
+///| records once, only into the default Space of that profile.
+pub fn load_cookies_from_profile(profile_dir : String) -> Bool {
+  cookies_synced.v = false
+  cookies_met.v = ("", "")
+  with_cookie_lock(profile_dir, fn(path) {
+    let mut data = safe_storage_read_file(path, "farview-cookies-v1").unwrap_or("")
+    let valid = data.starts_with("FVCOOKIE1\n")
+    let jar = security::CookieJar::deserialize(data)
+    let mut synced = valid
+    let legacy = match env_var("FV_COOKIES_FILE") {
+      Some(f) if f != "" => f
+      _ => profile_dir + "/cookies.txt"
+    }
+    if (!valid || !data.ends_with(cookies_imported)) && posix_read_string(legacy) is Some(text) {
+      let old = security::CookieJar::new()
+      let now = sec_now_secs()
+      let part = legacy_partition(profile_dir)
+      for line in text.split("\n") {
+        let raw = if line.ends_with("\r") { line.slice(0, line.length() - 1) } else { line }
+        let _ = old.import_netscape(raw, part, now)
+      }
+      jar.add_missing(old, now)
+      synced = false
+      if valid || !posix_exists(path) {
+        let migrated = jar.serialize() + cookies_imported
+        if safe_storage_write_file(path, migrated, "farview-cookies-v1") {
+          data = migrated
+          synced = true
+        }
+      }
+    }
+    if synced {
+      remember_cookies(path, data, jar)
+    } else {
+      sec_state.cookie_jar = jar
+    }
+    (synced || jar.len() > 0, true)
+  })
 }
 
 // ---------------------------------------------------------------------------

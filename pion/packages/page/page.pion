@@ -5153,23 +5153,13 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
         }
         extensions::DnrDecision::Allowed => ()
       }
-      let extra = cdp_extra_headers()
-      for ek in extra.keys() {
-        match extra.get(ek) {
-          Some(ev) => {
-            headers = if headers == "" { ek + ": " + ev } else { headers + "\n" + ek + ": " + ev }
-          }
-          None => ()
-        }
-      }
-      let r = if (a & 32) != 0 {
-        fetch::request_no_redirect(method, url, headers, out, (a & 4) == 0)
-      } else {
-        fetch::request(method, url, headers, out, (a & 4) == 0)
-      }
+      let (wire_headers, with_creds) = script_cookies(a, method, url, headers)
+      let r = fetch::request_single_hop(method, url, wire_headers, out, credentials=with_creds, worker_import=(a & 32) != 0)
       cdp_record_network(method, url, r.status)
-      if (a & 4) == 0 && r.status > 0 {
-        sec_ingest_set_cookies(if r.url != "" { r.url } else { url }, r.headers)
+      let changes = if with_creds && r.status > 0 {
+        sec_response_cookies(cur_url(), if r.url != "" { r.url } else { url }, r.headers)
+      } else {
+        ""
       }
       let ext_caller = cur_world_ext_id()
       let ext_bypass = ext_caller != "" && extension_has_host_permission(ext_caller, if r.url != "" { r.url } else { url })
@@ -5179,7 +5169,7 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
       if env_has("FV_DEBUG_FRAMES") {
         st.errors.push("request in context \{cur_ctx.v}: \{method} \{url} -> \{r.status}, \{r.body.length()} bytes")
       }
-      answer_text(r, (a & 2) != 0)
+      answer_text(r, (a & 2) != 0, changes=changes)
     }
     76 => {
       let (method, req_url, req_headers, out) = script_request(a, s, t)
@@ -5211,20 +5201,21 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
         }
         extensions::DnrDecision::Allowed => ()
       }
-      let id = fetch::start(method, url, headers, out, (a & 4) == 0)
+      let (wire_headers, with_creds) = script_cookies(a, method, url, headers)
+      let id = fetch::start(method, url, wire_headers, out, with_creds, single_hop=true)
       let req_ctx = if b > 0 { b } else { cur_ctx.v }
       started.set(id, (req_ctx, (a & 2) != 0))
       if cur_world_key.v != "" {
         started_world.set(id, cur_world_key.v)
       }
-      started_flags.set(id, ((a & 8) != 0, (a & 4) == 0))
+      started_flags.set(id, ((a & 8) != 0, with_creds, sec_space_partition()))
       started_urls.set(id, method + " " + url)
       if (a & 16) != 0 {
         background.set(id, true)
       }
       id.to_string()
     }
-    63 => sec_get_doc_cookie(cur_url())
+    63 => if a == 0 { sec_get_doc_cookie(cur_url()) } else { sec_cookie_store_read(cur_url(), a == 1, b, s, t) }
     91 =>
     match st.engine {
       Some(e) =>
@@ -5360,7 +5351,7 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
       None => ""
     }
     64 => {
-      let _ = sec_set_doc_cookie(cur_url(), s)
+      let receipt = sec_cookie_write(cur_url(), s, a == 1)
       if env_has("FV_DEBUG_FRAMES") {
         let name = match str_find(s, "=") {
           Some(k) => s.slice(0, k)
@@ -5371,7 +5362,7 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
           sec_get_doc_cookie(cur_url()).contains(name + "=").to_string(),
         )
       }
-      ""
+      receipt
     }
     // the browsing context an iframe's document runs in (-1: none yet)
     72 => {
@@ -10864,6 +10855,7 @@ pub fn load(
   st.h = h
   // a phone-sized viewport gets the pages sites make for phones
   fetch::as_phone(w < 700.0)
+  unsafe { fetch::set_cookie_observer(c_fn_ptr(native_cookie_header)) }
   let is_web_nav = web_initiated || post.is_some() || (ext_last_web_nav_target.v != "" && ext_last_web_nav_target.v == url)
   let saved_init = ext_last_web_nav_initiator.v
   ext_last_web_nav_target.v = ""
@@ -10915,7 +10907,7 @@ pub fn load(
         Some(i) => (data.slice(0, i), latin1_bytes(data.slice(i + 1, data.length())))
         None => ("application/x-www-form-urlencoded", utf8_encode(data))
       }
-      let r = fetch::request("POST", url, nav_req_headers + "Content-Type: " + ctype, body, true)
+      let r = document_request("POST", url, nav_req_headers + "Content-Type: " + ctype, body)
       let mut disp = ""
       for l0 in r.headers.split("\n") {
         let l = l0.trim()
@@ -11344,7 +11336,7 @@ fn run_document_scripts(scripts : Array[html::Node], base : String) -> Unit {
 }
 
 ///|
-/// A request a script makes (op 62, 76): method \u{1} URL in `s`, headers \u{2} body in `t`; a's bit 0, the body is
+/// A request a script makes (op 62, 76, 119): method \u{1} URL in `s`, headers \u{2} body in `t`; a's bit 0, the body is
 /// bytes one character each; bit 2, it goes without credentials (no cookies); bit 3, it is a CORS request to another
 /// origin, which says the page's origin whatever its method. What a browser adds goes with it: where it comes from,
 /// what it accepts.
@@ -11375,13 +11367,7 @@ fn script_request(a : Int, s : String, t : String) -> (String, String, String, B
       None => ""
     }
   }
-  let ck_line = if (a & 4) == 0 && !lower.contains("cookie:") {
-    let ck = sec_cookie_header_for_request(target_url, false, method)
-    if ck != "" { "Cookie: " + ck + "\n" } else { "" }
-  } else {
-    ""
-  }
-  let extra = ref_line + ck_line +
+  let extra = ref_line +
   (if lower.contains("origin:") || ((strs::to_ascii_lower(method) == "get" || strs::to_ascii_lower(method) == "head") && (a & 8) == 0) {
     ""
   } else {
@@ -11389,13 +11375,15 @@ fn script_request(a : Int, s : String, t : String) -> (String, String, String, B
   }) +
   (if lower.contains("accept:") { "" } else { "Accept: */*\n" })
   let out = if (a & 1) != 0 { latin1_bytes(body) } else { utf8_encode(body) }
-  (method, target_url, extra + headers, out)
+  (method, target_url, extra + script_headers(headers), out)
 }
 
 ///|
 /// An answer as scripts take it: status \u{1} headers \u{1} final URL \u{1} body (bytes one character each, or text).
-fn answer_text(r : fetch::Answer, bytes : Bool) -> String {
-  r.status.to_string() + soh_str() + r.headers + soh_str() + r.url + soh_str() +
+/// Optional leading cookie-change JSON is consumed by the prelude before parsing the status.
+fn answer_text(r : fetch::Answer, bytes : Bool, changes~ : String = "") -> String {
+  let prefix = if changes == "" { "" } else { changes + soh_str() }
+  prefix + r.status.to_string() + soh_str() + hist_headers_kept(r.headers) + soh_str() + r.url + soh_str() +
   (if bytes { bytes_latin1(r.body) } else { utf8_decode_lossy(r.body) })
 }
 
@@ -11405,8 +11393,9 @@ fn answer_text(r : fetch::Answer, bytes : Bool) -> String {
 let started : intmap::IntMap[(Int, Bool)] = intmap::IntMap::new()
 
 ///|
-/// Security flags for each in-flight async script request: `(is_cors, with_credentials)`.
-let started_flags : intmap::IntMap[(Bool, Bool)] = intmap::IntMap::new()
+/// CORS, credentials and the Space that issued the request. A late
+/// response cannot set cookies or follow redirects in a different Space.
+let started_flags : intmap::IntMap[(Bool, Bool, String)] = intmap::IntMap::new()
 
 ///|
 /// What each of them asked for (FV_DEBUG_FRAMES's account of what a page still waits on).
@@ -11517,15 +11506,18 @@ fn deliver_answers(wait_ms : Int) -> Unit {
       }
       match intmap::get(started, id) {
         Some((ctx, bytes)) => {
-          let (is_cors, with_creds) = intmap::get(started_flags, id).unwrap_or((false, true))
+          let (is_cors, with_creds, space) = intmap::get(started_flags, id).unwrap_or((false, false, ""))
+          let same_space = space == sec_space_partition()
           let req_world = intmap::get(started_world, id).unwrap_or("")
           started.delete(id)
           started_flags.delete(id)
           started_urls.delete(id)
           started_world.delete(id)
           background.delete(id)
-          if with_creds && r.status > 0 {
-            sec_ingest_set_cookies(r.url, r.headers)
+          let changes = if same_space && with_creds && r.status > 0 {
+            sec_response_cookies(context_url(ctx), r.url, r.headers)
+          } else {
+            ""
           }
           let req_ext = if req_world.starts_with("ext:") { req_world.slice(4, req_world.length()) } else { "" }
           let corp_ok = (req_ext != "" && extension_has_host_permission(req_ext, r.url)) ||
@@ -11535,7 +11527,7 @@ fn deliver_answers(wait_ms : Int) -> Unit {
           }
           // (a context gone with its frame: dropped)
           if ctx == 0 || browsing.contains(ctx) {
-            let payload = if corp_ok { answer_text(r, bytes) } else { "" }
+            let payload = if same_space && corp_ok { answer_text(r, bytes, changes=changes) } else { "" }
             let done_js = "\{hk()}.__netDone(\{id}, " + fvjson::quote(payload) + ")"
             if req_world != "" {
               let _ = ext_run_in_world(ctx, req_world, req_ext, done_js)
