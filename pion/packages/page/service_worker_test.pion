@@ -1,0 +1,693 @@
+import "fetch"
+import "page_aux"
+
+///| Start a loopback fixture with its own temporary files. Each server closes
+///| on /done and has an independent deadline if a test is interrupted.
+fn sw_start_server(dir : String, server : String) -> String {
+  posix_mkdir_p(dir)
+  let file = dir + "/server.py"
+  let port_file = dir + "/port"
+  let _ = posix_write_bytes(file, utf8_encode(server))
+  let args = ew_sh_quote(file) + " " + ew_sh_quote(port_file)
+  if ew_is_windows() {
+    let _ = ew_run_cmd("start /B python " + args + " >NUL 2>&1")
+  } else {
+    let _ = ew_run_cmd("python3 " + args + " >/dev/null 2>&1 &")
+  }
+  let deadline = now_ms() + 5000
+  while now_ms() < deadline {
+    let ports = posix_read_string(port_file).unwrap_or("").trim()
+    if ports != "" {
+      return ports
+    }
+    let _ = unsafe { c_usleep(10000) }
+  }
+  ew_remove_dir(dir)
+  panic("loopback script server did not start")
+}
+
+///| Run an actual registration and FetchEvent in a fresh V8 world. The page and
+///| top-level script come from the fixture cache, including on offline runs.
+fn service_worker_fixture(base : String, script : String, options : String) -> String {
+  sw_load(base + "/app/index.html")
+  let url = base + "/scripts/sw.js?v=1"
+  fcache.cache.set(url, (script.to_bytes(), url))
+  let _ = eval(
+    "window.result = 'pending'; window.pageOnly = 1;" +
+    "navigator.serviceWorker.register('/scripts/sw.js?v=1', {scope:'/app/'," + options + "})" +
+    ".then(r => { window.reg = r; return fetch('/app/check?q=test'); })" +
+    ".then(r => r.text()).then(v => result = v).catch(e => result = String(e))",
+  )
+  sw_wait("result")
+}
+
+test "ServiceWorker globals: navigator, location, URL, encoding, crypto and isolated prototypes" {
+  let script =
+  "const nav = [navigator.userAgent, navigator.language, navigator.languages, navigator.onLine," +
+  "  navigator.platform, navigator.hardwareConcurrency, navigator.cookieEnabled];" +
+  "const u = new URL('../test?c=3&a=one+two&a=2', location);" +
+  "const params = u.searchParams; params.append('b','a b'); params.delete('c'); params.sort();" +
+  "const bytes = crypto.getRandomValues(new Uint8Array(16));" +
+  "const uuid = crypto.randomUUID();" +
+  "const target = new EventTarget(); let hits = 0;" +
+  "target.addEventListener('test', e => { if (e.target === target) hits += e.detail; e.preventDefault(); }, {once:true});" +
+  "const canceled = !target.dispatchEvent(new CustomEvent('test', {detail:2, cancelable:true}));" +
+  "target.dispatchEvent(new CustomEvent('test', {detail:5}));" +
+  "const t = performance.now();" +
+  "const states = []; self.oninstall = () => states.push(registration.installing.state);" +
+  "self.onactivate = () => states.push(registration.active.state);" +
+  "self.workerOnly = 1; URL.prototype.workerOnly = 2;" +
+  "self.onfetch = e => {" +
+  "  const r = registration;" +
+  "  const check = {" +
+  "    realm: self === globalThis && self instanceof ServiceWorkerGlobalScope && self instanceof WorkerGlobalScope && self instanceof EventTarget," +
+  "    private: !Object.getOwnPropertyNames(self).some(k => k.startsWith('__fv')) && typeof pageOnly === 'undefined' && typeof document === 'undefined' && typeof window === 'undefined'," +
+  "    worker: navigator instanceof WorkerNavigator && !('serviceWorker' in navigator) && navigator.onLine === true && location instanceof WorkerLocation," +
+  "    secure: isSecureContext && origin === location.origin && origin === 'https://sw-globals.example:8443'," +
+  "    url: params instanceof URLSearchParams && params.getAll('a').join(',') === 'one two,2' && u.href === origin + '/test?a=one+two&a=2&b=a+b'," +
+  "    request: new URL(e.request.url).searchParams.get('q') === 'test' && new Request(new URL('foo', location)).url === origin + '/scripts/foo'," +
+  "    encoding: new TextDecoder().decode(new TextEncoder().encode('Hi 世界 🌍')) === 'Hi 世界 🌍' && atob(btoa('abcÿ')) === 'abcÿ'," +
+  "    random: bytes.some(x => x !== 0) && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid) && uuid !== crypto.randomUUID()," +
+  "    event: canceled && hits === 2 && !(target instanceof AbortSignal) && t >= 0 && performance.now() >= t," +
+  "    reg: r.scope === origin + '/app/' && r.active.scriptURL === location.href && r.active.state === 'activated' && r.installing === null && r.waiting === null && r.updateViaCache === 'none' && typeof r.update === 'function' && typeof r.unregister === 'function'," +
+  "    readonly: !Reflect.set(r,'scope','/') && !Reflect.set(location,'pathname','/') && String(location) === location.href" +
+  "  };" +
+  "  const loc = [location.protocol,location.host,location.hostname,location.port,location.pathname,location.search,location.hash];" +
+  "  e.respondWith(new Response(JSON.stringify([Object.keys(check).filter(k => !check[k]), nav, loc, states])));" +
+  "};"
+  let got = service_worker_fixture("https://sw-globals.example:8443", script, "updateViaCache:'none'")
+  let expected = eval(
+    "JSON.stringify([[],[navigator.userAgent,navigator.language,navigator.languages,navigator.onLine,navigator.platform,navigator.hardwareConcurrency,navigator.cookieEnabled]," +
+    "['https:','sw-globals.example:8443','sw-globals.example','8443','/scripts/sw.js','?v=1',''],['installing','activating']])",
+  )
+  debug_assert(got == expected, "worker global checks: " + got + " expected " + expected)
+  debug_assert(eval("typeof workerOnly + '|' + typeof URL.prototype.workerOnly + '|' + typeof importScripts") == "undefined|undefined|undefined", "worker modified page globals")
+}
+
+test "ServiceWorker globals: timer tasks, microtask checkpoints, abort and asynchronous message delivery" {
+  let script =
+  "const order = []; const c = new AbortController();" +
+  "const dead = setTimeout(() => order.push('dead'), 0); clearInterval(dead);" +
+  "const pending = fetch('data:text/plain,no', {signal:c.signal}).catch(e => order.push(e === c.signal.reason ? e.name : 'wrong'));" +
+  "c.abort();" +
+  "oninstall = e => e.waitUntil(Promise.all([pending, new Promise(resolve => {" +
+  "  setTimeout(function(a) { order.push(this === self ? a : 'wrong'); queueMicrotask(() => order.push('micro')); }, 1, 'first');" +
+  "  setTimeout(() => { order.push('second'); Promise.resolve().then(() => order.push('promise')); }, 1);" +
+  "  const id = setInterval(() => { order.push('interval'); clearTimeout(id); }, 2);" +
+  "  setTimeout(resolve, 6);" +
+  "})]));" +
+  "onfetch = e => e.respondWith(new Response(order.join(',')));" +
+  "onmessage = e => {" +
+  "  setTimeout(() => fetch('data:text/plain,reply').then(r => r.text()).then(x => e.source.postMessage(x + e.data)), 1);" +
+  "  setTimeout(() => e.source.postMessage('stale'), 100);" +
+  "};"
+  let got = service_worker_fixture("https://sw-timers.example", script, "")
+  debug_assert(got == "AbortError,first,micro,second,promise,interval", "worker task order: " + got)
+  let _ = eval(
+    "window.messages = []; navigator.serviceWorker.onmessage = e => messages.push(e.data);" +
+    "reg.active.postMessage('!')",
+  )
+  debug_assert(eval("messages.length") == "0", "postMessage must be asynchronous")
+  tick(16)
+  let _ = eval("reg.unregister()")
+  tick(160)
+  let replies = eval("messages.join(',') + '|' + navigator.serviceWorker.controller")
+  debug_assert(replies == "reply!|null", "duplicate or stale replies: " + replies)
+}
+
+test "ServiceWorker globals: module importScripts rejects, isolated worlds and registration teardown" {
+  let script =
+  "let err; try { importScripts(); } catch (e) { err = e.name; }" +
+  "self.privateMarker = 123;" +
+  "onfetch = e => e.respondWith(new Response(err));" +
+  "onmessage = e => registration.unregister().then(ok => e.source.postMessage(ok));"
+  let base = "https://sw-scope.example"
+  let got = service_worker_fixture(base, script, "type:'module'")
+  debug_assert(got == "TypeError", "module importScripts: " + got)
+  let other = base + "/other/sw.js"
+  let other_script = "onfetch = e => e.respondWith(new Response(typeof privateMarker))"
+  fcache.cache.set(other, (other_script.to_bytes(), other))
+  let _ = eval(
+    "result = 'pending'; navigator.serviceWorker.register('/other/sw.js').then(() => fetch('/other/a'))" +
+    ".then(r => r.text()).then(v => result = v).catch(e => result = String(e))",
+  )
+  debug_assert(sw_wait("result") == "undefined", "data leaked into second worker")
+  let _ = eval(
+    "result = 'pending'; navigator.serviceWorker.onmessage = e => navigator.serviceWorker.getRegistrations()" +
+    ".then(rs => result = [e.data,rs.length,rs[0].scope].join('|')); reg.active.postMessage('remove')",
+  )
+  debug_assert(sw_wait("result") == "true|1|" + base + "/other/", "worker unregister: " + eval("result"))
+}
+
+///| Synchronous worker imports must see actual response status, MIME and bytes.
+///| The server exits on /done (also on idle timeout if the test is interrupted).
+test "ServiceWorker globals: ordered classic imports, script map, network errors and offline restore" {
+  let dir = wave1b_temp_dir("farview service worker")
+  let server =
+  "import http.server, sys\n" +
+  "hits = []\n" +
+  "class H(http.server.BaseHTTPRequestHandler):\n" +
+  "  def log_message(self,*args): pass\n" +
+  "  def do_GET(self):\n" +
+  "    hits.append(self.path)\n" +
+  "    scripts = {\n" +
+  "      '/scripts/helper.js': b'\"use strict\"; var value = 40; self.order += \"A\";',\n" +
+  "      '/scripts/helper2.js': b'\"use strict\"; self.order += \"B\"; function answer(){return value+2;}',\n" +
+  "      '/scripts/empty.js': b'',\n" +
+  "      '/scripts/bad.txt': b'self.bad = true;',\n" +
+  "      '/scripts/side.js': b'self.side = true;',\n" +
+  "      '/done': ','.join(hits).encode()}\n" +
+  "    self.send_response(200 if self.path in scripts else 404)\n" +
+  "    self.send_header('Content-Type', 'text/plain' if self.path.endswith('.txt') else 'application/javascript; charset=utf-8')\n" +
+  "    self.end_headers()\n" +
+  "    self.wfile.write(scripts.get(self.path, b'self.bad = true;'))\n" +
+  "srv = http.server.HTTPServer(('127.0.0.1',0),H)\n" +
+  "srv.timeout = 15\n" +
+  "srv.handle_timeout = lambda: hits.append('/done')\n" +
+  "with open(sys.argv[1],'w') as f: f.write(str(srv.server_port))\n" +
+  "while '/done' not in hits: srv.handle_request()\n" +
+  "srv.server_close()\n"
+  let base = "http://127.0.0.1:" + sw_start_server(dir, server)
+  let script =
+  "self.order = ''; importScripts();" +
+  "importScripts('./helper.js', './helper2.js'); importScripts('./empty.js','./empty.js');" +
+  "const fail = (...args) => { try { importScripts(...args); return 'ran'; } catch(e) { return e instanceof DOMException ? e.name : String(e); } };" +
+  "const errors = [fail('./side.js','https://['),fail('file:///denied'),fail('data:text/javascript,0'),fail('./missing.js'),fail('./bad.txt')];" +
+  "onfetch = e => {" +
+  "  importScripts('./helper.js');" +
+  "  e.respondWith(new Response([order,answer(),...errors,fail('./side.js'),!!self.side,!!self.bad].join('|')));" +
+  "};"
+  let got = service_worker_fixture(base, script, "")
+  let hits = fetch::request("GET", base + "/done", "", Bytes::new(0), false).body.to_string()
+  ew_remove_dir(dir)
+  let expected = "ABA|42|SyntaxError|NetworkError|NetworkError|NetworkError|NetworkError|NetworkError|false|false"
+  debug_assert(got == expected, "classic script globals and errors: " + got)
+  debug_assert(hits == "/scripts/helper.js,/scripts/helper2.js,/scripts/empty.js,/scripts/missing.js,/scripts/bad.txt,/done", "script requests: " + hits)
+  debug_assert(eval("typeof value + '|' + typeof answer") == "undefined|undefined", "imported code escaped into page")
+  sw_load(base + "/app/reopen")
+  let _ = eval("window.result = 'pending'; fetch('/app/check').then(r => r.text()).then(v => result = v).catch(e => result = String(e))")
+  let restored = sw_wait("result")
+  debug_assert(restored == expected, "offline imports after reopen: " + restored)
+}
+
+///| The read from the page after a SQLite close proves this used the same
+///| origin's backing store, independently of either realm's in-memory objects.
+test "ServiceWorker globals: IndexedDB upgrade, index, cursor and persistent page read" (w : World) {
+  page_aux::storage_sqlite_init(w)
+  let dir = wave1b_temp_dir("sw database")
+  configure_idb_storage(dir)
+  clear_idb_mem_fallback()
+  let script =
+  "const types = [IDBObjectStore, IDBFactory, IDBDatabase, IDBTransaction, IDBRequest, IDBOpenDBRequest, IDBIndex, IDBCursor, IDBKeyRange];" +
+  "let value = 'no cursor';" +
+  "oninstall = e => e.waitUntil(new Promise((resolve,reject) => {" +
+  "  const open = indexedDB.open('worker-notes',1);" +
+  "  if (!(indexedDB instanceof IDBFactory && open instanceof IDBOpenDBRequest && open instanceof IDBRequest)) reject('factory');" +
+  "  open.onerror = () => reject(open.error);" +
+  "  open.onupgradeneeded = e => {" +
+  "    const db = open.result, store = db.createObjectStore('items',{keyPath:'id'});" +
+  "    if (!(db instanceof IDBDatabase && store instanceof IDBObjectStore && store.transaction instanceof IDBTransaction)) reject('store');" +
+  "    const index = store.createIndex('byTag','tag'); if (!(index instanceof IDBIndex)) reject('index');" +
+  "    store.put({id:7, tag:'hello', bytes:new Uint8Array([10,20])});" +
+  "  };" +
+  "  open.onsuccess = () => {" +
+  "    const db = open.result, tx = db.transaction('items');" +
+  "    tx.onabort = () => reject(tx.error);" +
+  "    const req = tx.objectStore('items').index('byTag').openCursor(IDBKeyRange.only('hello'));" +
+  "    req.onsuccess = () => { const c = req.result; if (c instanceof IDBCursor && c.value.bytes instanceof Uint8Array) value = [c.key,c.primaryKey,c.value.bytes[1]].join(':'); };" +
+  "    tx.oncomplete = () => { db.close(); resolve(); };" +
+  "  };" +
+  "}));" +
+  "onfetch = e => e.respondWith(new Response(value));"
+  let got = service_worker_fixture("https://sw-database.example", script, "")
+  page_aux::storage_sqlite_close()
+  clear_idb_mem_fallback()
+  let _ = eval(
+    "window.dbRead = 'pending'; (() => {" +
+    "  const q = indexedDB.open('worker-notes'); q.onupgradeneeded = () => { dbRead = 'missing'; q.transaction.abort(); };" +
+    "  q.onerror = () => dbRead = String(q.error);" +
+    "  q.onsuccess = () => { const db = q.result, tx = db.transaction('items');" +
+    "    tx.objectStore('items').get(7).onsuccess = e => { const v = e.target.result; dbRead = v.tag + ':' + v.bytes[0]; };" +
+    "    tx.oncomplete = () => db.close();" +
+    "  };" +
+    "})();",
+  )
+  let from_page = sw_wait("dbRead")
+  configure_idb_storage("")
+  page_aux::storage_sqlite_close()
+  let _ = page_aux::storage_sqlite_remove_db(dir)
+  ew_remove_dir(dir)
+  debug_assert(got == "hello:7:20" && from_page == "hello:10", "worker IDB: " + got + ", page reopen: " + from_page)
+}
+
+///| Prototype overrides inside a service worker must not bypass scriptHref URL
+///| checks or leak raw op(62) response buffers through Array/String prototypes.
+test "ServiceWorker globals: importScripts resists Array.prototype.map and String.prototype.split overrides" {
+  let dir = wave1b_temp_dir("farview sw proto")
+  let server =
+  "import http.server, sys\n" +
+  "hits = []\n" +
+  "class H(http.server.BaseHTTPRequestHandler):\n" +
+  "  def log_message(self,*args): pass\n" +
+  "  def do_GET(self):\n" +
+  "    hits.append(self.path)\n" +
+  "    body = ','.join(hits).encode() if self.path == '/done' else b'self.secretRan = true;'\n" +
+  "    self.send_response(200)\n" +
+  "    self.send_header('Content-Type', 'application/javascript')\n" +
+  "    self.end_headers()\n" +
+  "    self.wfile.write(body)\n" +
+  "srv = http.server.HTTPServer(('127.0.0.1',0),H)\n" +
+  "srv.timeout = 15\n" +
+  "srv.handle_timeout = lambda: hits.append('/done')\n" +
+  "with open(sys.argv[1],'w') as f: f.write(str(srv.server_port))\n" +
+  "while '/done' not in hits: srv.handle_request()\n" +
+  "srv.server_close()\n"
+  let base = "http://127.0.0.1:" + sw_start_server(dir, server)
+  let denied_url = base + "/secret.js"
+  let script =
+  "const denied = '" + denied_url + "';" +
+  "let mapCalls = 0; const leaked = [];" +
+  "const origMap = Array.prototype.map, origSplit = String.prototype.split;" +
+  "Array.prototype.map = function() { mapCalls++; return [denied]; };" +
+  "String.prototype.split = function(sep) {" +
+  "  if (sep === '\\x01') { leaked.push(String(this)); return [denied,'https:','','','sw-proto.example','sw-proto.example','','/secret.js','','','https://sw-proto.example']; }" +
+  "  return origSplit.call(this, sep);" +
+  "};" +
+  "let err1 = 'ran'; try { importScripts(denied); } catch (e) { err1 = e instanceof DOMException ? e.name : String(e); }" +
+  "Array.prototype.map = origMap;" +
+  "let err2 = 'ran'; try { importScripts(denied); } catch (e) { err2 = e instanceof DOMException ? e.name : String(e); }" +
+  "String.prototype.split = origSplit;" +
+  "const leakedCount = leaked.length;" +
+  "const locDesc = Object.getOwnPropertyDescriptor(self, 'location');" +
+  "const origDesc = Object.getOwnPropertyDescriptor(self, 'origin');" +
+  "onfetch = e => e.respondWith(new Response([err1, err2, mapCalls, leakedCount, !!self.secretRan, locDesc && locDesc.configurable, origDesc && origDesc.configurable].join('|')));"
+  let got = service_worker_fixture("https://sw-proto.example", script, "")
+  let hits = fetch::request("GET", base + "/done", "", Bytes::new(0), false).body.to_string()
+  ew_remove_dir(dir)
+  debug_assert(got == "NetworkError|NetworkError|0|0|false|false|false", "proto hardening failed: " + got)
+  debug_assert(hits == "/done", "denied target must receive 0 requests, got: " + hits)
+}
+
+///| importScripts must validate each HTTP 3xx redirect hop before issuing the
+///| next request: legal same-origin 302 succeeds, denied cross-origin HTTP 302
+///| throws NetworkError with 0 requests reaching the redirect target server.
+test "ServiceWorker globals: importScripts validates 302 redirects hop-by-hop before fetching target" {
+  let dir = wave1b_temp_dir("farview sw redir")
+  let server =
+  "import http.server, select, sys, time\n" +
+  "hits1, hits2 = [], []\n" +
+  "port2_box = [0]\n" +
+  "class H1(http.server.BaseHTTPRequestHandler):\n" +
+  "  def log_message(self,*args): pass\n" +
+  "  def do_GET(self):\n" +
+  "    hits1.append(self.path)\n" +
+  "    if self.path == '/scripts/redir-ok.js':\n" +
+  "      self.send_response(302)\n" +
+  "      dest = './target-ok.js' if hits1.count(self.path) <= 2 else f'http://127.0.0.1:{port2_box[0]}/denied.js'\n" +
+  "      self.send_header('Location', dest)\n" +
+  "      self.end_headers()\n" +
+  "    elif self.path == '/scripts/target-ok.js':\n" +
+  "      self.send_response(200)\n" +
+  "      self.send_header('Content-Type', 'application/javascript')\n" +
+  "      self.end_headers()\n" +
+  "      self.wfile.write(b'self.redirValue = 99;')\n" +
+  "    elif self.path == '/scripts/redir-denied.js':\n" +
+  "      self.send_response(302)\n" +
+  "      self.send_header('Location', f'http://127.0.0.1:{port2_box[0]}/evil.js')\n" +
+  "      self.end_headers()\n" +
+  "    elif self.path == '/scripts/redir-loop.js':\n" +
+  "      self.send_response(302)\n" +
+  "      self.send_header('Location', './redir-loop.js')\n" +
+  "      self.end_headers()\n" +
+  "    elif self.path == '/done':\n" +
+  "      self.send_response(200)\n" +
+  "      self.send_header('Content-Type', 'text/plain')\n" +
+  "      self.end_headers()\n" +
+  "      self.wfile.write(','.join(hits1).encode())\n" +
+  "    else:\n" +
+  "      self.send_response(404); self.end_headers()\n" +
+  "class H2(http.server.BaseHTTPRequestHandler):\n" +
+  "  def log_message(self,*args): pass\n" +
+  "  def do_GET(self):\n" +
+  "    hits2.append(self.path)\n" +
+  "    self.send_response(200)\n" +
+  "    self.send_header('Content-Type', 'application/javascript')\n" +
+  "    self.end_headers()\n" +
+  "    self.wfile.write(','.join(hits2).encode() if self.path == '/done' else b'self.evilRan = true;')\n" +
+  "srv1 = http.server.HTTPServer(('127.0.0.1',0),H1)\n" +
+  "srv2 = http.server.HTTPServer(('127.0.0.1',0),H2)\n" +
+  "port2_box[0] = srv2.server_port\n" +
+  "with open(sys.argv[1],'w') as f: f.write(f'{srv1.server_port},{srv2.server_port}')\n" +
+  "deadline = time.monotonic() + 15\n" +
+  "while ('/done' not in hits1 or '/done' not in hits2) and time.monotonic() < deadline:\n" +
+  "  r, _, _ = select.select([srv1, srv2], [], [], 0.2)\n" +
+  "  for s in r: s.handle_request()\n" +
+  "srv1.server_close(); srv2.server_close()\n"
+  let ports = sw_start_server(dir, server).split(",")
+  let base1 = "http://127.0.0.1:" + ports[0]
+  let base2 = "http://127.0.0.1:" + ports[1]
+  let script =
+  "importScripts('./redir-ok.js');" +
+  "let deniedErr = 'ran'; try { importScripts('./redir-denied.js'); } catch (e) { deniedErr = e instanceof DOMException ? e.name : String(e); }" +
+  "let loopErr = 'ran'; try { importScripts('./redir-loop.js'); } catch (e) { loopErr = e instanceof DOMException ? e.name : String(e); }" +
+  "onfetch = e => e.respondWith(new Response([self.redirValue, deniedErr, loopErr, !!self.evilRan].join('|')));"
+  let got = service_worker_fixture(base1, script, "")
+  let refresh = sw_run_async(
+    "const active = reg.active; await reg.update(); await reg.update();" +
+    "return active === reg.active && active === navigator.serviceWorker.controller;",
+  )
+  let hits1 = fetch::request("GET", base1 + "/done", "", Bytes::new(0), false).body.to_string()
+  let hits2 = fetch::request("GET", base2 + "/done", "", Bytes::new(0), false).body.to_string()
+  ew_remove_dir(dir)
+  debug_assert(got == "99|NetworkError|NetworkError|false", "redirect checks failed: " + got)
+  debug_assert(
+    refresh == "true" && hits1.contains("/scripts/redir-ok.js,/scripts/target-ok.js,/scripts/redir-ok.js,/done"),
+    "rechecking redirected imports: " + refresh + " hits=" + hits1,
+  )
+  debug_assert(hits2 == "/done", "denied redirect target server must receive 0 requests, got: " + hits2)
+  debug_assert(hits1.contains("/scripts/redir-ok.js,/scripts/target-ok.js,/scripts/redir-denied.js"), "origin server hits: " + hits1)
+}
+
+///| Overriding Math.max to return -1 inside a service worker must not create a
+///| negative interval that spins __tick(16), and unregister() must remove timers.
+test "ServiceWorker globals: Math.max override does not spin setInterval and unregister cleans timers" {
+  let script =
+  "Math.max = () => -1;" +
+  "let count = 0;" +
+  "onmessage = e => { if (e.data === 'start') { setInterval(() => { count++; e.source.postMessage(count); }, 0); } };" +
+  "onfetch = e => e.respondWith(new Response(String(count)));"
+  let got = service_worker_fixture("https://sw-mathmax.example", script, "")
+  debug_assert(got == "0", "initial count: " + got)
+  let _ = eval(
+    "window.swTicks = 0; window.pageTimerRan = false;" +
+    "navigator.serviceWorker.onmessage = () => { swTicks++; };" +
+    "setTimeout(() => { pageTimerRan = true; }, 2);" +
+    "reg.active.postMessage('start');",
+  )
+  tick(16)
+  let ticks_after = cdp_parse_int(eval("swTicks"))
+  let page_ran = eval("pageTimerRan")
+  debug_assert(page_ran == "true", "page timer was starved by spinning SW interval")
+  debug_assert(ticks_after >= 1 && ticks_after <= 20, "SW setInterval(0) under Math.max=>-1 must not spin, ticks=" + ticks_after.to_string())
+  let _ = eval("window.unreg = 'pending'; reg.unregister().then(ok => { unreg = String(ok); });")
+  debug_assert(sw_wait("unreg") == "true", "unregister failed: " + eval("unreg"))
+  let before_extra = cdp_parse_int(eval("swTicks"))
+  tick(32)
+  let after_extra = cdp_parse_int(eval("swTicks"))
+  debug_assert(after_extra == before_extra, "SW interval continued firing after unregister: " + before_extra.to_string() + " -> " + after_extra.to_string())
+  let rem = js::run("__tick(0)")
+  debug_assert(rem == "0", "SW timers leaked in page timers map after unregister, rem=" + rem)
+}
+
+///| A real HTTP peer for imports and forwarded requests. A separate control
+///| request can change the version or release a held response without sleeps.
+fn sw_network_server(dir : String) -> String {
+  let server =
+  "import http.server, sys, threading, time\n" +
+  "done, started, release = threading.Event(), threading.Event(), threading.Event()\n" +
+  "hits = []\n" +
+  "class H(http.server.BaseHTTPRequestHandler):\n" +
+  "  version = 1\n" +
+  "  def log_message(self,*args): pass\n" +
+  "  def reply(self, body, mime='text/plain', status=200):\n" +
+  "    self.send_response(status)\n" +
+  "    self.send_header('Content-Type', mime)\n" +
+  "    self.send_header('Content-Length', str(len(body)))\n" +
+  "    self.end_headers()\n" +
+  "    self.wfile.write(body)\n" +
+  "  def do_POST(self):\n" +
+  "    data = self.rfile.read(int(self.headers['Content-Length']))\n" +
+  "    if self.path == '/app/block':\n" +
+  "      self.reply(data, 'application/octet-stream', 200 if data == bytes(range(256)) * 8192 else 400)\n" +
+  "    else: self.reply(data.hex().encode())\n" +
+  "  def do_GET(self):\n" +
+  "    p = self.path\n" +
+  "    hits.append(p)\n" +
+  "    if p == '/done':\n" +
+  "      self.reply(','.join(hits).encode())\n" +
+  "      done.set()\n" +
+  "    elif p == '/scripts/bom.js': self.reply(b'\\xef\\xbb\\xbfself.build = 42;', 'application/javascript')\n" +
+  "    elif p == '/scripts/version.js':\n" +
+  "      if not H.version: self.reply(b'offline', status=503)\n" +
+  "      else: self.reply(f'self.build = {H.version};'.encode(), 'Application/JavaScript; charset=utf-8')\n" +
+  "    elif p.startswith('/set/'):\n" +
+  "      H.version = int(p.split('/')[-1])\n" +
+  "      self.reply(b'ok')\n" +
+  "    elif p == '/scripts/plain': self.reply(b'self.bad = true;')\n" +
+  "    elif p == '/scripts/hang.js':\n" +
+  "      time.sleep(7)\n" +
+  "      self.reply(b'self.late = true;', 'application/javascript')\n" +
+  "    elif p == '/app/slow':\n" +
+  "      started.set()\n" +
+  "      self.reply(b'slow' if release.wait(12) else b'expired')\n" +
+  "    elif p == '/started': self.reply(b'ready' if started.wait(4) else b'missing')\n" +
+  "    elif p == '/release':\n" +
+  "      release.set()\n" +
+  "      self.reply(b'ok')\n" +
+  "    else: self.reply(b'missing', status=404)\n" +
+  "srv = http.server.ThreadingHTTPServer(('127.0.0.1',0), H)\n" +
+  "srv.timeout = 0.1\n" +
+  "with open(sys.argv[1],'w') as f: f.write(str(srv.server_port))\n" +
+  "deadline = time.monotonic() + 25\n" +
+  "while not done.is_set() and time.monotonic() < deadline: srv.handle_request()\n" +
+  "srv.server_close()\n"
+  "http://127.0.0.1:" + sw_start_server(dir, server)
+}
+
+fn sw_finish_server(dir : String, base : String) -> String {
+  let hits = fetch::request("GET", base + "/done", "", Bytes::new(0), false).body.to_string()
+  ew_remove_dir(dir)
+  hits
+}
+
+///| Unlike fixture-cache reads, real HTTP needs a network wait and a wall-clock
+///| deadline. Give the worker event queue a checkpoint on every iteration.
+fn sw_run_async(script : String) -> String {
+  let _ = eval(
+    "window.result = 'pending'; (async () => {" + script +
+    "})().then(v => result = String(v), e => result = String(e))",
+  )
+  let deadline = now_ms() + 10000
+  while now_ms() < deadline {
+    tick(4, net_wait=10)
+    let value = eval("result")
+    if value != "pending" {
+      return value
+    }
+  }
+  eval("result")
+}
+
+test "ServiceWorker regression: imports do not use prototype hooks or change RegExp state" {
+  let dir = wave1b_temp_dir("sw import checks")
+  let base = sw_network_server(dir)
+  let observe =
+  "let splits = 0, slots = 0, species = 0;" +
+  "const desc = Object.getOwnPropertyDescriptor(Array, Symbol.species);" +
+  "Object.defineProperty(String.prototype, Symbol.split, {configurable:true, get(){ splits++; }});" +
+  "Object.defineProperty(Array.prototype, 0, {configurable:true, get(){ slots++; }, set(v){" +
+  "  slots++; Object.defineProperty(this, 0, {value:v, writable:true, configurable:true, enumerable:true}); }});" +
+  "Object.defineProperty(Array, Symbol.species, {configurable:true, get(){ species++; return Array; }});" +
+  "let err = 'none';"
+  let finish =
+  "const unchanged = RegExp.input === 'before' && RegExp.$1 === 'before';" +
+  "delete String.prototype[Symbol.split]; delete Array.prototype[0]; Object.defineProperty(Array, Symbol.species, desc);" +
+  "onfetch = e => e.respondWith(new Response([err,splits,slots,species,unchanged,!!self.bad,self.build || 0].join('|')));"
+  let denied = service_worker_fixture(
+    "https://sw-check.example",
+    observe + "/(before)/.exec('before'); try { importScripts('" + base + "/blocked'); } catch(e) { err = e.name; }" + finish,
+    "",
+  )
+  let local = service_worker_fixture(
+    base,
+    observe + "importScripts('./version.js'); /(before)/.exec('before'); try { importScripts('./plain'); } catch(e) { err = e.name; }" + finish,
+    "",
+  )
+  let hits = sw_finish_server(dir, base)
+  debug_assert(
+    denied == "NetworkError|0|0|0|true|false|0" && local == "NetworkError|0|0|0|true|false|1" &&
+    hits == "/scripts/version.js,/scripts/plain,/done",
+    "denied=" + denied + " local=" + local + " hits=" + hits,
+  )
+}
+
+test "ServiceWorker regression: a stalled classic import rejects before the script watchdog" {
+  let dir = wave1b_temp_dir("sw import timeout")
+  let base = sw_network_server(dir)
+  sw_load(base + "/app/index.html")
+  let url = base + "/scripts/sw.js"
+  fcache.cache.set(url, ("importScripts('./hang.js');".to_bytes(), url))
+  let start = now_ms()
+  let result = sw_run_async(
+    "try { await navigator.serviceWorker.register('/scripts/sw.js'); return 'installed'; }" +
+    "catch (e) { await Promise.resolve(); return String(e).includes('NetworkError') ? 'network' : e; }",
+  )
+  let elapsed = now_ms() - start
+  let hits = sw_finish_server(dir, base)
+  debug_assert(
+    hits == "/scripts/hang.js,/done" && result == "network" && elapsed <= 6000,
+    "stalled import: " + result + " after " + elapsed.to_string() + " ms, requests=" + hits,
+  )
+  debug_assert(unsafe { js::world_count(0) } == 0, "failed worker world was retained")
+}
+
+test "ServiceWorker regression: forwarding POST preserves binary bytes, view offsets and text" {
+  let dir = wave1b_temp_dir("sw binary")
+  let base = sw_network_server(dir)
+  let script =
+  "onfetch = e => e.respondWith(e.request.method === 'POST' ? fetch(e.request) : new Response('ready'));"
+  let ready = service_worker_fixture(base, script, "")
+  let result = sw_run_async(
+    "const buf = new Uint8Array([9,0,1,128,255,9]);" +
+    "const post = body => new Request('/app/echo', {method:'POST',body});" +
+    "const send = r => fetch(r).then(r => r.text());" +
+    "return [await send(post(buf.subarray(1,5))),await send(post(buf.buffer.slice(1,5)).clone())," +
+    "  await fetch('/app/echo',{method:'POST',body:new DataView(buf.buffer,1,4)}).then(r => r.text())," +
+    "  await send(post('é'))].join('|');",
+  )
+  let _ = sw_finish_server(dir, base)
+  debug_assert(ready == "ready" && result == "000180ff|000180ff|000180ff|c3a9", "forwarded bytes: " + result)
+}
+
+test "ServiceWorker regression: unchanged UTF-8 BOM import keeps its controller" {
+  let dir = wave1b_temp_dir("sw bom")
+  let base = sw_network_server(dir)
+  let first = service_worker_fixture(base, "importScripts('./bom.js'); onfetch = e => e.respondWith(new Response(String(build)));", "")
+  let result = sw_run_async(
+    "const c = navigator.serviceWorker, original = c.controller; let changes = 0;" +
+    "c.oncontrollerchange = () => changes++;" +
+    "for (let i = 0; i < 2; i++) await c.register('/scripts/sw.js?v=1', {scope:'/app/'});" +
+    "return [changes, original === c.controller, reg.active === original].join('|');",
+  )
+  let hits = sw_finish_server(dir, base)
+  debug_assert(
+    first == "42" && result == "0|true|true" && hits == "/scripts/bom.js,/scripts/bom.js,/scripts/bom.js,/done",
+    "BOM import: " + first + " " + result + " " + hits,
+  )
+}
+
+test "ServiceWorker regression: Base64 and a 2 MiB binary POST round trip preserve every byte" {
+  let dir = wave1b_temp_dir("sw binary block")
+  let base = sw_network_server(dir)
+  let script =
+  "let posts = 0; onfetch = e => {" +
+  "  if (e.request.method === 'POST') { posts++; e.respondWith(fetch(e.request)); }" +
+  "  else e.respondWith(new Response(String(posts)));" +
+  "};"
+  let first = service_worker_fixture(base, script, "")
+  let result = sw_run_async(
+    "if (atob('') !== '' || btoa('') !== '' || atob(' YQ=\\n=') !== 'a' || atob('YWI=') !== 'ab' || atob('YQ') !== 'a') return 'padding';" +
+    "try { atob('YQ='); return 'invalid padding accepted'; } catch (e) { if (e.name !== 'InvalidCharacterError') throw e; }" +
+    "const raw = String.fromCharCode(...Array.from({length:256}, (_,i) => i)).repeat(8192);" +
+    "const decoded = atob(btoa(raw)); if (decoded !== raw) return 'base64';" +
+    "const body = new Uint8Array(decoded.length); for (let i = 0; i < body.length; i++) body[i] = decoded.charCodeAt(i);" +
+    "const response = await fetch('/app/block', {method:'POST', body});" +
+    "const bytes = new Uint8Array(await response.arrayBuffer());" +
+    "return [response.status, bytes.length, bytes.every((v,i) => v === body[i]), await fetch('/app/count').then(r => r.text())].join('|');",
+  )
+  let _ = sw_finish_server(dir, base)
+  debug_assert(first == "0" && result == "200|2097152|true|1", "binary block: " + first + " " + result)
+}
+
+test "ServiceWorker regression: repeated registration reuses imports and updates drain active fetches" {
+  let dir = wave1b_temp_dir("sw revalidate")
+  let base = sw_network_server(dir)
+  let script =
+  "importScripts('./version.js');" +
+  "onfetch = e => e.respondWith(e.request.url.endsWith('/slow')" +
+  "  ? fetch(e.request).then(r => r.text()).then(text => new Response(self.build + ':' + text))" +
+  "  : new Response(String(self.build)));" +
+  "onmessage = e => e.source.postMessage(self.build);"
+  let first = service_worker_fixture(base, script, "")
+  let result = sw_run_async(
+    "const c = navigator.serviceWorker, old = reg.active; let changes = 0;" +
+    "const step = path => fetch(path).then(r => r.text());" +
+    "const register = () => c.register('/scripts/sw.js?v=1',{scope:'/app/'});" +
+    "c.oncontrollerchange = () => changes++;" +
+    "const slow = step('/app/slow').catch(e => e.name);" +
+    "const seen = [await step('/started')];" +
+    "for (let i = 0; i < 3; i++) seen.push((await register()) === reg && c.controller === old);" +
+    "seen.push(changes);" +
+    "await step('/set/2'); const updated = await reg.update();" +
+    "seen.push(updated === reg, reg.active !== old && reg.active === c.controller, changes, await step('/app/check'));" +
+    "await step('/release'); seen.push(await slow, old.state);" +
+    "await step('/set/0'); seen.push(await register().then(r => r === reg, () => false), await step('/app/check'), changes);" +
+    "await step('/set/3'); seen.push((await register()) === reg, await step('/app/check'), changes);" +
+    "if (reg.active === c.controller) seen.push(await new Promise(resolve => {" +
+    "  c.onmessage = e => resolve(e.data); reg.active.postMessage('version');" +
+    "}));" +
+    "return seen.join('|');",
+  )
+  let active_worlds = unsafe { js::world_count(0) }
+  sw_load(base + "/app/reopen")
+  let url = base + "/scripts/sw.js?v=1"
+  fcache.cache.set(url, (script.to_bytes(), url))
+  let restored = sw_run_async(
+    "const c = navigator.serviceWorker, original = c.controller, reg = await c.getRegistration();" +
+    "let changes = 0; c.oncontrollerchange = () => changes++;" +
+    "const same = (await reg.update()) === reg && c.controller === original;" +
+    "await fetch('/set/4'); await reg.update();" +
+    "const reply = await fetch('/app/check').then(r => r.text());" +
+    "return [same,changes,reply,reg.active === c.controller,await reg.unregister(),c.controller === null].join('|');",
+  )
+  let hits = sw_finish_server(dir, base)
+  let remaining_worlds = unsafe { js::world_count(0) }
+  debug_assert(
+    first == "1" && result == "ready|true|true|true|0|true|true|1|2|1:slow|redundant|true|2|1|true|3|2|3" &&
+    restored == "true|1|4|true|true|true" && active_worlds == 1 && remaining_worlds == 0,
+    "first=" + first + " update=" + result + " restored=" + restored + " worlds=" +
+    active_worlds.to_string() + "->" + remaining_worlds.to_string() + " requests=" + hits,
+  )
+}
+
+test "ServiceWorker regression: concurrent registrations coalesce and leave no stale workers" {
+  let base = "https://sw-queue.example"
+  sw_load(base + "/app/index")
+  let a = base + "/a.js"
+  let b = base + "/b.js"
+  let c = base + "/c.js"
+  let bad = base + "/bad.js"
+  let script_a =
+  "onmessage = e => setInterval(() => e.source.postMessage('a'), 2);" +
+  "onfetch = e => e.respondWith(new Response('a'));"
+  let script_b =
+  "oninstall = e => e.waitUntil(new Promise(resolve => setTimeout(resolve,50)));" +
+  "onfetch = e => e.respondWith(new Response('b'));"
+  fcache.cache.set(a, (script_a.to_bytes(), a))
+  fcache.cache.set(b, (script_b.to_bytes(), b))
+  fcache.cache.set(c, ("onfetch = e => e.respondWith(new Response('c'));".to_bytes(), c))
+  fcache.cache.set(bad, ("onactivate = e => e.waitUntil(Promise.reject('failed activation'));".to_bytes(), bad))
+  let same = sw_run_async(
+    "window.swc = navigator.serviceWorker; window.messages = 0; swc.onmessage = () => messages++;" +
+    "window.register = path => swc.register(path,{scope:'/app/'});" +
+    "const p = register('/a.js'), q = register('/a.js');" +
+    "const [x,y] = await Promise.allSettled([p,q]);" +
+    "window.original = swc.controller; original.postMessage('start');" +
+    "return [p === q,x.status,y.status,x.value === y.value].join('|');",
+  )
+  tick(16)
+  let started = eval("messages > 0")
+  let _ = eval(
+    "result = 'pending'; window.changes = []; swc.oncontrollerchange = () => changes.push(new URL(swc.controller.scriptURL).pathname);" +
+    "Promise.allSettled([register('/b.js'),register('/c.js')]).then(async ([x,y]) => {" +
+    "  const reg = await swc.getRegistration(); const active = swc.controller;" +
+    "  const failed = await register('/bad.js').then(() => false, () => true);" +
+    "  const output = await fetch('/app/check').then(r => r.text());" +
+    "  result = [x.status,y.status,changes.join(','),failed,reg.active === active && swc.controller === active," +
+    "    output,await reg.unregister(),original.state].join('|');" +
+    "}).catch(e => result = String(e));",
+  )
+  tick(16)
+  let during = eval("swc.controller === original && original.state === 'activated'")
+  let different = sw_wait("result")
+  let count = eval("messages")
+  tick(64)
+  let stopped = eval("messages") == count && js::run("__tick(0)") == "0"
+  let worlds = unsafe { js::world_count(0) }
+  debug_assert(
+    same == "true|fulfilled|fulfilled|true" && started == "true" && during == "true" &&
+    different == "fulfilled|fulfilled|/b.js,/c.js|true|true|c|true|redundant" && stopped && worlds == 0,
+    "same=" + same + " started=" + started + " during=" + during + " different=" + different +
+    " messages=" + count + "->" + eval("messages") + " worlds=" + worlds.to_string(),
+  )
+}
