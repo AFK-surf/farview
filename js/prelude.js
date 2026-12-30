@@ -82,6 +82,7 @@
   let htmlParses = 0, onMutate = null, onSlotMutate = null;
   const call = (op, a, b, s, t) => {
     if (op === 20) htmlParses++;
+    if ((op === OP.SETHTML || op === 113 || op === 125) && hasOtherDocs) rememberChildDocuments(a);
     if ((onMutate || onSlotMutate || observers.length) && (op === 9 || op === 10 || op === 12 || op === 13 || op === 16 || op === 20 || op === 46 || op === 47 || op === 113)) {
       if (onMutate) onMutate();
       if (onSlotMutate) onSlotMutate();
@@ -263,7 +264,16 @@
     _srCount = w;
     return out;
   };
-  const FV_DOC = Symbol("fv.doc");
+  // A detached tree stores its node document only on its shadow-including
+  // root. Insertion drops that entry, so moved descendants never retain the
+  // old document and adoption needs no walk or script-visible properties.
+  const detachedDocs = new WeakMap();
+  const rootDocument = root => root._nodeType === 9 ? root : detachedDocs.get(root) || document;
+  // innerHTML, textContent and replaceChildren can bypass removeChild.
+  const rememberChildDocuments = id => {
+    const parent = wrap(id), doc = parent._nodeType === 9 ? parent : parent.ownerDocument;
+    if (doc !== document) for (const child of wrapKidsFast(id)) detachedDocs.set(child, doc);
+  };
   const FV_CE_CONN = Symbol("fv.ceConn");
   const ceUpgrade = e => {
     const C = ceDefs.get(e.localName);
@@ -295,7 +305,11 @@
   const inertRoots = new Set();
   const markInert = n => { inertRoots.add(n._id); return n; };
   // whether an element is in a tree of this document's (connected or not), not an inert or another document's one
-  const ceOurs = e => { const r = calli(OP.ROOTOF, e._id, 0); if (inertRoots.has(r)) return false; const d = wrap(r); return !(d && d.nodeType === 9 && d !== document); };
+  const ceOurs = e => {
+    const r = calli(OP.ROOTOF, e._id, 1);
+    if (inertRoots.has(r)) return false;
+    return rootDocument(wrap(r)) === document;
+  };
   const ceConnected = n => { for (const e of ceSubtree(n)) { if (!e.isConnected) continue; if (!e._upgraded) ceUpgrade(e); else if (!e[FV_CE_CONN]) { e[FV_CE_CONN] = true; if (e.connectedCallback) try { e.connectedCallback(); } catch (x) { report(x); } } } };
   // a script element put into the document runs once, as a browser's does: its text at once, its src when fetched
   // (after the code that inserted it, as an async script); the parser's ran as the page loaded (__setCurrent)
@@ -728,6 +742,9 @@
             path = new Array(parts.length);
             for (let i = 0; i < parts.length; i++) path[i] = parts[i] === "W" ? global : wrap(+parts[i]);
           }
+          // OP.PATH appends a window for any document. Only this global's
+          // document can propagate an event to this window.
+          if (hasOtherDocs && path[path.length - 1] === global && path[path.length - 2] !== document) path.pop();
           const gen0 = onAttrGen;
           ev._path = path;
           for (let i = path.length - 1; i > 0 && !ev._stop; i--) {
@@ -1023,6 +1040,25 @@
   // an iframe put in or pointed elsewhere: its load now, unless its own scripts are to run first (then the load
   // comes once they have, from __frameLoaded)
   const frameLoad = i => { if (!i.isConnected) return; i.contentDocument; if (+call(72, i._id) === -1) i.dispatchEvent(new Event("load")); };
+  // DOM "clone a node" takes the destination document before wrapping the
+  // copy. Template contents stay inert on clone, but import uses its target.
+  const cloneNodeInto = (n, deep, target) => {
+    if (isShadowRootNode(n)) throw new DOMException("ShadowRoot nodes are not clonable.", "NotSupportedError");
+    const doc = target || (hasOtherDocs && n._nodeType !== 9 ? n.ownerDocument : document);
+    if (n._nodeType === 2) return doc._own(new Attr(null, n.namespaceURI, n.prefix, n.localName, n.value));
+    const dp = deep ? 1 : 0, id = calli(OP.CLONE, n._id, dp) || +call(OP.CLONE, n._id, dp);
+    const ce = ceDefs.size && (n._nodeType === 1 || n._nodeType === 11);
+    const inert = ce && !target && inertRoots.has(calli(OP.ROOTOF, n._id, 0));
+    if (inert) inertRoots.add(id);
+    const c = wrapInDocument(id, doc);
+    if (n._nodeType === 1) cloneControls(n, c, deep);
+    if (n._nodeType === 9) {
+      for (const k of ["_xml", "_ct", "_blank"]) if (n[k] !== undefined) c[k] = n[k];
+      Object.setPrototypeOf(c, Object.getPrototypeOf(n));
+    }
+    if (ce && !inert && doc === document) ceUpgradeTree(c);
+    return c;
+  };
   class Node extends EventTarget {
     constructor(id) {
       // a custom element's constructor run on an element being upgraded gives that element (HTML §4.13.5)
@@ -1044,11 +1080,8 @@
     // the root asked of the host in one go (pages ask these of every node, often)
     get ownerDocument() {
       if (this._nodeType === 9) return null;
-      if (!hasOtherDocs) return this[FV_DOC] || document;
-      const r = wrap(calli(OP.ROOTOF, this._id, 0));
-      if (r._nodeType === 9) return r;
-      if (isShadowRootNode(r)) return r._host ? r._host.ownerDocument : (r[FV_DOC] || document);
-      return this[FV_DOC] || (r && r !== this ? r[FV_DOC] : null) || document;
+      if (!hasOtherDocs) return document;
+      return rootDocument(wrap(calli(OP.ROOTOF, this._id, 1)));
     }
     get isConnected() {
       if (this._nodeType === 9) return true;
@@ -1126,33 +1159,25 @@
       } else {
         call(OP.INSERT, this._id, c._id, ref ? String(ref._id) : "", promoted ? "1" : "");
       }
+      if (hasOtherDocs) detachedDocs.delete(c);
       rangeInsert(this, c);
       if (was) ceDisconnected(was);
       const conn = (ceDefs.size || c._nodeType === 1 || this._nodeType === 1) ? this.isConnected : false;
       if (conn && fvVer && fvVer[2]) { const dv = fvVer[2]; if (connVer !== dv) { if (connIds.size) connIds.clear(); connVer = dv; } connIds.add(c._id); }
-      if (ceDefs.size && conn) ceConnected(c);
-      const kinds = c._nodeType === 1 && conn ? insertedKinds(c) : null;
+      // A node can be connected to a document with no browsing context.
+      const active = conn && (!hasOtherDocs || !!(this._nodeType === 9 ? this : this.ownerDocument).defaultView);
+      if (ceDefs.size && active) ceConnected(c);
+      const kinds = c._nodeType === 1 && active ? insertedKinds(c) : null;
       if (kinds) scriptsInserted(kinds);
-      if (conn && this._nodeType === 1 && this.localName === "style") updateStyleBlock(this, true);
+      if (active && this._nodeType === 1 && this.localName === "style") updateStyleBlock(this, true);
       if (kinds && kinds.frames.length && this.isConnected) { for (const i of kinds.frames) { const src = i.getAttribute("src"); if (i.getAttribute("srcdoc") === null && (src === null || src.trim() === "" || src.trim() === "about:blank")) { i._syncLoaded = true; i.dispatchEvent(new Event("load")); } else setTimeout(() => frameLoad(i), 0); } }
       return c;
     }
     appendChild(c) { return this.insertBefore(c, null); }
-    removeChild(c) { if (!isNode(c)) throw new TypeError("not a Node"); if (fvi(OP.PARENT, c._id, 0) !== this._id) throw new DOMException("not a child", "NotFoundError"); if (hasOtherDocs && !c[FV_DOC]) { const od = this._nodeType === 9 ? this : this.ownerDocument; if (od && od !== document) c[FV_DOC] = od; } const gone = ceDefs.size && c.isConnected ? ceSubtree(c) : null; clearFocusIfRemoving(c, false); onSubtreeDisconnected(c, false); rangeRemove(this, c); if (global.__leaving) global.__leaving(c); if (!onMutate && !onSlotMutate && !observers.length) { if (!fvi(OP.DETACH, c._id, 0)) call(OP.DETACH, c._id); } else call(OP.DETACH, c._id); if (gone) ceDisconnected(gone); if (this._nodeType === 1 && this.localName === "style" && this.isConnected) updateStyleBlock(this, true); return c; }
+    removeChild(c) { if (!isNode(c)) throw new TypeError("not a Node"); if (fvi(OP.PARENT, c._id, 0) !== this._id) throw new DOMException("not a child", "NotFoundError"); if (hasOtherDocs) (this._nodeType === 9 ? this : this.ownerDocument)._own(c); const gone = ceDefs.size && c.isConnected ? ceSubtree(c) : null; clearFocusIfRemoving(c, false); onSubtreeDisconnected(c, false); rangeRemove(this, c); if (global.__leaving) global.__leaving(c); if (!onMutate && !onSlotMutate && !observers.length) { if (!fvi(OP.DETACH, c._id, 0)) call(OP.DETACH, c._id); } else call(OP.DETACH, c._id); if (gone) ceDisconnected(gone); if (this._nodeType === 1 && this.localName === "style" && this.isConnected) updateStyleBlock(this, true); return c; }
     replaceChild(n, o) { if (!isNode(o)) throw new TypeError("not a Node"); this._check(n, o, o); if (o.parentNode !== this) throw new DOMException("not a child", "NotFoundError"); const next = o.nextSibling === n ? n.nextSibling : o.nextSibling; if (n !== o && n.parentNode && n.nodeType !== 11) n.parentNode.removeChild(n); batched([this], () => { if (n !== o) this.removeChild(o); else { this.removeChild(o); } this.insertBefore(n, next); }); return o; }
     remove() { const p = this.parentNode; if (p) p.removeChild(this); }
-    cloneNode(deep) {
-      if (isShadowRootNode(this)) throw new DOMException("ShadowRoot nodes are not clonable.", "NotSupportedError");
-      // (DOM §4.5 clone: the copies are created in the node's document, so a document's own are upgraded, connected or
-      // not; an inert one's stay as they are, the copy's root marked before its wrapper is made)
-      const ce = ceDefs.size && (this.nodeType === 1 || this.nodeType === 11), dp = deep ? 1 : 0, cid = calli(OP.CLONE, this._id, dp) || +call(OP.CLONE, this._id, dp);
-      const inert = ce && inertRoots.has(this.nodeType === 11 ? this._id : calli(OP.ROOTOF, this._id, 0));
-      if (inert) inertRoots.add(cid);
-      const c = wrap(cid);
-      if (hasOtherDocs && this._nodeType !== 9) { const od = this.ownerDocument; if (od && od !== document) c[FV_DOC] = od; }
-      if (this.nodeType === 1) cloneControls(this, c, deep); if (this.nodeType === 9) { for (const k of ["_xml", "_ct", "_blank"]) if (this[k] !== undefined) c[k] = this[k]; Object.setPrototypeOf(c, Object.getPrototypeOf(this)); }
-      if (ce && !inert) ceUpgradeTree(c);
-      return c; }
+    cloneNode(deep) { return cloneNodeInto(this, deep); }
     normalize() {
       for (const k of [...this.childNodes]) {
         if (k.parentNode !== this) continue;
@@ -1240,6 +1265,7 @@
           clearFocusIfRemoving(this, true);
           if (n.length > 0) this._noKids = false;
           call(125, this._id, 0, idsStr);
+          if (hasOtherDocs) for (const x of n) if (x instanceof Node) detachedDocs.delete(x);
           return;
         }
       }
@@ -1309,7 +1335,6 @@
       const id = +call(OP.TEXT, 0, 0, data === undefined ? "" : String(data));
       super(id);
       wSet(id, this);
-      this[FV_DOC] = document;
     }
     splitText(o) { o = o >>> 0; if (o > this.length) throw new DOMException("offset", "IndexSizeError"); const d = this.data; const n = (this.ownerDocument || document).createTextNode(d.slice(o)); const p = this.parentNode; if (p) { p.insertBefore(n, this.nextSibling); const i = nodeIndex(this) + 1; for (const r of rangesOf()) { if (r._sc === this && r._so > o) { r._sc = n; r._so -= o; } if (r._ec === this && r._eo > o) { r._ec = n; r._eo -= o; } if (r._sc === p && r._so === i) r._so++; if (r._ec === p && r._eo === i) r._eo++; } } this._replace(o, d.length - o, ""); return n; } get wholeText() { return this.data; }
   }
@@ -1319,7 +1344,6 @@
       const id = +call(OP.COMMENT, 0, 0, data === undefined ? "" : String(data));
       super(id);
       wSet(id, this);
-      this[FV_DOC] = document;
     }
   }
   class CDATASection extends Text { constructor(id) { super(id, WRAP_ID); } }
@@ -1341,7 +1365,6 @@
       const nid = +call(OP.DOCFRAG, 0, 0);
       super(nid);
       wSet(nid, this);
-      this[FV_DOC] = document;
     }
     get innerHTML() { return call(OP.HTML, this._id); } set innerHTML(v) { call(OP.SETHTML, this._id, 0, v === null ? "" : String(v)); } getElementById(i) { return this.querySelector("#" + CSS.escape(i)); }
   }
@@ -1852,8 +1875,7 @@
     get value() { const a = this._a; if (!a.e) return a.v; const v = call(45, a.e._id, 0, a.ns || "", a.local); return v === "\u0000" ? a.v : (a.v = v.slice(1)); }
     set value(v) { const a = this._a; a.v = String(v); if (a.e) { if (a.local.startsWith("on")) onAttrGen++; a.e._ac = null; a.e._acFull = false; call(46, a.e._id, 0, (a.ns || "") + "\u0001" + (a.prefix || "") + "\u0001" + a.local, a.v); } }
     get nodeValue() { return this.value; } set nodeValue(v) { this.value = v === null ? "" : v; } get textContent() { return this.value; } set textContent(v) { this.value = v === null ? "" : v; }
-    get specified() { return true; } get childNodes() { return listProxy(() => []); } get parentNode() { return null; } get ownerDocument() { return this._a.e ? this._a.e.ownerDocument : document; }
-    cloneNode() { return new Attr(null, this._a.ns, this._a.prefix, this._a.local, this.value); }
+    get specified() { return true; } get childNodes() { return listProxy(() => []); } get parentNode() { return null; } get ownerDocument() { return this._a.e ? this._a.e.ownerDocument : rootDocument(this); }
   }
 
   const validAttrNames = new Set();
@@ -1984,9 +2006,9 @@
     get attributes() { const e = this; const named = n => { n = e._qn(n); return e._attrList().find(a => a.name === n) || null; }; return new Proxy([], { get: (_, k) => { const l = e._attrList(); if (k === "length") return l.length; if (typeof k === "string" && /^\d+$/.test(k)) return l[+k]; if (k === "item") return i => l[i] || null; if (k === "getNamedItem") return named; if (k === "getNamedItemNS") return (ns, n) => l.find(a => a.namespaceURI === (ns || null) && a.localName === n) || null; if (k === "setNamedItem" || k === "setNamedItemNS") return a => e.setAttributeNode(a); if (k === "removeNamedItem") return n => { const a = named(n); if (!a) throw new DOMException("no attribute", "NotFoundError"); e.removeAttribute(n); return new Attr(null, a.namespaceURI, a.prefix, a.localName, a.value); }; if (k === Symbol.iterator) return () => l[Symbol.iterator](); if (typeof k === "string" && k !== "constructor" && !(k in Array.prototype)) { const a = named(k); if (a) return a; } return l[k]; }, has: (t, k) => k in t || (typeof k === "string" && (/^\d+$/.test(k) ? +k < e._attrList().length : !!named(k))), getPrototypeOf: () => NamedNodeMap.prototype }); }
     getAttributeNode(n) { n = this._qn(n); return this._attrList().find(a => a.name === n) || null; }
     getAttributeNodeNS(ns, n) { return this._attrList().find(a => a.namespaceURI === (ns || null) && a.localName === n) || null; }
-    setAttributeNode(a) { if (a._a.e && a._a.e !== this) throw new DOMException("in use", "InUseAttributeError"); const old = this.getAttributeNodeNS(a.namespaceURI, a.localName); const v = a.value; if (a.namespaceURI) hasNsAttrs = true; if (a.localName && a.localName.startsWith("on")) onAttrGen++; this._ac = null; this._acFull = false; call(46, this._id, 0, (a.namespaceURI || "") + "\u0001" + (a.prefix || "") + "\u0001" + a.localName, v); a._a.e = this; return old && old.value !== undefined ? new Attr(null, old.namespaceURI, old.prefix, old.localName, old.value) : null; }
+    setAttributeNode(a) { if (a._a.e && a._a.e !== this) throw new DOMException("in use", "InUseAttributeError"); const old = this.getAttributeNodeNS(a.namespaceURI, a.localName); const v = a.value; if (a.namespaceURI) hasNsAttrs = true; if (a.localName && a.localName.startsWith("on")) onAttrGen++; this._ac = null; this._acFull = false; call(46, this._id, 0, (a.namespaceURI || "") + "\u0001" + (a.prefix || "") + "\u0001" + a.localName, v); a._a.e = this; if (hasOtherDocs) detachedDocs.delete(a); return old && old.value !== undefined ? new Attr(null, old.namespaceURI, old.prefix, old.localName, old.value) : null; }
     setAttributeNodeNS(a) { return this.setAttributeNode(a); }
-    removeAttributeNode(a) { const has = this._attrList().some(x => x.namespaceURI === a.namespaceURI && x.localName === a.localName); if (!has || a._a.e !== this) throw new DOMException("not an attribute of this element", "NotFoundError"); const v = a.value; this._ac = null; this._acFull = false; call(47, this._id, 0, a.namespaceURI || "", a.localName); a._a.e = null; a._a.v = v; return a; }
+    removeAttributeNode(a) { const has = this._attrList().some(x => x.namespaceURI === a.namespaceURI && x.localName === a.localName); if (!has || a._a.e !== this) throw new DOMException("not an attribute of this element", "NotFoundError"); const v = a.value; this._ac = null; this._acFull = false; call(47, this._id, 0, a.namespaceURI || "", a.localName); a._a.e = null; a._a.v = v; return this.ownerDocument._own(a); }
     matches(s) { if (arguments.length === 0) throw new TypeError("matches needs a selector"); const r = call(OP.MATCH, this._id, 0, String(s)); if (r === "!") throw new DOMException("bad selector", "SyntaxError"); return r === "1"; }
     closest(s) { if (arguments.length === 0) throw new TypeError("closest needs a selector"); const r = call(OP.MATCH, this._id, -1, String(s)); if (r === "!") throw new DOMException("bad selector", "SyntaxError"); const id = +r; return id ? wrap(id) : null; }
     webkitMatchesSelector(s) { return this.matches(s); }
@@ -2370,16 +2392,11 @@
   hyperlink(HTMLAnchorElement);
   reflect(HTMLAnchorElement, ["target", "rel", "name"]);
   const canLoadImg = im => {
-    const r = calli(OP.ROOTOF, im._id, 0);
+    const r = calli(OP.ROOTOF, im._id, 1);
     if (inertRoots.has(r)) return false;
-    const inMain = r === document._id;
-    if (!inMain) {
-      const d = wrap(r);
-      if (d && d.nodeType === 9 && d !== document) return false;
-    }
+    if (r !== document._id && rootDocument(wrap(r)) !== document) return false;
     for (let p = im; p; p = p.parentNode || p.host) {
       if (p.localName === "template" || inertRoots.has(p._id)) return false;
-      if (!inMain && p[FV_DOC] && p[FV_DOC] !== document) return false;
     }
     return true;
   };
@@ -2691,7 +2708,7 @@
   class HTMLLinkElement extends HTMLElement { get sheet() { return { ownerNode: this, cssRules: [], media: { mediaText: "" }, href: this.href, insertRule() { return 0; }, deleteRule() {} }; } } reflect(HTMLLinkElement, ["rel", "type", "media"]); reflectURL(HTMLLinkElement, ["href"]);
   class CSSRuleList_ extends Array {}
   class StyleSheet {}
-  class DOMImplementation { createHTMLDocument(t) { const d = wrap(+call(OP.NEWDOC, 0, 0)); d._blank = true; if (t !== undefined && d.head) { const e = d.createElement("title"); e.appendChild(d.createTextNode(String(t))); d.head.appendChild(e); } return d; } hasFeature() { return true; } createDocumentType(n, p, sy) { n = String(n); if (/[\t\n\f\r >\u0000]/.test(n)) throw new DOMException("name", "InvalidCharacterError"); return this._doc._own(wrap(+call(OP.MKDOCTYPE, 0, 0, n, String(p) + "\u0001" + String(sy)))); } createDocument(ns, q, dt) { if (arguments.length < 2) throw new TypeError("createDocument needs a namespace and a name"); if (dt !== undefined && dt !== null && !(dt instanceof DocumentType)) throw new TypeError("not a DocumentType"); const e0 = q === null || String(q) === "" ? null : String(q); const d = wrap(+call(OP.NEWDOC, 1, 0)); d._xml = true; hasXmlDocs = true; d._blank = true; d._ct = ns === "http://www.w3.org/1999/xhtml" ? "application/xhtml+xml" : ns === "http://www.w3.org/2000/svg" ? "image/svg+xml" : "application/xml"; Object.setPrototypeOf(d, XMLDocument.prototype); const e = e0 === null ? null : d.createElementNS(ns, e0); if (dt) d.appendChild(dt); if (e) d.appendChild(e); return d; }  }
+  class DOMImplementation { createHTMLDocument(t) { const d = wrap(+call(OP.NEWDOC, 0, 0)); d._blank = true; if (t !== undefined && d.head) { const e = d.createElement("title"); e.appendChild(d.createTextNode(String(t))); d.head.appendChild(e); } return d; } hasFeature() { return true; } createDocumentType(n, p, sy) { n = String(n); if (/[\t\n\f\r >\u0000]/.test(n)) throw new DOMException("name", "InvalidCharacterError"); return this._doc._own(wrap(+call(OP.MKDOCTYPE, 0, 0, n, String(p) + "\u0001" + String(sy)))); } createDocument(ns, q, dt) { if (arguments.length < 2) throw new TypeError("createDocument needs a namespace and a name"); if (dt !== undefined && dt !== null && !(dt instanceof DocumentType)) throw new TypeError("not a DocumentType"); const e0 = q === null || String(q) === "" ? null : String(q); const d = new XMLDocument(); d._ct = ns === "http://www.w3.org/1999/xhtml" ? "application/xhtml+xml" : ns === "http://www.w3.org/2000/svg" ? "image/svg+xml" : "application/xml"; const e = e0 === null ? null : d.createElementNS(ns, e0); if (dt) d.appendChild(dt); if (e) d.appendChild(e); return d; }  }
   let _cssRulesReady = false, _ruleKinds = null, _CSSRule = null;
   const ensureCssRules = () => {
     if (_cssRulesReady) return;
@@ -4404,6 +4421,7 @@
       let url; try { url = new URL(us, document ? document.URL : location.href).href; } catch (e) { throw new DOMException("Failed to construct 'Worker': '" + us + "' is not a valid URL", "SyntaxError"); }
       // a module worker: a global of its own (its imports are modules there), messages to and from it between tasks
       // (a blob: script read now: a page revokes its URL as soon as the worker is made)
+      if (_fvWorkerClosing) { this._ctx = 0; this._terminated = true; return; }
       const creatorCtx = _preludeCtxId;
       if (type === "module") {
         const mwid = +call(98, 0, creatorCtx << 1, url, blobs.has(url) ? String(blobs.get(url)) : "\u0000");
@@ -4540,6 +4558,7 @@
       }
       const ch = new MessageChannel();
       this.port = ch.port1;
+      if (_fvWorkerClosing) { this._ctx = 0; return; }
       const code = blobs.has(url) ? String(blobs.get(url)) : "\u0000";
       const creatorCtx = _preludeCtxId;
       const flags = (type === "classic" ? 1 : 0) | (creatorCtx << 1);
@@ -5771,14 +5790,26 @@
   let docHidden = false;
   global.__fvSetHidden = h => { const next = !!h; if (docHidden === next) return; docHidden = next; try { document.dispatchEvent(new Event("visibilitychange")); } catch (x) { report(x); } };
   class Document extends Node {
+    constructor(id, tag) {
+      if (tag === WRAP_ID) { super(id); return; }
+      super(+call(OP.NEWDOC, 4, 0, ""));
+      this._xml = this._blank = true;
+      this._ct = "application/xml";
+      hasXmlDocs = hasOtherDocs = true;
+      wSet(this._id, this);
+    }
     get documentElement() { return this.children[0] || null; }
-    _own(n) { if (this !== document) Object.defineProperty(n, FV_DOC, { value: this, configurable: true, writable: true }); return n; }
+    _own(n) {
+      if (this !== document) detachedDocs.set(n, this);
+      else if (hasOtherDocs) detachedDocs.delete(n);
+      return n;
+    }
     get head() { return this.querySelector("head"); } get body() { return this.querySelector("body"); }
     get doctype() { return wrap(+call(OP.DOCTYPE, this._id)); }
     get title() { const t = this.querySelector("title"); return t ? t.textContent.trim() : ""; } set title(v) { const t = this.querySelector("title"); if (t) t.textContent = v; else if (this.head) { const el = this.createElement("title"); el.textContent = v; this.head.appendChild(el); } }
     get readyState() { return global.__readyState || "loading"; }
     get cookie() { return String(call(63, 0, 0, "")); } set cookie(v) { call(64, 0, 0, String(v)); }
-    get referrer() { return this === document ? docReferrer : ""; } get characterSet() { return encodingOf(call(OP.CHARSET, this._id)); } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { if (this._ct) return this._ct; if (!this._xml) return "text/html"; /* a parsed XML document: its type by its root, as servers label them */ const r = this.documentElement, u = r && r.namespaceURI; return u === NS_HTML ? "application/xhtml+xml" : u === NS_SVG ? "image/svg+xml" : "application/xml"; } get compatMode() { return call(94, this._id) === "1" ? "BackCompat" : "CSS1Compat"; } get scrollingElement() { return this === document ? pageScroller() : null; } get hidden() { return docHidden; } get visibilityState() { return docHidden ? "hidden" : "visible"; } get defaultView() { return window; } get implementation() { if (!this._impl) { this._impl = Object.create(DOMImplementation.prototype); this._impl._doc = this; } return this._impl; } get location() { return this === document ? location : null; } set location(v) { location.href = v; } get styleSheets() { return [...this.querySelectorAll("style,link[rel=stylesheet]")].filter(e => e.localName !== "style" || !e.hasAttribute("type") || /^\s*(text\/css)?\s*$/i.test(e.getAttribute("type"))).map(e => e.sheet).filter(Boolean); } get scripts() { return this._coll("script"); } get images() { return this._coll("img"); } get links() { return this._coll("a[href],area[href]"); } get forms() { return this._coll("form"); } get embeds() { return this._coll("embed"); } get plugins() { return this._coll("embed"); } get anchors() { return this._coll("a[name]"); }
+    get referrer() { return this === document ? docReferrer : ""; } get characterSet() { return encodingOf(call(OP.CHARSET, this._id)); } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { if (this._ct) return this._ct; if (!this._xml) return "text/html"; /* a parsed XML document: its type by its root, as servers label them */ const r = this.documentElement, u = r && r.namespaceURI; return u === NS_HTML ? "application/xhtml+xml" : u === NS_SVG ? "image/svg+xml" : "application/xml"; } get compatMode() { return call(94, this._id) === "1" ? "BackCompat" : "CSS1Compat"; } get scrollingElement() { return this === document ? pageScroller() : null; } get hidden() { return docHidden; } get visibilityState() { return docHidden ? "hidden" : "visible"; } get defaultView() { return this === document ? window : this._frame ? this._frame.contentWindow : null; } get implementation() { if (!this._impl) { this._impl = Object.create(DOMImplementation.prototype); this._impl._doc = this; } return this._impl; } get location() { return this === document ? location : null; } set location(v) { location.href = v; } get styleSheets() { return [...this.querySelectorAll("style,link[rel=stylesheet]")].filter(e => e.localName !== "style" || !e.hasAttribute("type") || /^\s*(text\/css)?\s*$/i.test(e.getAttribute("type"))).map(e => e.sheet).filter(Boolean); } get scripts() { return this._coll("script"); } get images() { return this._coll("img"); } get links() { return this._coll("a[href],area[href]"); } get forms() { return this._coll("form"); } get embeds() { return this._coll("embed"); } get plugins() { return this._coll("embed"); } get anchors() { return this._coll("a[name]"); }
     // (live, and reached by an element's id or name too: document.forms.search)
     _coll(sel) { const self = this; return listProxy(() => [...self.querySelectorAll(sel)]); } get fonts() { return fontSet1(); }
     get URL() { return this._blank ? "about:blank" : location.href; } get documentURI() { return this.URL; } get domain() { return location.hostname; }
@@ -5835,12 +5866,12 @@
       if ((prefix && ns === null) || (prefix === "xml" && ns !== "http://www.w3.org/XML/1998/namespace") || ((q === "xmlns" || prefix === "xmlns") !== (ns === "http://www.w3.org/2000/xmlns/"))) throw new DOMException("ns", "NamespaceError");
       const code = ns === NS_HTML ? 0 : ns === NS_SVG ? 1 : ns === NS_MATH ? 2 : 3;
       if (code === 0 && prefix !== "") hasPrefixedHtml = true;
-      const e = this._own(wrap(+call(OP.CREATE, code, 0, local, (code === 3 ? ns || "" : "") + "\u0001" + prefix)));
+      const e = wrapInDocument(+call(OP.CREATE, code, 0, local, (code === 3 ? ns || "" : "") + "\u0001" + prefix), this);
       if (code === 0 && ceDefs.size && this === document && !e._upgraded) ceUpgrade(e);
       return e;
     }
-    createAttribute(n) { n = String(n); if (n === "" || /[\t\n\f\r \/>=\u0000]/.test(n)) throw new DOMException("name", "InvalidCharacterError"); return new Attr(null, null, null, this._xml ? n : n.replace(/[A-Z]+/g, c => c.toLowerCase()), ""); }
-    createAttributeNS(ns, q) { ns = ns == null || ns === "" ? null : String(ns); q = String(q); const i = q.indexOf(":"), prefix = i < 0 ? null : q.slice(0, i), local = i < 0 ? q : q.slice(i + 1); if (local === "" || /[\t\n\f\r \/>=\u0000]/.test(local)) throw new DOMException("name", "InvalidCharacterError"); if ((prefix && ns === null) || (prefix === "xml" && ns !== "http://www.w3.org/XML/1998/namespace") || ((q === "xmlns" || prefix === "xmlns") !== (ns === "http://www.w3.org/2000/xmlns/"))) throw new DOMException("ns", "NamespaceError"); return new Attr(null, ns, prefix, local, ""); }
+    createAttribute(n) { n = String(n); if (n === "" || /[\t\n\f\r \/>=\u0000]/.test(n)) throw new DOMException("name", "InvalidCharacterError"); return this._own(new Attr(null, null, null, this._xml ? n : n.replace(/[A-Z]+/g, c => c.toLowerCase()), "")); }
+    createAttributeNS(ns, q) { ns = ns == null || ns === "" ? null : String(ns); q = String(q); const i = q.indexOf(":"), prefix = i < 0 ? null : q.slice(0, i), local = i < 0 ? q : q.slice(i + 1); if (local === "" || /[\t\n\f\r \/>=\u0000]/.test(local)) throw new DOMException("name", "InvalidCharacterError"); if ((prefix && ns === null) || (prefix === "xml" && ns !== "http://www.w3.org/XML/1998/namespace") || ((q === "xmlns" || prefix === "xmlns") !== (ns === "http://www.w3.org/2000/xmlns/"))) throw new DOMException("ns", "NamespaceError"); return this._own(new Attr(null, ns, prefix, local, "")); }
     createTextNode(s) {
       if (typeof s !== "string") s = String(s);
       const id = ((s === "" || s === " ") ? fvi(OP.TEXT, 0, s.length) : 0) || +__fv(OP.TEXT, 0, 0, s, "");
@@ -5859,7 +5890,19 @@
     createTreeWalker(root, show, filter) { return new Walker(root, show === undefined ? 0xFFFFFFFF : show, filter); }
     createNodeIterator(root, show, filter) { return new Walker(root, show === undefined ? 0xFFFFFFFF : show, filter); }
     getElementById(i) { return wrapElKnOne(__fv(OP.QSA, this._id, 5, i === undefined ? "" : String(i), "")); }
-    importNode(n, d) { const c = n.cloneNode(d); if (ceDefs.size && this === document) ceUpgradeTree(c); return c; } adoptNode(n) { n.remove(); return n; }
+    importNode(n, deep) {
+      if (!isNode(n)) throw new TypeError("not a Node");
+      if (n._nodeType === 9) throw new DOMException("cannot import a document", "NotSupportedError");
+      return cloneNodeInto(n, deep, this);
+    }
+    adoptNode(n) {
+      if (!isNode(n)) throw new TypeError("not a Node");
+      if (n._nodeType === 9) throw new DOMException("cannot adopt a document", "NotSupportedError");
+      if (isShadowRootNode(n)) throw new DOMException("cannot adopt a shadow root", "HierarchyRequestError");
+      const parent = n.parentNode;
+      if (parent) parent.removeChild(n);
+      return this._own(n);
+    }
     get currentScript() { return this === document ? global.__currentScript || null : null; }
     hasFocus() { return true; } write(...a) { const s = a.join(""); if (this._buf !== undefined) { this._buf += s; return; } const b = this.body || this.documentElement; if (b) b.insertAdjacentHTML("beforeend", s, true); } writeln(...a) { this.write(a.join("") + "\n"); }
     // a frame's document written anew: open() empties it, write() keeps the words, close() parses them into it
@@ -6239,7 +6282,7 @@
   // (a custom element is upgraded as it is first wrapped when it is this document's, as the parser's and innerHTML's
   // are, connected or not: one in a template's contents waits for importNode, a connecting insertion or
   // customElements.upgrade; createElement's at once when this document made it, never when another did)
-  const wrapElement = (id, t, ns, made) => {
+  const wrapElement = (id, t, ns, made, owner) => {
     if (++newWrappers > 16384 && !sweepSoon) { sweepSoon = true; setTimeout(sweep, 0); }
     if (ns === 1 && !_svgReady && _ensureSvg) _ensureSvg();
     let C;
@@ -6261,11 +6304,13 @@
     w._ac = null;
     w._acFull = made !== undefined;
     w._noKids = made !== undefined;
+    if (owner && owner !== document) owner._own(w);
     wSet(id, w);
     if (ceDefs.size && !upgrading && ceDefs.has(t) && (made === undefined ? ceOurs(w) : made)) ceUpgrade(w);
     return w;
   };
-  const wrap = id => {
+  const wrap = id => wrapInDocument(id);
+  const wrapInDocument = (id, owner) => {
     if (!id || id < 0) return null;
     let w = id < 65536 ? wArr[id] : wrappers.get(id);
     if (w) return w;
@@ -6276,7 +6321,7 @@
       const tc = kn >> 12;
       let t = tagNames[tc];
       if (t === undefined) t = tagNames[tc] = call(OP.TAG, tc, 2);
-      return wrapElement(id, t, (kn >> 8) & 15);
+      return wrapElement(id, t, (kn >> 8) & 15, undefined, owner);
     }
     if (++newWrappers > 16384 && !sweepSoon) { sweepSoon = true; setTimeout(sweep, 0); }
     if (k === 3) { w = Object.create(Text.prototype); w._id = id; }
@@ -6309,7 +6354,8 @@
       }
       w = Object.create(DocumentFragment.prototype); w._id = id;
     }
-    else { if (docRootId !== 0 && id !== docRootId) hasOtherDocs = true; w = new HTMLDocument(id); if (call(OP.TAG, id) === "#xml") { Object.setPrototypeOf(w, XMLDocument.prototype); w._xml = true; hasXmlDocs = true; } }
+    else { if (docRootId !== 0 && id !== docRootId) hasOtherDocs = true; w = new HTMLDocument(id, WRAP_ID); if (call(OP.TAG, id) === "#xml") { Object.setPrototypeOf(w, XMLDocument.prototype); w._xml = true; hasXmlDocs = true; } }
+    if (owner && owner !== document && k !== 9) owner._own(w);
     wSet(id, w);
     return w;
   };
@@ -7518,6 +7564,16 @@
     return null;
   };
   let _bcChannels = null, _bcSelfId = null, _bcReady = false;
+  // The registry is shared by same-origin globals. A worker owns only its
+  // own subscriptions, including those with the same name as a page's.
+  let workerChannels = null;
+  const closeChannel = ch => {
+    if (ch._closed) return;
+    ch._closed = true;
+    if (workerChannels) workerChannels.delete(ch);
+    const set = _bcChannels.get(ch.name);
+    if (set) { set.delete(ch); if (!set.size) _bcChannels.delete(ch.name); }
+  };
   const getBcSelfId = () => _bcSelfId || (_bcSelfId = "bc_" + Math.random().toString(36).slice(2));
   const ensureBroadcastChannel = () => {
     if (_bcReady) return;
@@ -7540,12 +7596,16 @@
         this._clone = v => typeof structuredClone === "function" ? structuredClone(v) : v;
         this._ME = MessageEvent;
         this._timer = setTimeout;
+        if (_fvWorkerClosing) return;
+        if (_fvIsWorker) (workerChannels || (workerChannels = new Set())).add(this);
         let set = _bcChannels.get(this.name);
         if (!set) { set = new Set(); _bcChannels.set(this.name, set); }
         set.add(this);
         try { raw(118, 0, 0, "__bc_sub", ""); } catch (e) {}
       }
       postMessage(data) {
+        // HTML checks eligibility before the closed flag and serialization.
+        if (_fvWorkerClosing) return;
         if (this._closed) throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
         const cloned = typeof structuredClone === "function" ? structuredClone(data) : data;
         const origin = location.origin;
@@ -7564,12 +7624,7 @@
           raw(118, 0, 0, "__bc", JSON.stringify({ kind: "bc", from: bcSelfId, origin, name: this.name, data: fvEnc(cloned) }));
         } catch (e) {}
       }
-      close() {
-        if (this._closed) return;
-        this._closed = true;
-        const set = _bcChannels.get(this.name);
-        if (set) { set.delete(this); if (set.size === 0) _bcChannels.delete(this.name); }
-      }
+      close() { closeChannel(this); }
       get [Symbol.toStringTag]() { return "BroadcastChannel"; }
     }
     defGlobal("BroadcastChannel", BroadcastChannel);
@@ -10185,7 +10240,8 @@
   global.cancelIdleCallback = clearTimeout;
   // the engine's own promises: a page that puts a polyfill in Promise's place builds that on queueMicrotask
   const nativeResolved = Promise.resolve();
-  global.queueMicrotask = f => { nativeResolved.then(f); };
+  const enqueueMicrotask = nativeResolved.then.bind(nativeResolved);
+  global.queueMicrotask = f => { enqueueMicrotask(f); };
   // Runs what is due within budget ms of the timeline; returns whether any is left.
   // what transitions and animations the host started since asked: their events scheduled (as timers of the page's)
   const takeAnims = () => { const r = call(84); if (!r) return; try { const [t, a] = JSON.parse(r); if (t.length) global.__transitions(t); if (a.length) global.__animations(a); } catch (e) { report(e); } };
@@ -11554,7 +11610,10 @@
       if (_fvWorkerClosing) return;
       _fvWorkerClosing = true;
       timers.clear();
-      call(99, own, 1);
+      if (workerChannels) for (const ch of workerChannels) closeChannel(ch);
+      // The current callback can still post ordinary replies. Enqueue the
+      // host's terminal notification after them, before any further task.
+      enqueueMicrotask(() => call(99, own, 1));
     };
     if (isClassic) {
       global.importScripts = (...us) => {
