@@ -4799,8 +4799,27 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
     match image_choice(at(a), st.url, st.w) {
       Some((src, d)) if src != "" => {
         let u = fetch::resolve(st.url, src)
-        let body = if u.starts_with("data:") {
-          data_url(u)
+        let k = if d > 0.0 { d } else { 1.0 }
+        let is_data = u.starts_with("data:")
+        // Fast path: cached XML-validated SVG intrinsic metadata (avoids re-decoding data: URLs and re-scanning bytes).
+        if is_data {
+          match svg_meta_cache.get(u) {
+            Some((-1, _, info_opt)) =>
+            return match info_opt {
+              Some(info) => {
+                let (dw, dh) = raster::svg_natural_for_dom(info, density=k)
+                "\{dw},\{dh}"
+              }
+              None => ""
+            }
+            _ => ()
+          }
+        }
+        let body = if is_data {
+          match st.pictures.get(u) {
+            Some(pb) => Some(pb)
+            None => data_url(u)
+          }
         } else {
           if !st.pictures.contains(u) && arr_has_str(pending, u) {
             fetch_pending() |> ignore
@@ -4808,17 +4827,25 @@ fn host_op(op : Int, a : Int, b : Int, s : String, t : String) -> String {
           if !st.pictures.contains(u) {
             let (b, _) = fc_get_picture(u)
             st.pictures.set(u, b)
+            pictures_ver.v += 1
           }
           st.pictures.get(u)
         }
-        let sz = match body {
-          Some(b) => picture_size(u, b)
-          None => None
-        }
-        match sz {
-          Some((w, h)) => {
-            let k = if d > 0.0 { d } else { 1.0 }
-            "\{w.to_double() / k},\{h.to_double() / k}"
+        match body {
+          Some(b) =>
+          if raster::is_svg_bytes(b) && !is_gzip_bytes(b) {
+            match cached_svg_intrinsic(u, b) {
+              Some(info) => {
+                let (dw, dh) = raster::svg_natural_for_dom(info, density=k)
+                "\{dw},\{dh}"
+              }
+              None => ""
+            }
+          } else {
+            match picture_size(u, b) {
+              Some((w, h)) => "\{w.to_double() / k},\{h.to_double() / k}"
+              None => ""
+            }
           }
           None => ""
         }
@@ -6592,6 +6619,7 @@ pub fn fetch_pending() -> Bool {
   for u in list {
     if !st.pictures.contains(u) {
       st.pictures.set(u, fc_get_picture(fetch::resolve(st.url, u)).0)
+      pictures_ver.v += 1
     }
   }
   assets_dirty.v = true
@@ -6829,11 +6857,15 @@ fn load_images(n : html::Node, base~ : String = st.url) -> Unit {
         // a data: picture's bytes are its address's (an icon's SVG percent-encoded or as it is): no fetch, and ready now
         if u.starts_with("data:") && !st.pictures.contains(u) {
           st.pictures.set(u, data_url(u).unwrap_or(Bytes::new(0)))
+          pictures_ver.v += 1
         }
         // a blob: picture is the page's own bytes, held by its script: no fetch, and ready now
         if u.starts_with("blob:") && !st.pictures.contains(u) {
           match blob_bytes(u) {
-            Some(body) => st.pictures.set(u, body)
+            Some(body) => {
+              st.pictures.set(u, body)
+              pictures_ver.v += 1
+            }
             None => images_unsettled.v = true
           }
         }
@@ -6845,22 +6877,15 @@ fn load_images(n : html::Node, base~ : String = st.url) -> Unit {
         } else if !st.pictures.contains(u) {
           let (body, _) = fc_get_picture(u)
           st.pictures.set(u, body)
+          pictures_ver.v += 1
         }
         let mut effective_u = u
         if st.pictures.contains(u) {
           let body = st.pictures[u]
-          if n.natural is None {
-            match picture_size(u, body) {
-              Some((w, h)) => {
-                if raster::is_svg_bytes(body) && !raster::svg_has_intrinsic_size(body) && w > 0 && h > 0 {
-                  n.natural = Some((-1.0, h.to_double() / w.to_double()))
-                } else {
-                  n.natural = Some((w.to_double() / density, h.to_double() / density))
-                }
-                boxes_changed(n)
-              }
-              None => ()
-            }
+          let next_nat = image_natural_for_node(u, body, density)
+          if n.natural != next_nat {
+            n.natural = next_nat
+            boxes_changed(n)
           }
           match register_animated_gif(u, body, id_of(n)) {
             Some(gif_key) => effective_u = gif_key
@@ -6948,6 +6973,55 @@ fn picture_size(u : String, data : Bytes) -> Option[(Int, Int)] {
       picture_sizes.set(u, (data, size))
       size
     }
+  }
+}
+
+fn is_gzip_bytes(data : Bytes) -> Bool {
+  data.length() >= 2 && (data[0].to_int() & 0xFF) == 0x1F && (data[1].to_int() & 0xFF) == 0x8B
+}
+
+///| Cached XML-validated SVG intrinsic metadata keyed by URL and `pictures_ver`
+///| (`ver == -1` for content-addressed `data:` URLs), cleared on `load()`.
+let svg_meta_cache : Map[String, (Int, Int, Option[raster::SvgIntrinsic])] = Map::new()
+
+fn cached_svg_intrinsic(u : String, body : Bytes) -> Option[raster::SvgIntrinsic] {
+  let is_data = u.starts_with("data:")
+  let cur_ver = if is_data { -1 } else { pictures_ver.v }
+  let blen = body.length()
+  match svg_meta_cache.get(u) {
+    Some((ver, len, res)) if ver == cur_ver && len == blen => return res
+    _ => ()
+  }
+  let res = raster::svg_intrinsic_size(body)
+  if svg_meta_cache.length() >= 4096 {
+    svg_meta_cache.clear()
+  }
+  svg_meta_cache.set(u, (cur_ver, blen, res))
+  res
+}
+
+///| Resolves the effective `(url, density)` for an `<img>` element from `<picture>`/`srcset`/`src`,
+///| falling back to `(fallback_u, 1.0)`.
+fn img_selected_choice(el : html::Node, fallback_u : String) -> (String, Double) {
+  match image_choice(el, cur_url(), st.w) {
+    Some((cu, d)) if cu != "" => (cu, if d > 0.0 { d } else { 1.0 })
+    _ => (fallback_u, 1.0)
+  }
+}
+
+///| Computes the `n.natural` layout size for an `<img>` from decoded bytes and `srcset` density,
+///| normalizing SVG intrinsic width/height/viewBox per CSS Images 3 §4.3 & SVG 2 §7.2.
+fn image_natural_for_node(u : String, body : Bytes, density : Double) -> Option[(Double, Double)] {
+  let k = if density > 0.0 { density } else { 1.0 }
+  if raster::is_svg_bytes(body) && !is_gzip_bytes(body) {
+    return match cached_svg_intrinsic(u, body) {
+      Some(info) => Some(raster::svg_natural_for_layout(info, density=k))
+      None => None
+    }
+  }
+  match picture_size(u, body) {
+    Some((w, h)) if w > 0 && h > 0 => Some((w.to_double() / k, h.to_double() / k))
+    _ => None
   }
 }
 
@@ -10235,6 +10309,7 @@ pub fn load(
   svg_dirty.v = true
   assets_dirty.v = true
   svg_referenced_ids.clear()
+  svg_meta_cache.clear()
   bump_svg_cache(why="load")
   cached_el_pics.v = []
   pictures_ver.v += 1
