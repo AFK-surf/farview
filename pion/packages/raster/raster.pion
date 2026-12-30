@@ -3312,6 +3312,1497 @@ pub fn is_svg_bytes(data : Bytes) -> Bool {
   i < n && (data[i].to_int() & 0xFF) == 0x3C
 }
 
+///| Intrinsic sizing metadata of a root `<svg>` element per CSS Images 3 §4.3 & SVG 2 §7.2.
+///| `width` / `height` are explicit non-negative resolved lengths in CSS px (`None` if absent,
+///| percentage, or invalid); `ratio` is intrinsic `height / width`.
+pub struct SvgIntrinsic {
+  width : Option[Double]
+  height : Option[Double]
+  ratio : Option[Double]
+}
+
+///| Count of full SVG root XML/intrinsic parses performed (used by cache-hit tests).
+let svg_intrinsic_parses : Array[Int] = [0]
+
+///| Returns the cumulative count of full SVG root XML/intrinsic parses performed.
+pub fn svg_intrinsic_parse_count() -> Int {
+  svg_intrinsic_parses[0]
+}
+
+let SVG_XML_NS_SVG : String = "http://www.w3.org/2000/svg"
+let SVG_XML_NS_XML : String = "http://www.w3.org/XML/1998/namespace"
+let SVG_XML_NS_XMLNS : String = "http://www.w3.org/2000/xmlns/"
+
+fn svg_ascii_ws(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13 || c == 12
+}
+
+fn svg_xml_ws(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn svg_xml_name_start(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 58 || c >= 0x80
+}
+
+fn svg_xml_name_char(c : Int) -> Bool {
+  svg_xml_name_start(c) || (c >= 48 && c <= 57) || c == 45 || c == 46
+}
+
+fn svg_is_nonneg_fin(v : Double) -> Bool {
+  v >= 0.0 && v - v == 0.0
+}
+
+fn svg_is_fin(v : Double) -> Bool {
+  v - v == 0.0
+}
+
+fn svg_str_starts(s : String, pos : Int, lit : String) -> Bool {
+  let ln = lit.length()
+  if pos + ln > s.length() {
+    return false
+  }
+  let mut k = 0
+  while k < ln {
+    if s.code_unit_at(pos + k) != lit.code_unit_at(k) {
+      return false
+    }
+    k += 1
+  }
+  true
+}
+
+fn svg_str_eq_ci(s : String, start : Int, end : Int, lower_lit : String) -> Bool {
+  let n = lower_lit.length()
+  if end - start != n {
+    return false
+  }
+  let mut k = 0
+  while k < n {
+    let mut c = s.code_unit_at(start + k)
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c != lower_lit.code_unit_at(k) {
+      return false
+    }
+    k += 1
+  }
+  true
+}
+
+fn svg_parse_str_num(s : String, start : Int, end : Int) -> Option[(Double, Int)] {
+  let mut i = start
+  if i >= end {
+    return Option::None
+  }
+  let mut neg = false
+  let c0 = s.code_unit_at(i)
+  if c0 == 45 {
+    neg = true
+    i += 1
+  } else if c0 == 43 {
+    i += 1
+  }
+  let mut num = 0.0
+  let mut has_digits = false
+  while i < end {
+    let c = s.code_unit_at(i)
+    if c >= 48 && c <= 57 {
+      has_digits = true
+      num = num * 10.0 + (c - 48).to_double()
+      i += 1
+    } else {
+      break
+    }
+  }
+  if i < end && s.code_unit_at(i) == 46 {
+    if i + 1 < end {
+      let nc = s.code_unit_at(i + 1)
+      if nc >= 48 && nc <= 57 {
+        i += 1
+        let mut frac = 0.1
+        while i < end {
+          let c = s.code_unit_at(i)
+          if c >= 48 && c <= 57 {
+            has_digits = true
+            num = num + (c - 48).to_double() * frac
+            frac = frac * 0.1
+            i += 1
+          } else {
+            break
+          }
+        }
+      } else {
+        return Option::None
+      }
+    } else {
+      return Option::None
+    }
+  }
+  if !has_digits {
+    return Option::None
+  }
+  // Only enter scientific notation when `e`/`E` is followed by `[+-]?[0-9]` so `1em`/`10ex` keep their unit.
+  if i < end {
+    let ec = s.code_unit_at(i)
+    if ec == 101 || ec == 69 {
+      let mut j = i + 1
+      let mut eneg = false
+      if j < end {
+        let sc = s.code_unit_at(j)
+        if sc == 45 {
+          eneg = true
+          j += 1
+        } else if sc == 43 {
+          j += 1
+        }
+      }
+      if j < end {
+        let dc = s.code_unit_at(j)
+        if dc >= 48 && dc <= 57 {
+          let mut exp = 0
+          i = j
+          while i < end {
+            let c = s.code_unit_at(i)
+            if c >= 48 && c <= 57 {
+              if exp < 1000 {
+                exp = exp * 10 + (c - 48)
+              }
+              i += 1
+            } else {
+              break
+            }
+          }
+          if eneg { exp = -exp }
+          if exp > 308 || exp < -308 {
+            return Option::None
+          }
+          num = num * dmath::pow(10.0, exp.to_double())
+        }
+      }
+    }
+  }
+  if neg { num = -num }
+  if !svg_is_fin(num) {
+    return Option::None
+  }
+  Option::Some((num, i))
+}
+
+fn svg_unit_scale(s : String, start : Int, end : Int, fs : Double, allow_unitless : Bool, num : Double) -> Option[Double] {
+  let ulen = end - start
+  if ulen == 0 {
+    return if allow_unitless || num == 0.0 { Option::Some(1.0) } else { Option::None }
+  }
+  if svg_str_eq_ci(s, start, end, "px") { Option::Some(1.0) }
+  else if svg_str_eq_ci(s, start, end, "cm") { Option::Some(96.0 / 2.54) }
+  else if svg_str_eq_ci(s, start, end, "mm") { Option::Some(96.0 / 25.4) }
+  else if svg_str_eq_ci(s, start, end, "in") { Option::Some(96.0) }
+  else if svg_str_eq_ci(s, start, end, "pc") { Option::Some(16.0) }
+  else if svg_str_eq_ci(s, start, end, "pt") { Option::Some(96.0 / 72.0) }
+  else if svg_str_eq_ci(s, start, end, "q") { Option::Some(96.0 / 101.6) }
+  else if svg_str_eq_ci(s, start, end, "em") { Option::Some(fs) }
+  else if svg_str_eq_ci(s, start, end, "rem") { Option::Some(fs) }
+  else if svg_str_eq_ci(s, start, end, "ex") { Option::Some(fs * 0.5) }
+  else if svg_str_eq_ci(s, start, end, "lh") { Option::Some(fs * 1.125) }
+  else { Option::None }
+}
+
+fn svg_parse_calc_len(s : String, start : Int, end : Int, fs : Double) -> Option[Double] {
+  let mut i = start
+  let mut acc = 0.0
+  let mut sign = 1.0
+  let mut first = true
+  while i < end {
+    while i < end && svg_ascii_ws(s.code_unit_at(i)) { i += 1 }
+    if i >= end { break }
+    if !first {
+      let op = s.code_unit_at(i)
+      if op == 43 {
+        sign = 1.0
+        i += 1
+      } else if op == 45 {
+        sign = -1.0
+        i += 1
+      } else {
+        return Option::None
+      }
+      while i < end && svg_ascii_ws(s.code_unit_at(i)) { i += 1 }
+    }
+    let (d, ni) = match svg_parse_str_num(s, i, end) {
+      Option::Some(v) => v
+      Option::None => return Option::None
+    }
+    let mut uend = ni
+    while uend < end && !svg_ascii_ws(s.code_unit_at(uend)) && s.code_unit_at(uend) != 43 && s.code_unit_at(uend) != 45 {
+      uend += 1
+    }
+    let scale = match svg_unit_scale(s, ni, uend, fs, false, d) {
+      Option::Some(sc) => sc
+      Option::None => return Option::None
+    }
+    acc = acc + sign * d * scale
+    first = false
+    i = uend
+  }
+  if first || !svg_is_fin(acc) {
+    Option::None
+  } else if acc < 0.0 {
+    Option::Some(0.0)
+  } else {
+    Option::Some(acc)
+  }
+}
+
+fn svg_parse_root_len(raw : String, fs : Double, allow_unitless : Bool, clamp_neg_to_zero : Bool) -> Option[Double] {
+  let mut i = 0
+  let mut e = raw.length()
+  while i < e && svg_ascii_ws(raw.code_unit_at(i)) { i += 1 }
+  while e > i && svg_ascii_ws(raw.code_unit_at(e - 1)) { e -= 1 }
+  if i >= e {
+    return Option::None
+  }
+  // Percentage lengths (including negative percentages) never yield an intrinsic pixel size.
+  if raw.code_unit_at(e - 1) == 37 {
+    return Option::None
+  }
+  if e - i >= 6 && svg_str_eq_ci(raw, i, i + 5, "calc(") && raw.code_unit_at(e - 1) == 41 {
+    return svg_parse_calc_len(raw, i + 5, e - 1, fs)
+  }
+  let (d, ni) = match svg_parse_str_num(raw, i, e) {
+    Option::Some(v) => v
+    Option::None => return Option::None
+  }
+  let scale = match svg_unit_scale(raw, ni, e, fs, allow_unitless, d) {
+    Option::Some(sc) => sc
+    Option::None => return Option::None
+  }
+  let out = d * scale
+  if !svg_is_fin(out) {
+    return Option::None
+  }
+  if out < 0.0 {
+    return if clamp_neg_to_zero { Option::Some(0.0) } else { Option::None }
+  }
+  Option::Some(out)
+}
+
+fn svg_parse_style_font_size(style : String, base_fs : Double) -> Option[Double] {
+  let n = style.length()
+  let mut i = 0
+  let mut found : Option[Double] = Option::None
+  let mut found_imp = false
+  while i < n {
+    while i < n && (svg_ascii_ws(style.code_unit_at(i)) || style.code_unit_at(i) == 59) { i += 1 }
+    if i >= n { break }
+    let p0 = i
+    while i < n && style.code_unit_at(i) != 58 && style.code_unit_at(i) != 59 { i += 1 }
+    let mut p1 = i
+    while p1 > p0 && svg_ascii_ws(style.code_unit_at(p1 - 1)) { p1 -= 1 }
+    if i >= n || style.code_unit_at(i) != 58 {
+      while i < n && style.code_unit_at(i) != 59 { i += 1 }
+      continue
+    }
+    i += 1
+    let v0 = i
+    while i < n && style.code_unit_at(i) != 59 { i += 1 }
+    let mut v1 = i
+    while v1 > v0 && svg_ascii_ws(style.code_unit_at(v1 - 1)) { v1 -= 1 }
+    if svg_str_eq_ci(style, p0, p1, "font-size") {
+      let mut imp = false
+      let mut ve = v1
+      if ve - v0 >= 10 && svg_str_eq_ci(style, ve - 10, ve, "!important") {
+        imp = true
+        ve -= 10
+        while ve > v0 && svg_ascii_ws(style.code_unit_at(ve - 1)) { ve -= 1 }
+      }
+      if !found_imp || imp {
+        match svg_parse_root_len(style.slice(v0, ve), base_fs, false, false) {
+          Option::Some(v) if v > 0.0 => {
+            found = Option::Some(v)
+            if imp { found_imp = true }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  found
+}
+
+fn svg_parse_viewbox_ratio_str(s : String) -> Option[Double] {
+  let end = s.length()
+  let mut i = 0
+  let nums : Array[Double] = []
+  while i < end {
+    while i < end && svg_ascii_ws(s.code_unit_at(i)) { i += 1 }
+    if i >= end { break }
+    if nums.length() >= 4 {
+      return Option::None
+    }
+    match svg_parse_str_num(s, i, end) {
+      Option::Some((v, ni)) => {
+        nums.push(v)
+        i = ni
+      }
+      Option::None => return Option::None
+    }
+    let mut saw_ws = false
+    while i < end && svg_ascii_ws(s.code_unit_at(i)) {
+      saw_ws = true
+      i += 1
+    }
+    if i < end && s.code_unit_at(i) == 44 {
+      i += 1
+      while i < end && svg_ascii_ws(s.code_unit_at(i)) { i += 1 }
+      if i >= end {
+        return Option::None
+      }
+    } else if i < end && !saw_ws {
+      let nc = s.code_unit_at(i)
+      if nc != 45 && nc != 43 && nc != 46 {
+        return Option::None
+      }
+    }
+  }
+  if nums.length() != 4 {
+    return Option::None
+  }
+  let vw = nums[2]
+  let vh = nums[3]
+  if vw <= 0.0 || vh <= 0.0 {
+    return Option::None
+  }
+  let r = vh / vw
+  if r > 0.0 && svg_is_fin(r) { Option::Some(r) } else { Option::None }
+}
+
+fn svg_is_xml_char(cp : Int) -> Bool {
+  cp == 0x09 || cp == 0x0A || cp == 0x0D ||
+  (cp >= 0x20 && cp <= 0xD7FF) ||
+  (cp >= 0xE000 && cp <= 0xFFFD) ||
+  (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+fn svg_is_valid_xml_byte(c : Int) -> Bool {
+  c >= 0x20 || c == 9 || c == 10 || c == 13
+}
+
+fn svg_parse_char_ref(ent : String) -> Option[Int] {
+  let n = ent.length()
+  if n < 2 || ent.code_unit_at(0) != 35 {
+    return Option::None
+  }
+  let (base, dstart) = if n >= 3 && ent.code_unit_at(1) == 120 {
+    (16, 2)
+  } else {
+    (10, 1)
+  }
+  if dstart >= n {
+    return Option::None
+  }
+  let mut cp = 0
+  let mut k = dstart
+  while k < n {
+    let ch = ent.code_unit_at(k)
+    let d = if ch >= 48 && ch <= 57 { ch - 48 }
+    else if ch >= 97 && ch <= 102 { ch - 87 }
+    else if ch >= 65 && ch <= 70 { ch - 55 }
+    else { -1 }
+    if d < 0 || d >= base {
+      return Option::None
+    }
+    cp = cp * base + d
+    if cp > 0x10FFFF {
+      return Option::None
+    }
+    k += 1
+  }
+  if svg_is_xml_char(cp) { Option::Some(cp) } else { Option::None }
+}
+
+fn svg_is_valid_entity_name(ent : String) -> Bool {
+  let n = ent.length()
+  if n == 0 || !svg_xml_name_start(ent.code_unit_at(0)) || ent.code_unit_at(0) == 58 {
+    return false
+  }
+  let mut k = 1
+  while k < n {
+    let c = ent.code_unit_at(k)
+    if !svg_xml_name_char(c) || c == 58 {
+      return false
+    }
+    k += 1
+  }
+  true
+}
+
+///| Decodes character references (`&#...;`, `&#x...;`) in a DOCTYPE `<!ENTITY>` literal value
+///| per XML 1.0 §4.4.5, preserving named `&entity;` references for lazy expansion when referenced.
+fn svg_decode_entity_decl_val(raw : String) -> Option[String] {
+  let n = raw.length()
+  if n > 65536 {
+    return Option::None
+  }
+  if !raw.contains("&") {
+    let mut k = 0
+    while k < n {
+      if !svg_is_valid_xml_byte(raw.code_unit_at(k)) {
+        return Option::None
+      }
+      k += 1
+    }
+    return Option::Some(raw)
+  }
+  let sb = StringBuilder::new()
+  let mut seg = 0
+  let mut i = 0
+  while i < n {
+    let c = raw.code_unit_at(i)
+    if !svg_is_valid_xml_byte(c) {
+      return Option::None
+    }
+    if c != 38 {
+      i += 1
+      continue
+    }
+    let mut j = i + 1
+    while j < n && raw.code_unit_at(j) != 59 && j - i < 256 {
+      j += 1
+    }
+    if j >= n || raw.code_unit_at(j) != 59 {
+      return Option::None
+    }
+    let ent = raw.slice(i + 1, j)
+    if ent.length() >= 2 && ent.code_unit_at(0) == 35 {
+      match svg_parse_char_ref(ent) {
+        Option::Some(cp) => {
+          if i > seg {
+            sb.write_string(raw.slice(seg, i))
+          }
+          sb.write_char(cp.unsafe_to_char())
+          i = j + 1
+          seg = i
+        }
+        Option::None => return Option::None
+      }
+    } else if svg_is_valid_entity_name(ent) {
+      i = j + 1
+    } else {
+      return Option::None
+    }
+  }
+  if n > seg {
+    sb.write_string(raw.slice(seg, n))
+  }
+  Option::Some(sb.to_string())
+}
+
+fn svg_unescape_attr_rec(
+  raw : String,
+  entities : Map[String, String],
+  active : Array[String],
+  depth : Int,
+  budget : Array[Int],
+  sb : StringBuilder,
+) -> Bool {
+  if depth > 8 {
+    return false
+  }
+  let n = raw.length()
+  let mut seg = 0
+  let mut i = 0
+  while i < n {
+    let c = raw.code_unit_at(i)
+    if !svg_is_valid_xml_byte(c) {
+      return false
+    }
+    if depth > 0 && c == 60 {
+      // XML 1.0 §3.1 WFC: replacement text of any entity referenced in an attribute value must not contain '<'.
+      return false
+    }
+    if c != 38 {
+      i += 1
+      continue
+    }
+    if i > seg {
+      budget[0] = budget[0] - (i - seg)
+      if budget[0] < 0 { return false }
+      sb.write_string(raw.slice(seg, i))
+    }
+    let mut j = i + 1
+    while j < n && raw.code_unit_at(j) != 59 && j - i < 256 {
+      j += 1
+    }
+    if j >= n || raw.code_unit_at(j) != 59 {
+      return false
+    }
+    let ent = raw.slice(i + 1, j)
+    if ent == "lt" {
+      budget[0] = budget[0] - 1
+      if budget[0] < 0 { return false }
+      sb.write_char('<')
+    } else if ent == "gt" {
+      budget[0] = budget[0] - 1
+      if budget[0] < 0 { return false }
+      sb.write_char('>')
+    } else if ent == "amp" {
+      budget[0] = budget[0] - 1
+      if budget[0] < 0 { return false }
+      sb.write_char('&')
+    } else if ent == "quot" {
+      budget[0] = budget[0] - 1
+      if budget[0] < 0 { return false }
+      sb.write_char('"')
+    } else if ent == "apos" {
+      budget[0] = budget[0] - 1
+      if budget[0] < 0 { return false }
+      sb.write_char('\'')
+    } else if ent.length() >= 2 && ent.code_unit_at(0) == 35 {
+      match svg_parse_char_ref(ent) {
+        Option::Some(cp) => {
+          budget[0] = budget[0] - 1
+          if budget[0] < 0 { return false }
+          sb.write_char(cp.unsafe_to_char())
+        }
+        Option::None => return false
+      }
+    } else if svg_is_valid_entity_name(ent) {
+      match entities.get(ent) {
+        Option::Some(ev) => {
+          let mut cyc = false
+          let mut ak = 0
+          while ak < active.length() {
+            if active[ak] == ent {
+              cyc = true
+              break
+            }
+            ak += 1
+          }
+          if cyc { return false }
+          active.push(ent)
+          let ok = svg_unescape_attr_rec(ev, entities, active, depth + 1, budget, sb)
+          ignore(active.pop())
+          if !ok { return false }
+        }
+        Option::None => return false
+      }
+    } else {
+      return false
+    }
+    i = j + 1
+    seg = i
+  }
+  if n > seg {
+    budget[0] = budget[0] - (n - seg)
+    if budget[0] < 0 { return false }
+    sb.write_string(raw.slice(seg, n))
+  }
+  true
+}
+
+fn svg_unescape_attr(raw : String, entities : Map[String, String]) -> Option[String] {
+  let n = raw.length()
+  if !raw.contains("&") {
+    let mut k = 0
+    while k < n {
+      if !svg_is_valid_xml_byte(raw.code_unit_at(k)) {
+        return Option::None
+      }
+      k += 1
+    }
+    return Option::Some(raw)
+  }
+  let sb = StringBuilder::new()
+  let active : Array[String] = []
+  let budget : Array[Int] = [65536]
+  if svg_unescape_attr_rec(raw, entities, active, 0, budget, sb) {
+    Option::Some(sb.to_string())
+  } else {
+    Option::None
+  }
+}
+
+fn svg_skip_xml_comment(text : String, start : Int) -> Option[Int] {
+  let n = text.length()
+  let mut i = start + 4
+  while i + 1 < n {
+    let c = text.code_unit_at(i)
+    if !svg_is_valid_xml_byte(c) { return Option::None }
+    if c == 45 && text.code_unit_at(i + 1) == 45 {
+      if i + 2 < n && text.code_unit_at(i + 2) == 62 {
+        return Option::Some(i + 3)
+      }
+      // XML 1.0 §2.5 forbids '--' inside comment content (including '--->').
+      return Option::None
+    }
+    i += 1
+  }
+  Option::None
+}
+
+fn svg_skip_xml_pi(text : String, start : Int, allow_xml_decl : Bool) -> Option[Int] {
+  let n = text.length()
+  let mut i = start + 2
+  if i >= n || !svg_xml_name_start(text.code_unit_at(i)) {
+    return Option::None
+  }
+  let t0 = i
+  while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+  let t1 = i
+  if svg_str_eq_ci(text, t0, t1, "xml") {
+    if !allow_xml_decl || text.slice(t0, t1) != "xml" {
+      return Option::None
+    }
+    if i >= n || !svg_xml_ws(text.code_unit_at(i)) {
+      return Option::None
+    }
+  } else if i < n && !svg_xml_ws(text.code_unit_at(i)) && !(text.code_unit_at(i) == 63 && i + 1 < n && text.code_unit_at(i + 1) == 62) {
+    return Option::None
+  }
+  while i + 1 < n {
+    let c = text.code_unit_at(i)
+    if !svg_is_valid_xml_byte(c) { return Option::None }
+    if c == 63 && text.code_unit_at(i + 1) == 62 {
+      return Option::Some(i + 2)
+    }
+    i += 1
+  }
+  Option::None
+}
+
+fn svg_skip_decl_to_gt(text : String, start : Int) -> Option[Int] {
+  let n = text.length()
+  let mut i = start
+  while i < n {
+    let c = text.code_unit_at(i)
+    if !svg_is_valid_xml_byte(c) { return Option::None }
+    if c == 34 || c == 39 {
+      let q = c
+      i += 1
+      while i < n && text.code_unit_at(i) != q {
+        if !svg_is_valid_xml_byte(text.code_unit_at(i)) { return Option::None }
+        i += 1
+      }
+      if i >= n { return Option::None }
+      i += 1
+      continue
+    }
+    if c == 62 {
+      return Option::Some(i + 1)
+    }
+    i += 1
+  }
+  Option::None
+}
+
+fn svg_parse_doctype(text : String, start : Int, entities : Map[String, String]) -> Option[Int] {
+  let n = text.length()
+  let mut i = start + 9
+  if i >= n || !svg_xml_ws(text.code_unit_at(i)) {
+    return Option::None
+  }
+  while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+  if i >= n || !svg_xml_name_start(text.code_unit_at(i)) {
+    return Option::None
+  }
+  while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+  let mut saw_subset = false
+  while i < n {
+    let dc = text.code_unit_at(i)
+    if !svg_is_valid_xml_byte(dc) { return Option::None }
+    if svg_xml_ws(dc) {
+      i += 1
+      continue
+    }
+    if dc == 62 {
+      return Option::Some(i + 1)
+    }
+    if saw_subset {
+      return Option::None
+    }
+    if dc == 34 || dc == 39 {
+      let q = dc
+      i += 1
+      while i < n && text.code_unit_at(i) != q {
+        if !svg_is_valid_xml_byte(text.code_unit_at(i)) { return Option::None }
+        i += 1
+      }
+      if i >= n { return Option::None }
+      i += 1
+      continue
+    }
+    if dc == 91 {
+      // Parse internal subset `[ ... ]` and record general internal `<!ENTITY name "value">` declarations.
+      saw_subset = true
+      i += 1
+      while i < n {
+        while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+        if i >= n { return Option::None }
+        let sc = text.code_unit_at(i)
+        if sc == 93 {
+          i += 1
+          break
+        }
+        if svg_str_starts(text, i, "<!--") {
+          match svg_skip_xml_comment(text, i) {
+            Option::Some(ni) => i = ni
+            Option::None => return Option::None
+          }
+        } else if svg_str_starts(text, i, "<?") {
+          match svg_skip_xml_pi(text, i, false) {
+            Option::Some(ni) => i = ni
+            Option::None => return Option::None
+          }
+        } else if svg_str_starts(text, i, "<!ENTITY") {
+          i += 8
+          if i >= n || !svg_xml_ws(text.code_unit_at(i)) { return Option::None }
+          while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+          if i >= n { return Option::None }
+          let is_param = text.code_unit_at(i) == 37
+          if is_param {
+            i += 1
+            while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+          }
+          let e0 = i
+          if i >= n || !svg_xml_name_start(text.code_unit_at(i)) { return Option::None }
+          while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+          let ename = text.slice(e0, i)
+          if !is_param && !svg_is_valid_entity_name(ename) {
+            return Option::None
+          }
+          if i >= n || !svg_xml_ws(text.code_unit_at(i)) { return Option::None }
+          while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+          if i >= n { return Option::None }
+          let q = text.code_unit_at(i)
+          if !is_param && (q == 34 || q == 39) {
+            i += 1
+            let v0 = i
+            while i < n && text.code_unit_at(i) != q { i += 1 }
+            if i >= n { return Option::None }
+            let raw_ev = text.slice(v0, i)
+            i += 1
+            while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+            if i >= n || text.code_unit_at(i) != 62 { return Option::None }
+            i += 1
+            if !entities.contains(ename) {
+              if entities.length() >= 256 { return Option::None }
+              match svg_decode_entity_decl_val(raw_ev) {
+                Option::Some(dec_ev) => entities.set(ename, dec_ev)
+                Option::None => return Option::None
+              }
+            }
+          } else {
+            match svg_skip_decl_to_gt(text, i) {
+              Option::Some(ni) => i = ni
+              Option::None => return Option::None
+            }
+          }
+        } else if svg_str_starts(text, i, "<!") {
+          match svg_skip_decl_to_gt(text, i + 2) {
+            Option::Some(ni) => i = ni
+            Option::None => return Option::None
+          }
+        } else if sc == 37 {
+          i += 1
+          if i >= n || !svg_xml_name_start(text.code_unit_at(i)) { return Option::None }
+          while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+          if i >= n || text.code_unit_at(i) != 59 { return Option::None }
+          i += 1
+        } else {
+          return Option::None
+        }
+      }
+      continue
+    }
+    if svg_xml_name_start(dc) {
+      while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+      continue
+    }
+    return Option::None
+  }
+  Option::None
+}
+
+///| Validates an expanded general internal entity fragment referenced inside element body text
+///| (supporting both plain-text entities and balanced markup entities, with depth & byte caps).
+fn svg_validate_body_entity(
+  text : String,
+  entities : Map[String, String],
+  outer_stack : Array[(String, String, Array[(String, String)])],
+  active : Array[String],
+  depth : Int,
+  budget : Array[Int],
+) -> Bool {
+  if depth > 8 { return false }
+  let n = text.length()
+  budget[0] = budget[0] - n
+  if budget[0] < 0 { return false }
+  let frag_stack : Array[(String, String, Array[(String, String)])] = []
+  let mut i = 0
+  while i < n {
+    let c = text.code_unit_at(i)
+    if !svg_is_valid_xml_byte(c) { return false }
+    if c != 60 {
+      if c == 93 && i + 2 < n && text.code_unit_at(i + 1) == 93 && text.code_unit_at(i + 2) == 62 {
+        return false
+      }
+      if c == 38 {
+        let mut j = i + 1
+        while j < n && text.code_unit_at(j) != 59 && j - i < 256 { j += 1 }
+        if j >= n || text.code_unit_at(j) != 59 { return false }
+        let ent = text.slice(i + 1, j)
+        if ent == "lt" || ent == "gt" || ent == "amp" || ent == "quot" || ent == "apos" {
+          i = j + 1
+          continue
+        }
+        if ent.length() >= 2 && ent.code_unit_at(0) == 35 {
+          if svg_parse_char_ref(ent).is_none() { return false }
+          i = j + 1
+          continue
+        }
+        if !svg_is_valid_entity_name(ent) { return false }
+        match entities.get(ent) {
+          Option::Some(ev) => {
+            let mut ak = 0
+            while ak < active.length() {
+              if active[ak] == ent { return false }
+              ak += 1
+            }
+            active.push(ent)
+            let ok = svg_validate_body_entity(ev, entities, outer_stack, active, depth + 1, budget)
+            ignore(active.pop())
+            if !ok { return false }
+            i = j + 1
+            continue
+          }
+          Option::None => return false
+        }
+      }
+      i += 1
+      continue
+    }
+    if svg_str_starts(text, i, "<!--") {
+      match svg_skip_xml_comment(text, i) {
+        Option::Some(ni) => i = ni
+        Option::None => return false
+      }
+      continue
+    }
+    if svg_str_starts(text, i, "<?") {
+      match svg_skip_xml_pi(text, i, false) {
+        Option::Some(ni) => i = ni
+        Option::None => return false
+      }
+      continue
+    }
+    if svg_str_starts(text, i, "<![CDATA[") {
+      i += 9
+      let mut closed = false
+      while i + 2 < n {
+        if !svg_is_valid_xml_byte(text.code_unit_at(i)) { return false }
+        if text.code_unit_at(i) == 93 && text.code_unit_at(i + 1) == 93 && text.code_unit_at(i + 2) == 62 {
+          i += 3
+          closed = true
+          break
+        }
+        i += 1
+      }
+      if !closed { return false }
+      continue
+    }
+    if svg_str_starts(text, i, "</") {
+      if frag_stack.is_empty() { return false }
+      i += 2
+      let q0 = i
+      if i >= n || !svg_xml_name_start(text.code_unit_at(i)) { return false }
+      while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+      let (ep, el) = match svg_split_qname(text.slice(q0, i)) {
+        Option::Some(v) => v
+        Option::None => return false
+      }
+      while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+      if i >= n || text.code_unit_at(i) != 62 { return false }
+      i += 1
+      match frag_stack.pop() {
+        Option::Some((op, ol, _)) => if op != ep || ol != el { return false }
+        Option::None => return false
+      }
+      continue
+    }
+    // Start tag inside entity fragment
+    i += 1
+    let q0 = i
+    if i >= n || !svg_xml_name_start(text.code_unit_at(i)) { return false }
+    while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+    let (ep, el) = match svg_split_qname(text.slice(q0, i)) {
+      Option::Some(v) => v
+      Option::None => return false
+    }
+    if ep == "xmlns" { return false }
+    let cur_decls : Array[(String, String)] = []
+    let raw_attrs : Array[(String, String)] = []
+    let seen_raw : Map[String, Bool] = Map::new()
+    let mut self_closing = false
+    let mut tag_closed = false
+    while i < n {
+      let mut had_ws = false
+      while i < n && svg_xml_ws(text.code_unit_at(i)) {
+        had_ws = true
+        i += 1
+      }
+      if i >= n { return false }
+      let tc = text.code_unit_at(i)
+      if tc == 62 {
+        i += 1
+        tag_closed = true
+        break
+      }
+      if tc == 47 && i + 1 < n && text.code_unit_at(i + 1) == 62 {
+        i += 2
+        self_closing = true
+        tag_closed = true
+        break
+      }
+      if !had_ws || !svg_xml_name_start(tc) { return false }
+      let a0 = i
+      while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+      let aq = text.slice(a0, i)
+      if seen_raw.contains(aq) { return false }
+      seen_raw.set(aq, true)
+      let (ap, al) = match svg_split_qname(aq) {
+        Option::Some(v) => v
+        Option::None => return false
+      }
+      while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+      if i >= n || text.code_unit_at(i) != 61 { return false }
+      i += 1
+      while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+      if i >= n { return false }
+      let q = text.code_unit_at(i)
+      if q != 34 && q != 39 { return false }
+      i += 1
+      let v0 = i
+      while i < n {
+        let vc = text.code_unit_at(i)
+        if vc == q { break }
+        if vc == 60 { return false }
+        i += 1
+      }
+      if i >= n { return false }
+      let raw_v = text.slice(v0, i)
+      i += 1
+      let dec_v = match svg_unescape_attr(raw_v, entities) {
+        Option::Some(v) => v
+        Option::None => return false
+      }
+      if ap == "" && al == "xmlns" {
+        if dec_v == SVG_XML_NS_XML || dec_v == SVG_XML_NS_XMLNS { return false }
+        cur_decls.push(("", dec_v))
+      } else if ap == "xmlns" {
+        if dec_v == "" || al == "xmlns" { return false }
+        if al == "xml" && dec_v != SVG_XML_NS_XML { return false }
+        if al != "xml" && (dec_v == SVG_XML_NS_XML || dec_v == SVG_XML_NS_XMLNS) { return false }
+        cur_decls.push((al, dec_v))
+      } else {
+        raw_attrs.push((ap, al))
+      }
+    }
+    if !tag_closed { return false }
+    if ep != "" && svg_xml_lookup_ns(frag_stack, cur_decls, ep).is_none() && svg_xml_lookup_ns(outer_stack, [], ep).is_none() {
+      return false
+    }
+    let seen_exp : Map[String, Bool] = Map::new()
+    let mut ai = 0
+    while ai < raw_attrs.length() {
+      let (ap, al) = raw_attrs[ai]
+      let ans = if ap == "" {
+        ""
+      } else {
+        match svg_xml_lookup_ns(frag_stack, cur_decls, ap) {
+          Option::Some(u) => u
+          Option::None => match svg_xml_lookup_ns(outer_stack, [], ap) {
+            Option::Some(u) => u
+            Option::None => return false
+          }
+        }
+      }
+      let key = ans + "\u{0000}" + al
+      if seen_exp.contains(key) { return false }
+      seen_exp.set(key, true)
+      ai += 1
+    }
+    if !self_closing {
+      if frag_stack.length() >= 128 { return false }
+      frag_stack.push((ep, el, cur_decls))
+    }
+  }
+  frag_stack.is_empty()
+}
+
+fn svg_split_qname(qname : String) -> Option[(String, String)] {
+  let n = qname.length()
+  if n == 0 { return Option::None }
+  let mut colon = -1
+  let mut i = 0
+  while i < n {
+    if qname.code_unit_at(i) == 58 {
+      if colon >= 0 { return Option::None }
+      colon = i
+    }
+    i += 1
+  }
+  if colon < 0 {
+    Option::Some(("", qname))
+  } else if colon == 0 || colon == n - 1 {
+    Option::None
+  } else {
+    Option::Some((qname.slice(0, colon), qname.slice(colon + 1, n)))
+  }
+}
+
+fn svg_xml_lookup_ns(
+  stack : Array[(String, String, Array[(String, String)])],
+  cur_decls : Array[(String, String)],
+  prefix : String,
+) -> Option[String] {
+  if prefix == "xml" { return Option::Some(SVG_XML_NS_XML) }
+  if prefix == "xmlns" { return Option::Some(SVG_XML_NS_XMLNS) }
+  let mut di = cur_decls.length() - 1
+  while di >= 0 {
+    if cur_decls[di].0 == prefix {
+      return Option::Some(cur_decls[di].1)
+    }
+    di -= 1
+  }
+  let mut si = stack.length() - 1
+  while si >= 0 {
+    let decls = stack[si].2
+    let mut k = decls.length() - 1
+    while k >= 0 {
+      if decls[k].0 == prefix {
+        return Option::Some(decls[k].1)
+      }
+      k -= 1
+    }
+    si -= 1
+  }
+  if prefix == "" { Option::Some("") } else { Option::None }
+}
+
+///| Full strict XML 1.0 + Namespaces validator for standalone SVG documents (no 16 KiB cap).
+///| Validates well-formedness across the entire document (including element character data,
+///| entity references, comments, PIs, and DOCTYPE internal `<!ENTITY>` declarations), verifies
+///| root `<svg>` in the SVG namespace, and returns the root's unprefixed attributes.
+fn svg_validate_and_root_attrs(text : String) -> Option[Array[(String, String)]] {
+  let n = text.length()
+  let mut i = 0
+  if n >= 3 && text.code_unit_at(0) == 0xEF && text.code_unit_at(1) == 0xBB && text.code_unit_at(2) == 0xBF {
+    i = 3
+  }
+  let doc_start = i
+  let stack : Array[(String, String, Array[(String, String)])] = []
+  let entities : Map[String, String] = Map::new()
+  let body_budget : Array[Int] = [65536]
+  let mut root_seen = false
+  let mut root_done = false
+  let mut doctype_seen = false
+  let root_attrs : Array[(String, String)] = []
+  while i < n {
+    let c = text.code_unit_at(i)
+    if stack.is_empty() {
+      if svg_xml_ws(c) {
+        i += 1
+        continue
+      }
+      if c != 60 {
+        return Option::None
+      }
+    } else if c != 60 {
+      // XML 1.0 §2.4 character data: validate XML chars, forbid ']]>', and validate '&...;' refs.
+      if !svg_is_valid_xml_byte(c) {
+        return Option::None
+      }
+      if c == 93 && i + 2 < n && text.code_unit_at(i + 1) == 93 && text.code_unit_at(i + 2) == 62 {
+        return Option::None
+      }
+      if c == 38 {
+        let mut j = i + 1
+        while j < n && text.code_unit_at(j) != 59 && j - i < 256 {
+          j += 1
+        }
+        if j >= n || text.code_unit_at(j) != 59 {
+          return Option::None
+        }
+        let ent = text.slice(i + 1, j)
+        if ent == "lt" || ent == "gt" || ent == "amp" || ent == "quot" || ent == "apos" {
+          i = j + 1
+          continue
+        }
+        if ent.length() >= 2 && ent.code_unit_at(0) == 35 {
+          if svg_parse_char_ref(ent).is_none() {
+            return Option::None
+          }
+          i = j + 1
+          continue
+        }
+        if !svg_is_valid_entity_name(ent) {
+          return Option::None
+        }
+        match entities.get(ent) {
+          Option::Some(ev) => {
+            let active : Array[String] = [ent]
+            if !svg_validate_body_entity(ev, entities, stack, active, 1, body_budget) {
+              return Option::None
+            }
+            i = j + 1
+            continue
+          }
+          Option::None => return Option::None
+        }
+      }
+      i += 1
+      continue
+    }
+    // Now `text[i] == '<'`
+    if svg_str_starts(text, i, "<!--") {
+      match svg_skip_xml_comment(text, i) {
+        Option::Some(ni) => i = ni
+        Option::None => return Option::None
+      }
+      continue
+    }
+    if svg_str_starts(text, i, "<?") {
+      match svg_skip_xml_pi(text, i, i == doc_start) {
+        Option::Some(ni) => i = ni
+        Option::None => return Option::None
+      }
+      continue
+    }
+    if svg_str_starts(text, i, "<![CDATA[") {
+      if stack.is_empty() { return Option::None }
+      i += 9
+      let mut closed = false
+      while i + 2 < n {
+        if !svg_is_valid_xml_byte(text.code_unit_at(i)) { return Option::None }
+        if text.code_unit_at(i) == 93 && text.code_unit_at(i + 1) == 93 && text.code_unit_at(i + 2) == 62 {
+          i += 3
+          closed = true
+          break
+        }
+        i += 1
+      }
+      if !closed { return Option::None }
+      continue
+    }
+    if svg_str_starts(text, i, "<!DOCTYPE") {
+      if root_seen || doctype_seen || !stack.is_empty() { return Option::None }
+      doctype_seen = true
+      match svg_parse_doctype(text, i, entities) {
+        Option::Some(ni) => i = ni
+        Option::None => return Option::None
+      }
+      continue
+    }
+    if svg_str_starts(text, i, "</") {
+      if stack.is_empty() { return Option::None }
+      i += 2
+      let q0 = i
+      if i >= n || !svg_xml_name_start(text.code_unit_at(i)) { return Option::None }
+      while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+      let (ep, el) = match svg_split_qname(text.slice(q0, i)) {
+        Option::Some(v) => v
+        Option::None => return Option::None
+      }
+      while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+      if i >= n || text.code_unit_at(i) != 62 { return Option::None }
+      i += 1
+      match stack.pop() {
+        Option::Some((op, ol, _)) => if op != ep || ol != el { return Option::None }
+        Option::None => return Option::None
+      }
+      if stack.is_empty() {
+        root_done = true
+      }
+      continue
+    }
+    // Start tag `<qname ...>`
+    if root_done {
+      return Option::None
+    }
+    i += 1
+    let q0 = i
+    if i >= n || !svg_xml_name_start(text.code_unit_at(i)) { return Option::None }
+    while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+    let (elem_prefix, elem_local) = match svg_split_qname(text.slice(q0, i)) {
+      Option::Some(v) => v
+      Option::None => return Option::None
+    }
+    if elem_prefix == "xmlns" {
+      return Option::None
+    }
+    let cur_decls : Array[(String, String)] = []
+    let raw_attrs : Array[(String, String, String)] = []
+    let seen_raw : Map[String, Bool] = Map::new()
+    let mut self_closing = false
+    let mut tag_closed = false
+    let mut attr_count = 0
+    while i < n {
+      let mut had_ws = false
+      while i < n && svg_xml_ws(text.code_unit_at(i)) {
+        had_ws = true
+        i += 1
+      }
+      if i >= n { return Option::None }
+      let tc = text.code_unit_at(i)
+      if tc == 62 {
+        i += 1
+        tag_closed = true
+        break
+      }
+      if tc == 47 && i + 1 < n && text.code_unit_at(i + 1) == 62 {
+        i += 2
+        self_closing = true
+        tag_closed = true
+        break
+      }
+      if !had_ws || !svg_xml_name_start(tc) {
+        return Option::None
+      }
+      attr_count += 1
+      if attr_count > 4096 { return Option::None }
+      let a0 = i
+      while i < n && svg_xml_name_char(text.code_unit_at(i)) { i += 1 }
+      let aqname = text.slice(a0, i)
+      if seen_raw.contains(aqname) {
+        return Option::None
+      }
+      seen_raw.set(aqname, true)
+      let (ap, al) = match svg_split_qname(aqname) {
+        Option::Some(v) => v
+        Option::None => return Option::None
+      }
+      while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+      if i >= n || text.code_unit_at(i) != 61 { return Option::None }
+      i += 1
+      while i < n && svg_xml_ws(text.code_unit_at(i)) { i += 1 }
+      if i >= n { return Option::None }
+      let q = text.code_unit_at(i)
+      if q != 34 && q != 39 { return Option::None }
+      i += 1
+      let v0 = i
+      while i < n {
+        let vc = text.code_unit_at(i)
+        if vc == q { break }
+        if vc == 60 { return Option::None }
+        i += 1
+      }
+      if i >= n { return Option::None }
+      let raw_v = text.slice(v0, i)
+      i += 1
+      let dec_v = match svg_unescape_attr(raw_v, entities) {
+        Option::Some(v) => v
+        Option::None => return Option::None
+      }
+      if ap == "" && al == "xmlns" {
+        if dec_v == SVG_XML_NS_XML || dec_v == SVG_XML_NS_XMLNS { return Option::None }
+        cur_decls.push(("", dec_v))
+      } else if ap == "xmlns" {
+        if dec_v == "" || al == "xmlns" { return Option::None }
+        if al == "xml" && dec_v != SVG_XML_NS_XML { return Option::None }
+        if al != "xml" && (dec_v == SVG_XML_NS_XML || dec_v == SVG_XML_NS_XMLNS) { return Option::None }
+        cur_decls.push((al, dec_v))
+      } else {
+        raw_attrs.push((ap, al, dec_v))
+      }
+    }
+    if !tag_closed { return Option::None }
+    let elem_ns = match svg_xml_lookup_ns(stack, cur_decls, elem_prefix) {
+      Option::Some(u) => u
+      Option::None => return Option::None
+    }
+    // Validate every attribute namespace prefix and expanded-name uniqueness.
+    let seen_exp : Map[String, Bool] = Map::new()
+    let is_root = !root_seen
+    let mut ai = 0
+    while ai < raw_attrs.length() {
+      let (ap, al, av) = raw_attrs[ai]
+      let ans = if ap == "" {
+        ""
+      } else {
+        match svg_xml_lookup_ns(stack, cur_decls, ap) {
+          Option::Some(u) => u
+          Option::None => return Option::None
+        }
+      }
+      let exp_key = ans + "\u{0}" + al
+      if seen_exp.contains(exp_key) {
+        return Option::None
+      }
+      seen_exp.set(exp_key, true)
+      if is_root && ans == "" {
+        if al == "width" || al == "height" || al == "viewBox" || al == "font-size" || al == "style" || al == "preserveAspectRatio" {
+          root_attrs.push((al, av))
+        }
+      }
+      ai += 1
+    }
+    if is_root {
+      if elem_local != "svg" || elem_ns != SVG_XML_NS_SVG {
+        return Option::None
+      }
+      root_seen = true
+    }
+    if self_closing {
+      if stack.is_empty() {
+        root_done = true
+      }
+    } else {
+      if stack.length() >= 512 { return Option::None }
+      stack.push((elem_prefix, elem_local, cur_decls))
+    }
+  }
+  if !root_seen || !root_done || !stack.is_empty() {
+    return Option::None
+  }
+  Option::Some(root_attrs)
+}
+
+///| Validates a standalone SVG XML document and extracts the root `<svg>` intrinsic sizing metadata.
+///| Returns `None` for gzipped SVG (handled by `picture_size`) or invalid/non-SVG XML.
+pub fn svg_intrinsic_size(data : Bytes) -> Option[SvgIntrinsic] {
+  let n = data.length()
+  if n < 4 {
+    return Option::None
+  }
+  if (data[0].to_int() & 0xFF) == 0x1F && (data[1].to_int() & 0xFF) == 0x8B {
+    return Option::None
+  }
+  svg_intrinsic_parses[0] = svg_intrinsic_parses[0] + 1
+  let root_attrs = match svg_validate_and_root_attrs(data.to_string()) {
+    Option::Some(a) => a
+    Option::None => return Option::None
+  }
+  let mut raw_w : Option[String] = Option::None
+  let mut raw_h : Option[String] = Option::None
+  let mut raw_vb : Option[String] = Option::None
+  let mut raw_fs : Option[String] = Option::None
+  let mut raw_style : Option[String] = Option::None
+  let mut raw_par : Option[String] = Option::None
+  let mut ai = 0
+  while ai < root_attrs.length() {
+    let (k, v) = root_attrs[ai]
+    if k == "width" { raw_w = Option::Some(v) }
+    else if k == "height" { raw_h = Option::Some(v) }
+    else if k == "viewBox" { raw_vb = Option::Some(v) }
+    else if k == "font-size" { raw_fs = Option::Some(v) }
+    else if k == "style" { raw_style = Option::Some(v) }
+    else if k == "preserveAspectRatio" { raw_par = Option::Some(v) }
+    ai += 1
+  }
+  let mut root_fs = 16.0
+  match raw_fs {
+    Option::Some(fs_s) =>
+    match svg_parse_root_len(fs_s, 16.0, true, false) {
+      Option::Some(v) if v > 0.0 => root_fs = v
+      _ => ()
+    }
+    Option::None => ()
+  }
+  match raw_style {
+    Option::Some(st_s) =>
+    match svg_parse_style_font_size(st_s, root_fs) {
+      Option::Some(v) if v > 0.0 => root_fs = v
+      _ => ()
+    }
+    Option::None => ()
+  }
+  let w_opt = match raw_w {
+    Option::Some(ws) => svg_parse_root_len(ws, root_fs, true, true)
+    Option::None => Option::None
+  }
+  let h_opt = match raw_h {
+    Option::Some(hs) => svg_parse_root_len(hs, root_fs, true, true)
+    Option::None => Option::None
+  }
+  let mut vb_ratio = match raw_vb {
+    Option::Some(vs) => svg_parse_viewbox_ratio_str(vs)
+    Option::None => Option::None
+  }
+  match raw_par {
+    Option::Some(ps) => {
+      let mut p0 = 0
+      let mut p1 = ps.length()
+      while p0 < p1 && svg_ascii_ws(ps.code_unit_at(p0)) { p0 += 1 }
+      while p1 > p0 && svg_ascii_ws(ps.code_unit_at(p1 - 1)) { p1 -= 1 }
+      if p1 - p0 == 4 && svg_str_starts(ps, p0, "none") {
+        vb_ratio = Option::None
+      } else if p1 - p0 > 4 && svg_str_starts(ps, p0, "none") && svg_ascii_ws(ps.code_unit_at(p0 + 4)) {
+        vb_ratio = Option::None
+      }
+    }
+    Option::None => ()
+  }
+  let eff_ratio = match (w_opt, h_opt) {
+    (Option::Some(w), Option::Some(h)) =>
+    if w > 0.0 && h > 0.0 {
+      let r = h / w
+      if r > 0.0 && svg_is_fin(r) { Option::Some(r) } else { Option::None }
+    } else {
+      Option::None
+    }
+    _ => vb_ratio
+  }
+  Option::Some(SvgIntrinsic::{ width: w_opt, height: h_opt, ratio: eff_ratio })
+}
+
+///| Encodes `SvgIntrinsic` + `srcset` density into the lossless `(nw, nh)` convention expected by `layout::Kind::Replaced`:
+///| - `(w > 0, h > 0)`: both intrinsic width & height, intrinsic ratio `w / h`
+///| - `(-1.0, r > 0)`: pure intrinsic ratio `h / w = r`, neither intrinsic width nor height (`viewBox`-only)
+///| - `(w > 0, -r)` (`r > 0`): intrinsic width `w`, absent height, intrinsic ratio `h / w = r` (`width + viewBox`)
+///| - `(-(h + 10.0), r > 0)`: absent width, intrinsic height `h`, intrinsic ratio `h / w = r` (`height + viewBox`)
+///| - `(nw < 0, nh < 0)`: NO intrinsic ratio; each axis is `-3.0` (absent, def 300), `-4.0` (absent, def 150), or `-(x + 10.0)` (present `x >= 0`).
+///| Only declared intrinsic axes are scaled by `density`; default 300/150 fallbacks are never scaled.
+pub fn svg_natural_for_layout(info : SvgIntrinsic, density~ : Double = 1.0) -> (Double, Double) {
+  let k = if density > 0.0 { density } else { 1.0 }
+  let w_d = match info.width { Option::Some(w) => Option::Some(w / k) Option::None => Option::None }
+  let h_d = match info.height { Option::Some(h) => Option::Some(h / k) Option::None => Option::None }
+  match (w_d, h_d, info.ratio) {
+    (Option::Some(w), Option::Some(h), _) =>
+    if w > 0.0 && h > 0.0 { (w, h) } else { (-(w + 10.0), -(h + 10.0)) }
+    (Option::Some(w), Option::None, Option::Some(r)) =>
+    if w > 0.0 && r > 0.0 { (w, -r) } else { (-10.0, -10.0) }
+    (Option::None, Option::Some(h), Option::Some(r)) =>
+    if h > 0.0 && r > 0.0 { (-(h + 10.0), r) } else { (-10.0, -10.0) }
+    (Option::None, Option::None, Option::Some(r)) => (-1.0, r)
+    (Option::Some(w), Option::None, Option::None) => (-(w + 10.0), -4.0)
+    (Option::None, Option::Some(h), Option::None) => (-3.0, -(h + 10.0))
+    (Option::None, Option::None, Option::None) => (-3.0, -4.0)
+  }
+}
+
+///| Non-negative concrete dimensions for DOM `img.naturalWidth` / `img.naturalHeight`
+///| per CSS Images 3 default sizing (fit `viewBox`-only into 300×150) + density correction.
+pub fn svg_natural_for_dom(info : SvgIntrinsic, density~ : Double = 1.0) -> (Double, Double) {
+  let k = if density > 0.0 { density } else { 1.0 }
+  let (cw, ch) = match (info.width, info.height, info.ratio) {
+    (Option::Some(w), Option::Some(h), _) => (w, h)
+    (Option::Some(w), Option::None, Option::Some(r)) =>
+    if w > 0.0 && svg_is_nonneg_fin(w * r) { (w, w * r) } else { (0.0, 0.0) }
+    (Option::None, Option::Some(h), Option::Some(r)) =>
+    if h > 0.0 && r > 0.0 && svg_is_nonneg_fin(h / r) { (h / r, h) } else { (0.0, 0.0) }
+    (Option::None, Option::None, Option::Some(r)) =>
+    if 300.0 * r <= 150.0 { (300.0, 300.0 * r) } else { (150.0 / r, 150.0) }
+    (Option::Some(w), Option::None, Option::None) => (w, 150.0)
+    (Option::None, Option::Some(h), Option::None) => (300.0, h)
+    (Option::None, Option::None, Option::None) => (300.0, 150.0)
+  }
+  if k != 1.0 && info.width.is_none() && info.height.is_none() && info.ratio.is_some() {
+    ((cw / k).floor(), (ch / k).floor())
+  } else {
+    (cw / k, ch / k)
+  }
+}
+
 ///|
 /// True iff the root `<svg ...>` start tag declares an explicit positive non-percentage `width` or `height` attribute.
 pub fn svg_has_intrinsic_size(data : Bytes) -> Bool {
@@ -3322,114 +4813,14 @@ pub fn svg_has_intrinsic_size(data : Bytes) -> Bool {
   if (data[0].to_int() & 0xFF) == 0x1F && (data[1].to_int() & 0xFF) == 0x8B {
     return true
   }
-  let limit = if n < 4096 { n } else { 4096 }
-  // Find "<svg" (ASCII case-insensitive) followed by whitespace or '>'
-  let mut i = 0
-  let mut tag_start = -1
-  while i + 4 < limit {
-    if (data[i].to_int() & 0xFF) == 0x3C {
-      let c1 = data[i + 1].to_int() & 0xFF
-      let c2 = data[i + 2].to_int() & 0xFF
-      let c3 = data[i + 3].to_int() & 0xFF
-      let c4 = data[i + 4].to_int() & 0xFF
-      if (c1 == 115 || c1 == 83) && (c2 == 118 || c2 == 86) && (c3 == 103 || c3 == 71) &&
-      (c4 == 32 || c4 == 9 || c4 == 10 || c4 == 13 || c4 == 62 || c4 == 47) {
-        tag_start = i + 4
-        break
-      }
+  match svg_intrinsic_size(data) {
+    Option::Some(info) => {
+      let has_w = match info.width { Option::Some(w) => w > 0.0 Option::None => false }
+      let has_h = match info.height { Option::Some(h) => h > 0.0 Option::None => false }
+      has_w || has_h
     }
-    i += 1
+    Option::None => false
   }
-  if tag_start < 0 {
-    return false
-  }
-  let mut j = tag_start
-  while j < limit {
-    let b = data[j].to_int() & 0xFF
-    if b == 62 {
-      break
-    }
-    if b == 32 || b == 9 || b == 10 || b == 13 || b == 47 {
-      j += 1
-      continue
-    }
-    let name_start = j
-    while j < limit {
-      let c = data[j].to_int() & 0xFF
-      if c == 61 || c == 32 || c == 9 || c == 10 || c == 13 || c == 62 || c == 47 {
-        break
-      }
-      j += 1
-    }
-    let name_end = j
-    while j < limit {
-      let c = data[j].to_int() & 0xFF
-      if c == 32 || c == 9 || c == 10 || c == 13 { j += 1 } else { break }
-    }
-    let mut val_start = -1
-    let mut val_end = -1
-    if j < limit && (data[j].to_int() & 0xFF) == 61 {
-      j += 1
-      while j < limit {
-        let c = data[j].to_int() & 0xFF
-        if c == 32 || c == 9 || c == 10 || c == 13 { j += 1 } else { break }
-      }
-      if j < limit {
-        let q = data[j].to_int() & 0xFF
-        if q == 34 || q == 39 {
-          j += 1
-          val_start = j
-          while j < limit && (data[j].to_int() & 0xFF) != q {
-            j += 1
-          }
-          val_end = j
-          if j < limit { j += 1 }
-        } else {
-          val_start = j
-          while j < limit {
-            let c = data[j].to_int() & 0xFF
-            if c == 32 || c == 9 || c == 10 || c == 13 || c == 62 { break }
-            j += 1
-          }
-          val_end = j
-        }
-      }
-    }
-    let name_len = name_end - name_start
-    let is_wh = if name_len == 5 {
-      let a0 = data[name_start].to_int() & 0xFF
-      let a1 = data[name_start + 1].to_int() & 0xFF
-      let a2 = data[name_start + 2].to_int() & 0xFF
-      let a3 = data[name_start + 3].to_int() & 0xFF
-      let a4 = data[name_start + 4].to_int() & 0xFF
-      (a0 == 119 || a0 == 87) && (a1 == 105 || a1 == 73) && (a2 == 100 || a2 == 68) && (a3 == 116 || a3 == 84) && (a4 == 104 || a4 == 72)
-    } else if name_len == 6 {
-      let a0 = data[name_start].to_int() & 0xFF
-      let a1 = data[name_start + 1].to_int() & 0xFF
-      let a2 = data[name_start + 2].to_int() & 0xFF
-      let a3 = data[name_start + 3].to_int() & 0xFF
-      let a4 = data[name_start + 4].to_int() & 0xFF
-      let a5 = data[name_start + 5].to_int() & 0xFF
-      (a0 == 104 || a0 == 72) && (a1 == 101 || a1 == 69) && (a2 == 105 || a2 == 73) && (a3 == 103 || a3 == 71) && (a4 == 104 || a4 == 72) && (a5 == 116 || a5 == 84)
-    } else {
-      false
-    }
-    if is_wh && val_start >= 0 && val_end > val_start {
-      let mut has_pct = false
-      let mut has_nz_digit = false
-      let mut k = val_start
-      while k < val_end {
-        let c = data[k].to_int() & 0xFF
-        if c == 37 { has_pct = true; break }
-        if c >= 49 && c <= 57 { has_nz_digit = true }
-        k += 1
-      }
-      if !has_pct && has_nz_digit {
-        return true
-      }
-    }
-  }
-  false
 }
 
 fn fixed_to_bytes(arr : FixedArray[Byte]) -> Bytes {
