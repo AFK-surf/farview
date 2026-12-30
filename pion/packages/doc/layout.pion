@@ -212,12 +212,13 @@ fn collect_active_sheets_walk(
   }
 }
 
-fn sheet_entries_prefix_eq(a : Array[(Int, String, String)], b : Array[(Int, String, String)], n : Int) -> Bool {
+fn sheet_entries_prefix_eq(a : Array[(Int, String, String)], b : Array[(Int, String, String)], n : Int, reset : Bool) -> Bool {
   let mut i = 0
   while i < n {
     let x = a[i]
     let y = b[i]
-    if x.0 != y.0 || x.1 != y.1 || x.2 != y.2 {
+    // The encoded base includes the scope owner. Only -1 is independent of the old DOM.
+    if x.0 != y.0 || x.1 != y.1 || (reset && !x.1.starts_with("-1\n")) || x.2 != y.2 {
       return false
     }
     i += 1
@@ -321,6 +322,80 @@ pub fn Doc::rendered_pictures(self : Doc) -> intmap::IntMap[String] {
   out
 }
 
+// The second result tells layout whether the indexed rules (including web fonts) changed.
+fn Doc::ensure_engine(self : Doc, doc : html::Node, env : css::Env, key : String) -> (css::Engine, Bool) {
+  let reset = self.doc_reset_pending
+  self.doc_reset_pending = false
+  let candidate = match self.engine {
+    Some(e) if e.resize(env) => {
+      if !reset && key == self.engine_key {
+        return (e, false)
+      }
+      Some(e)
+    }
+    _ => None
+  }
+  let src = self.source()
+  let next_sheets : Array[(Int, String, String)] = []
+  let has_imp : Array[Bool] = [false]
+  collect_active_sheets_walk(doc, env, self.base_url, src, [0], next_sheets, has_imp)
+  let prev_n = self.engine_sheets.length()
+  let next_n = next_sheets.length()
+  let length_ok = if reset { next_n == prev_n } else { next_n >= prev_n }
+  let quirks = doc.is_quirks()
+  let mut append_to : Option[css::Engine] = None
+  match candidate {
+    Some(e) if quirks == self.engine_quirks && !self.engine_has_imports && !has_imp[0] &&
+    length_ok && sheet_entries_prefix_eq(self.engine_sheets, next_sheets, prev_n, reset) => {
+      if next_n == prev_n && doc.data == self.engine_adopted &&
+      (!reset || doc.data == "" || (self.engine_adopted_base == self.base_url && !layout::has_css_scope(doc.data))) {
+        // A no-op mutation keeps matches too. After reset only the index survives.
+        if reset { e.forget_all() }
+        self.engine_key = key
+        return (e, false)
+      }
+      // Adopted rules come last, so only extend a prefix without them.
+      if !reset && self.engine_adopted == "" {
+        append_to = Some(e)
+      }
+    }
+    _ => ()
+  }
+  let (engine, start) = match append_to {
+    Some(e) => {
+      e.forget_all()
+      (e, prev_n)
+    }
+    None => {
+      let e = css::Engine::new(env)
+      e.set_quirks(quirks)
+      if quirks {
+        e.add_ua_sheet(css::quirks_css())
+      }
+      (e, 0)
+    }
+  }
+  for i in start..<next_n {
+    let (order, encoded, text) = next_sheets[i]
+    let (owner, base) = decode_sheet_base(encoded)
+    engine.set_order(order)
+    add_css(text, engine, base, 0, src, scope_owner=owner)
+  }
+  if doc.data != "" {
+    engine.set_order(adopted_base)
+    engine.add_sheet_resolve(doc.data, fn(u : String) -> String { (src.resolve)(self.base_url, u) })
+  }
+  self.engine = Some(engine)
+  self.engine_key = key
+  self.engine_sheets = next_sheets
+  self.engine_adopted = doc.data
+  self.engine_adopted_base = self.base_url
+  self.engine_quirks = quirks
+  self.engine_has_imports = has_imp[0]
+  self.reuse.drop_all()
+  (engine, true)
+}
+
 // Animation APIs live in anim.pion
 
 pub fn Doc::layout(self : Doc, w : Double, h : Double) -> Option[layout::Box] {
@@ -366,130 +441,7 @@ pub fn Doc::layout(self : Doc, w : Double, h : Double) -> Option[layout::Box] {
       None
     }
   })
-  let mut rebuilt_engine = false
-  let engine = match self.engine {
-    Some(e) => if key == self.engine_key && e.resize(env) {
-      e
-    } else if e.resize(env) && doc.is_quirks() == self.engine_quirks && !self.engine_has_imports {
-      let src = self.source()
-      let next_sheets : Array[(Int, String, String)] = []
-      let has_imp : Array[Bool] = [false]
-      let idx : Array[Int] = [0]
-      collect_active_sheets_walk(doc, env, self.base_url, src, idx, next_sheets, has_imp)
-      let prev_n = self.engine_sheets.length()
-      let next_n = next_sheets.length()
-      let same_prefix = next_n >= prev_n && sheet_entries_prefix_eq(self.engine_sheets, next_sheets, prev_n)
-      if same_prefix && next_n == prev_n && doc.data == self.engine_adopted && !has_imp[0] {
-        // Sheet gen bumped by a no-op mutation (e.g. empty/disabled/unchanged stylesheet): keep engine + reuse intact.
-        self.engine_key = key
-        e
-      } else if same_prefix && !has_imp[0] && (self.engine_adopted == "" || next_n == prev_n) && (self.engine_adopted == "" || doc.data == self.engine_adopted) {
-        // Pure append of new `<style>`/`<link>` sheets (or newly adopted CSS): append incrementally to existing Engine.
-        let mut si = prev_n
-        while si < next_n {
-          let (ord, sbase_enc, stext) = next_sheets[si]
-          let (sowner, sbase) = decode_sheet_base(sbase_enc)
-          e.set_order(ord)
-          add_css(stext, e, sbase, 0, src, scope_owner=sowner)
-          si += 1
-        }
-        if doc.data != "" && self.engine_adopted == "" {
-          e.set_order(adopted_base)
-          e.add_sheet_resolve(doc.data, fn(u : String) -> String { (src.resolve)(self.base_url, u) })
-        }
-        e.forget_all()
-        self.reuse.drop_all()
-        self.engine_sheets = next_sheets
-        self.engine_adopted = doc.data
-        self.engine_key = key
-        rebuilt_engine = true
-        e
-      } else {
-        rebuilt_engine = true
-        let ne = css::Engine::new(env)
-        ne.set_quirks(doc.is_quirks())
-        if doc.is_quirks() {
-          ne.add_ua_sheet(css::quirks_css())
-        }
-        for sh in next_sheets {
-          let (sowner, sbase) = decode_sheet_base(sh.1)
-          ne.set_order(sh.0)
-          add_css(sh.2, ne, sbase, 0, src, scope_owner=sowner)
-        }
-        if doc.data != "" {
-          ne.set_order(adopted_base)
-          ne.add_sheet_resolve(doc.data, fn(u : String) -> String { (src.resolve)(self.base_url, u) })
-        }
-        self.engine = Some(ne)
-        self.engine_key = key
-        self.engine_sheets = next_sheets
-        self.engine_adopted = doc.data
-        self.engine_quirks = doc.is_quirks()
-        self.engine_has_imports = has_imp[0]
-        self.reuse.drop_all()
-        ne
-      }
-    } else {
-      rebuilt_engine = true
-      let src = self.source()
-      let next_sheets : Array[(Int, String, String)] = []
-      let has_imp : Array[Bool] = [false]
-      let idx : Array[Int] = [0]
-      collect_active_sheets_walk(doc, env, self.base_url, src, idx, next_sheets, has_imp)
-      let ne = css::Engine::new(env)
-      ne.set_quirks(doc.is_quirks())
-      if doc.is_quirks() {
-        ne.add_ua_sheet(css::quirks_css())
-      }
-      for sh in next_sheets {
-        let (sowner, sbase) = decode_sheet_base(sh.1)
-        ne.set_order(sh.0)
-        add_css(sh.2, ne, sbase, 0, src, scope_owner=sowner)
-      }
-      if doc.data != "" {
-        ne.set_order(adopted_base)
-        ne.add_sheet_resolve(doc.data, fn(u : String) -> String { (src.resolve)(self.base_url, u) })
-      }
-      self.engine = Some(ne)
-      self.engine_key = key
-      self.engine_sheets = next_sheets
-      self.engine_adopted = doc.data
-      self.engine_quirks = doc.is_quirks()
-      self.engine_has_imports = has_imp[0]
-      self.reuse.drop_all()
-      ne
-    }
-    None => {
-      rebuilt_engine = true
-      let src = self.source()
-      let next_sheets : Array[(Int, String, String)] = []
-      let has_imp : Array[Bool] = [false]
-      let idx : Array[Int] = [0]
-      collect_active_sheets_walk(doc, env, self.base_url, src, idx, next_sheets, has_imp)
-      let ne = css::Engine::new(env)
-      ne.set_quirks(doc.is_quirks())
-      if doc.is_quirks() {
-        ne.add_ua_sheet(css::quirks_css())
-      }
-      for sh in next_sheets {
-        let (sowner, sbase) = decode_sheet_base(sh.1)
-        ne.set_order(sh.0)
-        add_css(sh.2, ne, sbase, 0, src, scope_owner=sowner)
-      }
-      if doc.data != "" {
-        ne.set_order(adopted_base)
-        ne.add_sheet_resolve(doc.data, fn(u : String) -> String { (src.resolve)(self.base_url, u) })
-      }
-      self.engine = Some(ne)
-      self.engine_key = key
-      self.engine_sheets = next_sheets
-      self.engine_adopted = doc.data
-      self.engine_quirks = doc.is_quirks()
-      self.engine_has_imports = has_imp[0]
-      self.reuse.drop_all()
-      ne
-    }
-  }
+  let (engine, rebuilt_engine) = self.ensure_engine(doc, env, key)
   if self.lang_dirty {
     self.cached_lang = lang_of(doc)
     self.lang_dirty = false
