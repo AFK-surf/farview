@@ -2979,17 +2979,17 @@
   class HTMLIFrameElement extends HTMLElement {
     // the document the frame shows, the host's (drawn in the frame); a frame of another origin has none to give
     get contentDocument() {
-      // a frame with a global of its own (a document of this origin, its scripts run): that global's document, its
-      // nodes the objects its scripts hold (a framework's value trackers, its listeners), as a browser's frame is one
-      // document whoever reaches it
-      // (a frame showing nothing but its initial about:blank, no src nor srcdoc, keeps the document handed out)
-      if (this.isConnected && !(this._d && this.getAttribute("src") === null && this.getAttribute("srcdoc") === null)) { const ci = +call(72, this._id); if (ci >= 0) { const g = sameOriginGlobal(ci); if (g) { try { const d = g.document; if (d) return d; } catch (e) {} } } }
+      // An inaccessible frame never falls back to a cached or synthetic document.
+      if (this.isConnected) {
+        const ci = +call(72, this._id); if (ci === -3) return null;
+        if (ci >= 0) { const g = sameOriginGlobal(ci); if (!g) return null; if (!this._d || this.hasAttribute("src") || this.hasAttribute("srcdoc")) return g.document; }
+      }
       if (!this._d) {
         const src = this.getAttribute("src"), sd = this.getAttribute("srcdoc"); const u = src ? new URL(src, location.href).href : "";
         const sameScheme = !u || u.startsWith("about:") || u.startsWith("javascript:");
         if (blobs.has(u)) this._d = wrap(+call(OP.NEWDOC, 3, 0, blobs.get(u)));
         else if (sd === null && !sameScheme && new URL(u).origin !== location.origin) return null;
-        else { const id = this.isConnected ? +call(OP.FRAMEDOC, this._id) : 0; if (id) this._d = wrap(id); else if (sd === null && !sameScheme && new URL(u).origin !== location.origin) return null; else this._d = wrap(+call(OP.NEWDOC, sd !== null ? 3 : (!sameScheme ? 2 : 0), 0, sd !== null ? sd : (!sameScheme ? u : ""))); }
+        else { const id = this.isConnected ? +call(OP.FRAMEDOC, this._id) : 0; if (id < 0) return null; if (id) this._d = wrap(id); else this._d = wrap(+call(OP.NEWDOC, sd !== null ? 3 : (!sameScheme ? 2 : 0), 0, sd !== null ? sd : (!sameScheme ? u : ""))); }
         Object.defineProperty(this._d, "_frame", { value: this, configurable: true });
       }
       return this._d;
@@ -2998,11 +2998,11 @@
     get srcdoc() { return this.getAttribute("srcdoc") || ""; } set srcdoc(v) { this.setAttribute("srcdoc", v); }
     // a new address: the frame's document made again from it, then its load event
     set src(v) { this.setAttribute("src", v); this._d = null; this._w = null; setTimeout(() => frameLoad(this), 0); }
-    get contentWindow() { if (!this.isConnected) return null; { const ci = +call(72, this._id); if (ci >= 0) return windowOf(ci); }
+    get contentWindow() { if (!this.isConnected) return null; const ci = +call(72, this._id); if (ci >= 0) return windowOf(ci);
       // a frame of another origin not loaded yet (it is fetched between tasks): the window it will be, which keeps
       // what is posted to it until its scripts have run
-      { const src = this.getAttribute("src"), u = src ? new URL(src, location.href).href : ""; if (this.getAttribute("srcdoc") === null && u && !u.startsWith("about:") && !u.startsWith("javascript:") && !blobs.has(u) && new URL(u).origin !== location.origin) { if (!this._pw) this._pw = remoteWindow(-1); return this._pw; } }
-      if (!this._w) { const d = this.contentDocument; this._w = Object.create(global); Object.defineProperty(this._w, "document", { value: d }); Object.defineProperty(this._w, "_l", { value: new Map(), enumerable: false, writable: true, configurable: true }); for (const [k, v] of [["parent", global], ["top", global], ["frameElement", this]]) Object.defineProperty(this._w, k, { value: v, configurable: true, writable: true });
+      { const src = this.getAttribute("src"), u = src ? new URL(src, location.href).href : ""; if (ci === -3 || (this.getAttribute("srcdoc") === null && u && !u.startsWith("about:") && !u.startsWith("javascript:") && !blobs.has(u) && new URL(u).origin !== location.origin)) { if (!this._pw) this._pw = remoteWindow(-1); return this._pw; } }
+      if (!this._w) { const d = this.contentDocument; this._w = Object.create(global); Object.defineProperty(this._w, "document", { value: d }); Object.defineProperty(this._w, "_l", { value: new Map(), enumerable: false, writable: true, configurable: true }); for (const [k, v] of [["parent", global], ["top", global.top], ["opener", null], ["close", () => {}], ["frameElement", this]]) Object.defineProperty(this._w, k, { value: v, configurable: true, writable: true });
         // its own frames are its document's, not the page's (a script walking every window's frames must reach an end)
         const w = this._w, kids = () => (d ? [...d.querySelectorAll("iframe")] : []);
         for (const k of ["frames", "self", "window"]) Object.defineProperty(w, k, { value: w, configurable: true, writable: true });
@@ -7681,18 +7681,18 @@
   const rootSameOriginGlobal = () => {
     try {
       const g = typeof __fvGlobalOf === "function" ? __fvGlobalOf(0) : null;
-      if (g && g !== global && g.location && g.location.origin === location.origin && location.origin !== "null") return g;
+      if (g && g !== global && g.location && _pageOrigin !== "null") return g;
     } catch (e) {}
     return null;
   };
   let _bcChannels = null, _bcSelfId = null, _bcReady = false;
-  // The registry is shared by same-origin globals. A worker owns only its
-  // own subscriptions, including those with the same name as a page's.
-  let workerChannels = null;
+  // Same-tab delivery uses the shared registry. IPC enters each matching
+  // realm separately, so only dispatch to the subscriptions it owns.
+  let realmChannels = null;
   const closeChannel = ch => {
     if (ch._closed) return;
     ch._closed = true;
-    if (workerChannels) workerChannels.delete(ch);
+    if (realmChannels && realmChannels.delete(ch) && !realmChannels.size) raw(118, 0, 0, "__bc_unsub", "");
     const set = _bcChannels.get(ch.name);
     if (set) { set.delete(ch); if (!set.size) _bcChannels.delete(ch.name); }
   };
@@ -7719,7 +7719,7 @@
         this._ME = MessageEvent;
         this._timer = setTimeout;
         if (_fvWorkerClosing) return;
-        if (_fvIsWorker) (workerChannels || (workerChannels = new Set())).add(this);
+        (realmChannels || (realmChannels = new _NativeSet())).add(this);
         let set = _bcChannels.get(this.name);
         if (!set) { set = new Set(); _bcChannels.set(this.name, set); }
         set.add(this);
@@ -7730,7 +7730,7 @@
         if (_fvWorkerClosing) return;
         if (this._closed) throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
         const cloned = typeof structuredClone === "function" ? structuredClone(data) : data;
-        const origin = location.origin;
+        const origin = _pageOrigin;
         const set = _bcChannels.get(this.name);
         if (set) {
           for (const ch of [...set]) {
@@ -10423,7 +10423,7 @@
   // window.location: assigning to it navigates, as setting its href does
   let theLocation = null;
   Object.defineProperty(global, "location", { configurable: true, enumerable: true, get() { return theLocation; }, set(v) { theLocation.href = v; } });
-  Object.defineProperty(global, "origin", { configurable: true, enumerable: true, get() { return theLocation ? theLocation.origin : "null"; } });
+  Object.defineProperty(global, "origin", { configurable: true, enumerable: true, get() { return _pageOrigin; } });
   const _strEndsWith = _callBind(String.prototype.endsWith);
   let secureWindow = false;
   const secureLocation = loc => {
@@ -11044,10 +11044,10 @@
     return _strSlice(reply, end + 1);
   };
 
-  global.__setUrl = u => {
+  global.__setUrl = (u, origin) => {
     const p = _parseUrl(u);
     _pageHref = p ? p.href : "about:blank";
-    _pageOrigin = p ? p.origin : "null";
+    _pageOrigin = origin === undefined ? (p ? p.origin : "null") : origin;
     theLocation = new Location(u);
     secureWindow = secureLocation(theLocation);
     exposeCookieStore(secureWindow && !_fvIsWorker);
@@ -12361,7 +12361,7 @@
   const windowProxies = new Map();
   // a window of another origin (its context; -1 for one not loaded yet, whose messages wait for it)
   const remoteWindow = ctx => {
-    const w = { _ctx: ctx, _q: [], postMessage(data, origin, transfer) { let json; try { json = JSON.stringify(data === undefined ? null : data); } catch (e) { throw new DOMException("could not be cloned", "DataCloneError"); } const ports = transferPorts(transfer !== undefined ? transfer : origin && typeof origin === "object" ? origin.transfer : undefined); if (ports.length) json = "\u0002" + __fvHand(ports) + "\u0002" + json; if (w._ctx < 0) w._q.push(json); else call(OPF.POST, w._ctx, -1, json); }, closed: false, get location() { return { href: "", reload() {}, replace() {}, assign() {} }; }, focus() {}, blur() {}, close() {} };
+    const w = { _ctx: ctx, _q: [], opener: null, postMessage(data, origin, transfer) { let json; try { json = JSON.stringify(data === undefined ? null : data); } catch (e) { throw new DOMException("could not be cloned", "DataCloneError"); } const ports = transferPorts(transfer !== undefined ? transfer : origin && typeof origin === "object" ? origin.transfer : undefined); if (ports.length) json = "\u0002" + __fvHand(ports) + "\u0002" + json; if (w._ctx < 0) w._q.push(json); else call(OPF.POST, w._ctx, -1, json); }, closed: false, get location() { return { href: "", reload() {}, replace() {}, assign() {} }; }, focus() {}, blur() {}, close() {} };
     return w;
   };
   const sameOriginGlobal = ctx => { try { const g = __fvGlobalOf(ctx); if (g && g.document) return g; } catch (e) {} return null; };
@@ -12375,7 +12375,7 @@
     // (a frame's window is named as its iframe is: pages hand a frame what it needs that way)
     global.name = name || "";
     const p = windowOf(pctx);
-    for (const k of ["parent", "top"]) Object.defineProperty(global, k, { value: p, configurable: true, writable: true });
+    for (const [k, value] of [["parent", p], ["top", windowOf(0)], ["opener", null]]) Object.defineProperty(global, k, { value, configurable: true, writable: true });
     let fe = null; try { if (p.__wrapId) fe = p.__wrapId(iframeId); } catch (e) {}
     Object.defineProperty(global, "frameElement", { value: fe, configurable: true, writable: true });
   };
@@ -12416,7 +12416,7 @@
       if (_fvWorkerClosing) return;
       _fvWorkerClosing = true;
       timers.clear();
-      if (workerChannels) for (const ch of workerChannels) closeChannel(ch);
+      if (realmChannels) for (const ch of realmChannels) closeChannel(ch);
       // The current callback can still post ordinary replies. Enqueue the
       // host's terminal notification after them, before any further task.
       enqueueMicrotask(() => call(99, own, 1));
@@ -15282,14 +15282,14 @@
     if (m.kind === "close") { if (global !== global.top) return "0"; fvWin.closeAsked = true; return "1"; }
     if (m.kind === "nav") { if (global !== global.top) return "0"; if (typeof m.url === "string" && m.url !== "") global.__navigate = m.url; return "1"; }
     if (m.kind === "bc") {
-      if (_toString(m.origin || "") !== location.origin) return "0";
-      if (!_bcChannels) return "0";
+      if (_toString(m.origin || "") !== _pageOrigin) return "0";
+      if (!_bcChannels || !realmChannels) return "0";
       if (from !== "" && from === _bcSelfId) return "0";
       const set = _mapGet(_bcChannels, _toString(m.name || ""));
       if (!set || set.size === 0) return "0";
       const val = fvDec(m.data);
       for (const ch of [...set]) {
-        if (!ch._closed) {
+        if (_setHas(realmChannels, ch) && !ch._closed) {
           const payload = typeof structuredClone === "function" ? structuredClone(val) : val;
           setTimeout(() => { if (!ch._closed) ch.dispatchEvent(new MessageEvent("message", { data: payload, origin: _toString(m.origin || "") })); }, 0);
         }

@@ -6,6 +6,7 @@ import "js"
 import "intmap"
 import "strs"
 import "fvjson"
+import "url"
 
 // The documents iframes show: loaded with the page or when a script puts one in (a srcdoc, about:blank, any address),
 // laid out in their boxes and drawn there, their scripts run in a global of their own (a browsing context), which
@@ -14,6 +15,10 @@ import "fvjson"
 ///|
 struct Frame {
   inst_id : Int
+  parent : Int
+  // The sandboxed origin flag belongs to this navigation, even if the
+  // embedding element later drops or relaxes its sandbox attribute.
+  sandboxed : Bool
   el : html::Node
   // what the iframe said to show when it was opened (its src, its srcdoc): saying another opens it anew
   said : String
@@ -118,15 +123,40 @@ fn release_handed_in(data : String) -> Unit {
   }
 }
 
+fn frame_source(el : html::Node) -> String {
+  match el.attr("srcdoc") {
+    Some(text) => "srcdoc:" + text
+    None => "src:" + el.attr("src").unwrap_or("")
+  }
+}
+
+fn sandboxed_origin(el : html::Node, parent : Int) -> Bool {
+  if parent != 0 {
+    guard intmap::get(browsing, parent) is Some(b) else { return true }
+    if b.sandboxed { return true }
+  }
+  match el.attr("sandbox") {
+    Some(tokens) => !has_class_token(strs::to_ascii_lower(tokens), "allow-same-origin")
+    None => false
+  }
+}
+
+fn frame_blank(src : String) -> Bool {
+  let lower = strs::to_ascii_lower(src)
+  lower == "" || lower == "about:blank" || lower.starts_with("about:blank#") || lower.starts_with("about:blank?")
+}
+
 ///|
 /// The frame an iframe shows, made when first asked for (the page's load, its layout, a script's contentDocument).
 /// One whose document must be downloaded is, unless `now` (a script waits for it), only put in `to_fetch`: it is
 /// fetched between the page's tasks, so neither the first frame nor a layout waits on a frame's server.
 fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
-  let said = el.attr("srcdoc").unwrap_or("") + soh_str() + el.attr("src").unwrap_or("")
+  let parent = context_of(el, fallback=-1)
+  if parent < 0 { return None }
+  let said = frame_source(el)
   for i, f in frames {
     if ((f.el).uid == (el).uid) {
-      if f.said == said {
+      if f.parent == parent && f.said == said {
         return Some(f)
       }
       let removed = arr_remove_at(frames, i)
@@ -134,6 +164,7 @@ fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
       break
     }
   }
+  let initiator = context_url(parent)
   let (doc, url) = match (el.attr("srcdoc"), el.attr("src")) {
     (Some(s), _) => (html::parse(s), "about:srcdoc")
     // a data: URL's document, of an origin of its own (an opaque one: its scripts are another origin's)
@@ -149,18 +180,18 @@ fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
     }
     (None, Some(src)) if strs::to_ascii_lower(src.trim()).starts_with("chrome-extension://") => {
       let u = src.trim()
-      match extension_resolve_url(u, st.url, cur_world_ext_id()) {
+      match extension_resolve_url(u, initiator, cur_world_ext_id()) {
         Some((raw, _)) => (html::parse(utf8_decode_lossy(raw)), u)
         None => return None
       }
     }
-    (None, Some(src)) if src.trim() != "" && src.trim() != "about:blank" => {
-      let mut u = fetch::resolve(st.url, src.trim())
+    (None, Some(src)) if !frame_blank(src.trim()) => {
+      let mut u = fetch::resolve(context_base_url(parent), src.trim())
       if origin_of(u) == "" {
         return None
       }
       if ext_order.length() > 0 && fc_is_http_url(u) {
-        match extension_dnr_check(u, st.url, "sub_frame") {
+        match extension_dnr_check(u, initiator, "sub_frame") {
           extensions::DnrDecision::Blocked(_) => return None
           extensions::DnrDecision::Redirected(_, target) => {
             if target != "" {
@@ -171,7 +202,7 @@ fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
         }
       }
       if strs::to_ascii_lower(u).starts_with("chrome-extension://") {
-        match extension_resolve_url(u, st.url, cur_world_ext_id()) {
+        match extension_resolve_url(u, initiator, cur_world_ext_id()) {
           Some((raw, _)) => (html::parse(utf8_decode_lossy(raw)), u)
           None => return None
         }
@@ -192,7 +223,7 @@ fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
           fetch::request(
             "GET",
             u,
-            frame_request_headers(),
+            frame_request_headers(parent),
             Bytes::new(0),
             true,
           )
@@ -215,6 +246,8 @@ fn open_frame(el : html::Node, now~ : Bool = false) -> Option[Frame] {
   }
   let f = Frame::{
     inst_id: alloc_frame_inst(),
+    parent,
+    sandboxed: sandboxed_origin(el, parent),
     el: el,
     said: said,
     doc: doc,
@@ -274,7 +307,7 @@ fn layout_one_frame(root : layout::Box, f : Frame) -> Option[layout::Box] {
   if !f.dirty && f.root is Some(fr) && f.size.0 == w && f.size.1 == h {
     return Some(fr)
   }
-  let base = if f.url.starts_with("about:") { st.url } else { f.url }
+  let base = frame_base_url(f)
   // its pictures, as the page's own (a blob: one the page made for it, as Proton's message pictures, included)
   if f.images_dirty {
     load_images_of(f.doc, base=base)
@@ -468,7 +501,11 @@ let frame_roots : Ref[intmap::IntMap[layout::Box]] = Ref::{ v: intmap::IntMap::n
 /// A browsing context's own: its document and address (0 is the page's).
 struct Browsing {
   doc : html::Node
+  // Keep the base for resolving relative URLs separate from the origin
+  // assigned at commit. An opaque HTTP document still has a usable base.
   url : String
+  origin : String
+  sandboxed : Bool
   // the iframe it is shown in (none for the page's)
   el : Option[html::Node]
   // true once run_prelude() (and __becomeWorker for workers) has finished initializing the V8 context
@@ -494,57 +531,126 @@ let to_fetch : Array[html::Node] = []
 ///|
 /// The document scripts running now see as theirs.
 fn cur_doc() -> html::Node {
+  if cur_ctx.v == 0 {
+    return st.doc
+  }
   match intmap::get(browsing, cur_ctx.v) {
     Some(b) => b.doc
-    None => st.doc
+    None => html::Node::new(html::Kind::Document)
   }
 }
 
-///|
-/// The address of the document scripts running now see as theirs.
+///| Assign a V8 token from the committed document, independent of the
+///| script-visible location or a JS-supplied origin.
+fn document_origin(address : String, ctx : Int) -> String {
+  if url::parse_url(address) is Some(u) {
+    if u.scheme == "chrome-extension" && url::url_host(u) != "" {
+      return "chrome-extension://" + strs::to_ascii_lower(url::url_host(u))
+    }
+    let origin = url::url_origin(u)
+    if origin != "" && origin != "null" { return origin }
+  }
+  "opaque:\{ctx}"
+}
+
+fn context_origin(ctx : Int) -> String {
+  if ctx == 0 { return document_origin(st.url, 0) }
+  match intmap::get(browsing, ctx) {
+    Some(b) => b.origin
+    None => "opaque:\{ctx}"
+  }
+}
+
+fn serialized_origin(ctx : Int) -> String {
+  let origin = context_origin(ctx)
+  if origin.starts_with("opaque:") { "null" } else { origin }
+}
+
+fn context_base_url(ctx : Int) -> String {
+  if ctx == 0 { return st.url }
+  match intmap::get(browsing, ctx) {
+    Some(b) => b.url
+    None => ""
+  }
+}
+
+fn frame_base_url(f : Frame) -> String {
+  if f.url.starts_with("about:") { context_base_url(f.parent) } else { f.url }
+}
+
+fn frame_origin(f : Frame) -> String {
+  if f.sandboxed {
+    "opaque:\{f.ctx}"
+  } else if f.url.starts_with("about:") {
+    context_origin(f.parent)
+  } else {
+    document_origin(f.url, f.ctx)
+  }
+}
+
+///| Source for cookies, permissions and script requests. Unknown or
+///| detached callers must never inherit the top-level document's authority.
+fn context_url(ctx : Int) -> String {
+  if ctx == 0 { return st.url }
+  match intmap::get(browsing, ctx) {
+    Some(b) => if b.origin.starts_with("opaque:") { b.origin } else { b.url }
+    None => "opaque:\{ctx}"
+  }
+}
+
 fn cur_url() -> String {
   context_url(cur_ctx.v)
 }
 
-fn context_url(ctx : Int) -> String {
-  match intmap::get(browsing, ctx) {
-    Some(b) => if b.url.starts_with("about:") { st.url } else { b.url }
-    None => st.url
+///| A main-world callback cannot inherit the invoking extension's identity.
+fn enter_main(i : Int) -> (Int, Int, String, String) {
+  let saved = (cur_ctx.v, cur_world_ctx.v, cur_world_key.v, cur_world_ext.v)
+  cur_ctx.v = i
+  cur_world_ctx.v = -1
+  cur_world_key.v = ""
+  cur_world_ext.v = ""
+  saved
+}
+
+fn restore_realm(saved : (Int, Int, String, String)) -> Unit {
+  cur_ctx.v = saved.0
+  cur_world_ctx.v = saved.1
+  cur_world_key.v = saved.2
+  cur_world_ext.v = saved.3
+}
+
+///| V8 has already selected this context. Nesting is possible during both
+///| argument conversion and a host operation that calls back into script.
+let callback_realms : Array[(Int, Int, String, String)] = []
+
+extern "C" fn pion_page_context_cb(i : Int) -> Unit {
+  if i >= 0 {
+    callback_realms.push(enter_main(i))
+  } else if callback_realms.pop() is Some(saved) {
+    restore_realm(saved)
   }
 }
 
-///|
-/// Runs `f` with scripts in main-world context `i`, back in the one before after.
-/// Clears any active extension-world identity so main-world callbacks never inherit extension privileges.
 fn in_context(i : Int, f : () -> Unit) -> Unit {
   if i != 0 && !browsing.contains(i) {
     return
   }
-  let prev = cur_ctx.v
-  let prev_wctx = cur_world_ctx.v
-  let prev_wk = cur_world_key.v
-  let prev_we = cur_world_ext.v
-  cur_world_ctx.v = -1
-  cur_world_key.v = ""
-  cur_world_ext.v = ""
-  if i != prev {
-    cur_ctx.v = i
+  let saved = enter_main(i)
+  if i != saved.0 {
     unsafe { js::use_context(i) }
   }
   f()
-  if i != prev {
-    cur_ctx.v = prev
-    unsafe { js::use_context(prev) }
+  if i != saved.0 {
+    unsafe { js::use_context(saved.0) }
   }
-  cur_world_ctx.v = prev_wctx
-  cur_world_key.v = prev_wk
-  cur_world_ext.v = prev_we
+  restore_realm(saved)
 }
 
 ///|
 /// The browsing context a node belongs to: the one whose document it is in (the page's otherwise).
-fn context_of(n : html::Node) -> Int {
+fn context_of(n : html::Node, fallback~ : Int = 0) -> Int {
   let root = tree_root(n)
+  if root.uid == st.doc.uid { return 0 }
   let bks = browsing.keys()
   for i in bks {
     match intmap::get(browsing, i) {
@@ -552,14 +658,14 @@ fn context_of(n : html::Node) -> Int {
       _ => ()
     }
   }
-  0
+  fallback
 }
 
 ///|
 /// A frame's scripts started: its global made, its document's scripts run, then its load, and its iframe's load in
 /// the parent.
 fn start_frame(f : Frame) -> Unit {
-  if f.ctx >= 0 {
+  if f.ctx >= 0 || context_of(f.el, fallback=-1) != f.parent {
     return
   }
   // An external frame may finish loading after the main document was
@@ -567,16 +673,10 @@ fn start_frame(f : Frame) -> Unit {
   if st.pending_root is Some(_) { ensure_layout() }
   let i = unsafe { js::add_context() }
   f.ctx = i
-  // (a data: document's origin is its own, which no other frame shares)
-  let own = if f.url.starts_with("about:") {
-    origin_of(st.url)
-  } else if f.url.starts_with("data:") {
-    "opaque:\{i}"
-  } else {
-    origin_of(f.url)
-  }
+  let own = frame_origin(f)
+  let base = frame_base_url(f)
   js::set_origin(i, own)
-  browsing.set(i, { doc: f.doc, url: f.url, el: Some(f.el), booted: false })
+  browsing.set(i, { doc: f.doc, url: base, origin: own, sandboxed: f.sandboxed, el: Some(f.el), booted: false })
   started_at.set(i, layouts.v)
   let (w, h) = match st.root {
     Some(root) =>
@@ -597,12 +697,12 @@ fn start_frame(f : Frame) -> Unit {
       Some(b) => b.booted = true
       None => ()
     }
-    if new_tabs.v {
-      tell_window_ids()
-    }
     run(
-      hk() + ".__setUrl(" + fvjson::quote(cur_url()) + "); " + hk() + ".__setReferrer(" + fvjson::quote(st.url) + "); " + hk() + ".__fvSetDpr(\{css::media_dpr()}); " + hk() + ".__fvTabWidth(\{st.w}); innerWidth=\{w}; innerHeight=\{h}; __readyState='loading'; __frameOf(0, \{i}, \{id_of(f.el)}, " +
-      fvjson::quote(origin_of(st.url)) + ", " + fvjson::quote(f.el.attr("name").unwrap_or("")) + ")",
+      hk() + ".__setUrl(" + fvjson::quote(base) + ", " + fvjson::quote(serialized_origin(i)) + "); " +
+      hk() + ".__setReferrer(" + fvjson::quote(context_base_url(f.parent)) + "); " +
+      hk() + ".__fvSetDpr(\{css::media_dpr()}); " + hk() + ".__fvTabWidth(\{st.w}); innerWidth=\{w}; innerHeight=\{h}; " +
+      "__readyState='loading'; __frameOf(\{f.parent}, \{i}, \{id_of(f.el)}, " +
+      fvjson::quote(serialized_origin(f.parent)) + ", " + fvjson::quote(f.el.attr("name").unwrap_or("")) + ")",
     )
     if strs::to_ascii_lower(cur_url()).starts_with("chrome-extension://") {
       inject_extension_page_api(i, cur_url())
@@ -612,13 +712,13 @@ fn start_frame(f : Frame) -> Unit {
     let script_urls : Array[String] = []
     for sc in scripts {
       match sc.attr("src") {
-        Some(src) if src != "" => script_urls.push(fetch::resolve(cur_url(), src))
+        Some(src) if src != "" => script_urls.push(fetch::resolve(base, src))
         _ => ()
       }
     }
     fc_prefetch(script_urls, resource_type="script")
     inject_extension_scripts_for_ctx(i, cur_url(), "document_start", is_subframe=true)
-    run_document_scripts(scripts, cur_url())
+    run_document_scripts(scripts, base)
     run(
       "__readyState='interactive'; document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true})); __readyState='complete'; window.dispatchEvent(new Event('load'))",
     )
@@ -627,6 +727,7 @@ fn start_frame(f : Frame) -> Unit {
     extension_notify_nav("onCompleted", i, cur_url())
   })
   if failed.v {
+    bc_subscriptions.erase(i)
     ignore(browsing.delete(i))
     ignore(started_at.delete(i))
     f.ctx = -1
@@ -638,7 +739,7 @@ fn start_frame(f : Frame) -> Unit {
   if env_has("FV_DEBUG_FRAMES") {
     st.errors.push("frame \{i} started: \{f.url}")
   }
-  run("__frameLoaded(\{id_of(f.el)})")
+  in_context(f.parent, fn() { run("__frameLoaded(\{id_of(f.el)})") })
 }
 
 ///|
@@ -649,7 +750,7 @@ fn frame_script_urls(f : Frame) -> Array[String] {
   while walk.pop() is Some(n) {
     if n.kind == html::Kind::Element && n.tag == "script" {
       match n.attr("src") {
-        Some(src) if src.trim() != "" => urls.push(fetch::resolve(f.url, src.trim()))
+        Some(src) if src.trim() != "" => urls.push(fetch::resolve(frame_base_url(f), src.trim()))
         _ => ()
       }
     }
@@ -663,8 +764,8 @@ fn frame_script_urls(f : Frame) -> Array[String] {
 ///|
 /// How a browser asks for a frame's document: from the page, for a frame (a captcha's server answers nothing useful
 /// otherwise).
-fn frame_request_headers() -> String {
-  "Referer: " + st.url +
+fn frame_request_headers(parent : Int) -> String {
+  "Referer: " + context_base_url(parent) +
   "\nSec-Fetch-Dest: iframe\nSec-Fetch-Mode: navigate\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\n"
 }
 
@@ -683,15 +784,17 @@ fn start_frames() -> Unit {
       if !in_any_document(el) {
         continue
       }
+      let parent = context_of(el, fallback=-1)
+      if parent < 0 { continue }
       let u = match el.attr("srcdoc") {
         Some(_) => ""
         None => match el.attr("src") {
           Some(src) => {
             let trimmed = src.trim()
-            if trimmed == "" || strs::to_ascii_lower(trimmed) == "about:blank" {
+            if frame_blank(trimmed) {
               ""
             } else {
-              fetch::resolve(doc_base_url(st.doc, st.url), trimmed)
+              fetch::resolve(doc_base_url(tree_root(el), context_base_url(parent)), trimmed)
             }
           }
           None => ""
@@ -700,7 +803,7 @@ fn start_frames() -> Unit {
       let lazy = strs::to_ascii_lower(el.attr("loading").unwrap_or("")) == "lazy"
       if !lazy && (u.starts_with("http://") || u.starts_with("https://")) && !fc_has_fetched(u) {
         if !fc_waiting_for(u) {
-          fc_fetch_ahead_with([(u, frame_request_headers())], resource_type="sub_frame")
+          fc_fetch_ahead_with([(u, frame_request_headers(parent))], resource_type="sub_frame")
         }
         if fc_waiting_for(u) {
           later.push(el)
@@ -880,10 +983,7 @@ fn make_worker(
   if creator > 0 && !browsing.contains(creator) {
     return -1
   }
-  let orig = match intmap::get(browsing, creator) {
-    Some(b) => origin_of(if b.url.starts_with("about:") { st.url } else { b.url })
-    None => origin_of(cur_url())
-  }
+  let orig = context_origin(creator)
   if is_shared {
     let key = orig + "\u{0}" + url + "\u{0}" + name
     for entry in shared_workers {
@@ -894,7 +994,7 @@ fn make_worker(
     }
     let i = unsafe { js::add_context() }
     js::set_origin(i, orig)
-    browsing.set(i, { doc: html::parse(""), url, el: None, booted: false })
+    browsing.set(i, { doc: html::parse(""), url, origin: orig, sandboxed: false, el: None, booted: false })
     shared_workers.push((key, i))
     worker_creators.set(i, [creator])
     workers_to_start.push((i, url, creator, code, is_classic, true, name))
@@ -902,7 +1002,7 @@ fn make_worker(
   }
   let i = unsafe { js::add_context() }
   js::set_origin(i, orig)
-  browsing.set(i, { doc: html::parse(""), url, el: None, booted: false })
+  browsing.set(i, { doc: html::parse(""), url, origin: orig, sandboxed: false, el: None, booted: false })
   worker_creators.set(i, [creator])
   workers_to_start.push((i, url, creator, code, is_classic, false, ""))
   i
@@ -925,7 +1025,7 @@ fn start_worker(w : (Int, String, Int, String, Bool, Bool, String)) -> Unit {
       let sh_flag = if is_shared { "true" } else { "false" }
       let r = js::run(
         hk() + ".__setUrl(" +
-        fvjson::quote(url) +
+        fvjson::quote(url) + ", " + fvjson::quote(serialized_origin(i)) +
         "); __becomeWorker(\{parent}, " +
         fvjson::quote(url) +
         ", \{i}, " +
@@ -996,6 +1096,7 @@ fn close_worker_self(i : Int) -> Unit {
     }
   }
   if i > 0 && intmap::get(browsing, i) is Some(b) && b.el is None {
+    bc_subscriptions.erase(i)
     ignore(browsing.delete(i))
     ignore(throttled.delete(i))
     ignore(started_at.delete(i))
@@ -1048,6 +1149,7 @@ fn end_worker_one(i : Int) -> Unit {
     }
   }
   if i > 0 && intmap::get(browsing, i) is Some(b) && b.el is None {
+    bc_subscriptions.erase(i)
     ignore(browsing.delete(i))
     ignore(throttled.delete(i))
     ignore(started_at.delete(i))
@@ -1284,12 +1386,14 @@ fn in_context_of(n : html::Node, f : () -> Hit) -> Hit {
 /// A frame navigated by its page (a form sent into it, a link in it followed): the answer to the request becomes its
 /// document, at the answer's address, and its scripts start between the page's tasks (then its load).
 fn navigate_frame(el : html::Node, method : String, url : String, ctype : String, body : Bytes) -> Unit {
+  let parent = context_of(el, fallback=-1)
+  if parent < 0 { return }
   let mut req_url = url
-  let mut headers = "Referer: " + st.url + "\nSec-Fetch-Dest: iframe\nSec-Fetch-Mode: navigate\n" +
+  let mut headers = "Referer: " + context_base_url(parent) + "\nSec-Fetch-Dest: iframe\nSec-Fetch-Mode: navigate\n" +
   (if ctype != "" { "Content-Type: " + ctype + "\n" } else { "" })
   let mut dnr_blocked = false
   if (req_url.starts_with("http://") || req_url.starts_with("https://")) && ext_order.length() > 0 {
-    match extension_dnr_check(req_url, st.url, "sub_frame") {
+    match extension_dnr_check(req_url, context_url(parent), "sub_frame") {
       extensions::DnrDecision::Blocked(_) => {
         cdp_record_network(method, req_url, 0)
         dnr_blocked = true
@@ -1312,7 +1416,7 @@ fn navigate_frame(el : html::Node, method : String, url : String, ctype : String
   let (text, final_url) = if dnr_blocked {
     ("", req_url)
   } else if strs::to_ascii_lower(req_url).starts_with("chrome-extension://") {
-    match extension_resolve_url(req_url, st.url, cur_world_ext_id()) {
+    match extension_resolve_url(req_url, context_url(parent), cur_world_ext_id()) {
       Some((b, ct)) => (decode_page(b, ct), req_url)
       None => ("", req_url)
     }
@@ -1328,9 +1432,11 @@ fn navigate_frame(el : html::Node, method : String, url : String, ctype : String
       break
     }
   }
-  let said = el.attr("srcdoc").unwrap_or("") + soh_str() + el.attr("src").unwrap_or("")
+  let said = frame_source(el)
   let f = Frame::{
     inst_id: alloc_frame_inst(),
+    parent,
+    sandboxed: sandboxed_origin(el, parent),
     el: el,
     said: said,
     doc: doc,
@@ -1447,6 +1553,7 @@ fn let_go(f : Frame) -> Unit {
     cleanup_workers_for_ctx(f.ctx)
     idb_drop_ctx(f.ctx)
     ext_cleanup_context(f.ctx)
+    bc_subscriptions.erase(f.ctx)
     ignore(browsing.delete(f.ctx))
     ignore(throttled.delete(f.ctx))
     ignore(started_at.delete(f.ctx))

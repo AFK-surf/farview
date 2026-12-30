@@ -563,33 +563,94 @@ pub fn storage_put(origin : String, key : String, value : Option[String]) -> Uni
 // ---------------------------------------------------------------------------
 
 pub let window_ids : Ref[(String, String, String)] = Ref::{ v: ("", "", "") }
-let window_posts : Array[(String, String)] = []
+pub enum WindowPost {
+  Direct(String, String)
+  Broadcast(String, String)
+}
+
+pub struct BroadcastInbox {
+  pub origin : String
+  pub key : String
+}
+
+let window_posts : Array[WindowPost] = []
 let opened_windows : Ref[Bool] = Ref::{ v: false }
+let bc_subscriptions : intmap::IntMap[BroadcastInbox] = intmap::IntMap::new()
+
+///| Only committed, non-opaque origins have a shared mailbox. The filesystem
+///| component is always a fixed-length hex string, independent of JS input.
+fn broadcast_inbox(ctx : Int) -> Option[BroadcastInbox] {
+  let origin = serialized_origin(ctx)
+  if origin == "null" || origin == "" { return None }
+  if intmap::get(bc_subscriptions, ctx) is Some(inbox) && inbox.origin == origin {
+    return Some(inbox)
+  }
+  Some(BroadcastInbox::{ origin, key: idb_hex(webauthn::wa_sha256(utf8_encode(origin))) })
+}
+
+pub fn broadcast_inboxes() -> Array[BroadcastInbox] {
+  let out : Array[BroadcastInbox] = []
+  let seen : Map[String, Bool] = Map::new()
+  for ctx in bc_subscriptions.keys() {
+    guard intmap::get(bc_subscriptions, ctx) is Some(inbox) else { continue }
+    if !seen.contains(inbox.key) && context_origin(ctx) == inbox.origin {
+      seen.set(inbox.key, true)
+      out.push(inbox)
+    }
+  }
+  out
+}
 
 pub fn has_bc() -> Bool {
-  bc_subscribed.v
+  !bc_subscriptions.is_empty()
+}
+
+///| Tab ids are a single path component, disjoint from the BC namespace.
+pub fn valid_window_id(id : String) -> Bool {
+  if id == "" || strs::to_ascii_lower(id) == "bc" { return false }
+  for i in 0..<id.length() {
+    let c = id.code_unit_at(i).to_int()
+    if !is_ident_alpha_or_us(c) && (c < 48 || c > 57) && c != 45 { return false }
+  }
+  true
+}
+
+fn direct_window_kind(kind : String) -> Bool {
+  kind == "msg" || kind == "closed" || kind == "close" || kind == "nav"
 }
 
 pub fn window_post_op(to : String, json : String) -> String {
-  if to == "__bc_sub" {
-    bc_subscribed.v = true
-    return ""
-  }
-  if to != "" && !to.contains("/") && !to.contains("..") {
-    window_posts.push((to, json))
+  let ctx = cur_ctx.v
+  if to == "__bc_unsub" {
+    bc_subscriptions.erase(ctx)
+  } else if to == "__bc_sub" || to == "__bc" {
+    guard broadcast_inbox(ctx) is Some(inbox) else { return "" }
+    if to == "__bc_sub" {
+      bc_subscriptions.set(ctx, inbox)
+    } else {
+      guard fvjson::parse(json) is Some(msg) else { return "" }
+      if fvjson::string_field(msg, "kind") == "bc" {
+        let text = fvjson::with_string_field(msg, "origin", inbox.origin)
+        window_posts.push(WindowPost::Broadcast(inbox.key, text))
+      }
+    }
+  } else if ctx == 0 && valid_window_id(to) {
+    if fvjson::parse(json) is Some(msg) && direct_window_kind(fvjson::string_field(msg, "kind")) {
+      window_posts.push(WindowPost::Direct(to, json))
+    }
   }
   ""
 }
 
 pub fn tell_window_ids() -> Unit {
-  if !new_tabs.v {
+  if !new_tabs.v || cur_ctx.v != 0 {
     return
   }
   let (me, opener, origin) = window_ids.v
   run("\{hk()}.__windowIpc(" + fvjson::quote(me) + ", " + fvjson::quote(opener) + ", " + fvjson::quote(origin) + ")")
 }
 
-pub fn take_window_posts() -> Array[(String, String)] {
+pub fn take_window_posts() -> Array[WindowPost] {
   let out = window_posts.copy()
   window_posts.clear()
   out
@@ -599,42 +660,38 @@ pub fn has_window_ipc() -> Bool {
   window_ids.v.1 != "" || opened_windows.v
 }
 
-pub fn window_said(json : String) -> Bool {
-  if !st.started {
-    return false
-  }
-  st.version += 1
-  let took : Ref[Bool] = Ref::{ v: js::run("\{hk()}.__ipcDeliver(" + fvjson::quote(json) + ")") == "1" }
-  for i in browsing.keys() {
-    match intmap::get(browsing, i) {
-      Some(b) if b.el is Some(_) =>
-      in_context(i, fn() {
-        if js::run("\{hk()}.__ipcDeliver(" + fvjson::quote(json) + ")") == "1" {
-          took.v = true
-        }
-      })
-      _ => ()
+///| The filesystem reader supplies its expected origin, or "" for a direct
+///| window inbox. Never feed a foreign payload to a realm for it to filter.
+pub fn window_said(json : String, inbox? : String) -> Bool {
+  if !st.started { return false }
+  guard fvjson::parse(json) is Some(msg) else { return false }
+  let kind = fvjson::string_field(msg, "kind")
+  let targets : Array[Int] = []
+  if kind == "bc" {
+    let origin = fvjson::string_field(msg, "origin")
+    if origin == "" || origin == "null" || inbox.unwrap_or(origin) != origin { return false }
+    for ctx in bc_subscriptions.keys() {
+      if serialized_origin(ctx) == origin { targets.push(ctx) }
     }
+  } else if direct_window_kind(kind) && inbox.unwrap_or("") == "" {
+    targets.push(0)
+  }
+  if targets.is_empty() { return false }
+  st.version += 1
+  let took : Ref[Bool] = Ref::{ v: false }
+  let dispatch = "\{hk()}.__ipcDeliver(" + fvjson::quote(json) + ")"
+  for ctx in targets {
+    in_context(ctx, fn() {
+      if js::run(dispatch) == "1" { took.v = true }
+    })
   }
   took.v
 }
 
 pub fn take_close_asked() -> Bool {
-  if !st.started {
-    return false
-  }
-  let asked : Ref[Bool] = Ref::{ v: js::run("\{hk()}.__takeCloseAsked()") == "1" }
-  for i in browsing.keys() {
-    match intmap::get(browsing, i) {
-      Some(b) if b.el is Some(_) =>
-      in_context(i, fn() {
-        if js::run("\{hk()}.__takeCloseAsked()") == "1" {
-          asked.v = true
-        }
-      })
-      _ => ()
-    }
-  }
+  if !st.started { return false }
+  let asked : Ref[Bool] = Ref::{ v: false }
+  in_context(0, fn() { asked.v = js::run("\{hk()}.__takeCloseAsked()") == "1" })
   asked.v
 }
 
@@ -1521,6 +1578,7 @@ pub fn query_permission(origin : String, name : String) -> String {
 ///| can change a setting through set_permission or set_site_permission.
 pub fn perm_op(a : Int, s : String, _t : String) -> String {
   let origin = perm_origin_of_url(cur_url())
+  if origin == "" { return "denied" }
   if a == 0 {
     query_permission(origin, s)
   } else if a == 2 {
