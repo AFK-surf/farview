@@ -3924,7 +3924,13 @@
       // a module worker: a global of its own (its imports are modules there), messages to and from it between tasks
       // (a blob: script read now: a page revokes its URL as soon as the worker is made)
       const creatorCtx = _preludeCtxId;
-      if (type === "module") { this._ctx = +call(98, 0, creatorCtx << 1, url, blobs.has(url) ? String(blobs.get(url)) : "\u0000"); workerCtxs.set(this._ctx, this); return; }
+      if (type === "module") {
+        const mwid = +call(98, 0, creatorCtx << 1, url, blobs.has(url) ? String(blobs.get(url)) : "\u0000");
+        if (mwid <= 0) { this._ctx = 0; this._terminated = true; return; }
+        this._ctx = mwid;
+        workerCtxs.set(mwid, this);
+        return;
+      }
       // Wave W1: real OS-thread + independent v8::Isolate worker when `{ threaded: true }`
       // or when `FV_THREADED_WORKERS=1` is enabled for classic blob/compute workers.
       const wantThreaded = typeof __fvWorkerSpawn === "function" && (
@@ -3943,6 +3949,7 @@
       }
       // Classic dedicated worker: isolated V8 context so worker globals/polyfills (e.g. Math/Array/eval) never pollute window.
       const cwid = +call(98, 0, 1 | (creatorCtx << 1), url, blobs.has(url) ? String(blobs.get(url)) : "\u0000");
+      if (cwid < 0) { this._ctx = 0; this._terminated = true; return; }
       if (cwid > 0) { this._ctx = cwid; workerCtxs.set(cwid, this); return; }
       const outer = this;
       const scope = new EventTarget();
@@ -4056,6 +4063,7 @@
       const creatorCtx = _preludeCtxId;
       const flags = (type === "classic" ? 1 : 0) | (creatorCtx << 1);
       const ctx = +call(98, 1, flags, url, name + "\u0001" + code);
+      if (ctx <= 0) { this._ctx = 0; return; }
       this._ctx = ctx;
       let list = sharedWorkerCtxs.get(ctx);
       if (!list) { list = []; sharedWorkerCtxs.set(ctx, list); }
