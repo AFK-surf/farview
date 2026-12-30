@@ -40,6 +40,39 @@
   let _mediaReady = false, _ensureMedia = null;
   let _rareHtmlReady = false, _ensureRareHtml = null;
   const OP = { FRAMEDOC: 71, HIT: 70, CHECKED: 69, SWEEP: 65, RELEASE: 66, ROOTOF: 67, WITHIN: 68, SIBLING: 100, INTERSECT: 101, PATH: 126, RAF_ACTIVE: 139, NEWDOC: 31, SHEET: 32, ROOT: 1, CREATE: 2, TEXT: 3, COMMENT: 4, PARENT: 5, KIDS: 6, KIND: 7, TAG: 8, INSERT: 9, DETACH: 10, GETA: 11, SETA: 12, DELA: 13, NAMES: 14, DATA: 15, SETDATA: 16, QSA: 17, MATCH: 18, HTML: 19, SETHTML: 20, CSS: 21, RECT: 22, LOG: 23, GET: 24, NS: 25, DOCFRAG: 26, OUTER: 27, TITLE: 28, CLONE: 29, DOCTYPE: 30, VALUE: 33, SHADOW: 34, ADOPT: 35, MKDOCTYPE: 36, DTIDS: 37, ADOPTCSS: 38, GETSHADOW: 39, CHARSET: 40, LONGHANDS: 41, VERSION: 60, CSSOM: 61, NAMESVER: 102, NAMED: 103, RENDER: 104 };
+  // Captured primordials for security-sensitive networking/CORS paths so page scripts overriding
+  // Map/Set/String/Array/RegExp/URL prototypes cannot bypass cross-origin checks or header filtering.
+  const _callBind = fn => Function.prototype.call.bind(fn);
+  const _NativeMap = Map;
+  const _mapHas = _callBind(Map.prototype.has);
+  const _mapGet = _callBind(Map.prototype.get);
+  const _mapSet = _callBind(Map.prototype.set);
+  const _mapDelete = _callBind(Map.prototype.delete);
+  const _mapForEach = _callBind(Map.prototype.forEach);
+  const _NativeSet = Set;
+  const _setHas = _callBind(Set.prototype.has);
+  const _setAdd = _callBind(Set.prototype.add);
+  const _toString = String;
+  const _strIndexOf = _callBind(String.prototype.indexOf);
+  const _strSlice = _callBind(String.prototype.slice);
+  const _strTrim = _callBind(String.prototype.trim);
+  const _strToLowerCase = _callBind(String.prototype.toLowerCase);
+  const _strToUpperCase = _callBind(String.prototype.toUpperCase);
+  const _strCharCodeAt = _callBind(String.prototype.charCodeAt);
+  const _strStartsWith = _callBind(String.prototype.startsWith);
+  const _strToWellFormed = String.prototype.toWellFormed ? _callBind(String.prototype.toWellFormed) : null;
+  const _arrPush = _callBind(Array.prototype.push);
+  const _arrJoin = _callBind(Array.prototype.join);
+  const _arrSort = _callBind(Array.prototype.sort);
+  const _reTest = _callBind(RegExp.prototype.test);
+  const _defineProperty = Object.defineProperty;
+  const _objCreate = Object.create;
+  const _NativeTypeError = TypeError;
+  const _usv = v => { v = _toString(v); return _strToWellFormed ? _strToWellFormed(v) : v; };
+  const _arrAppend = (a, v) => { _defineProperty(a, a.length, { value: v, writable: true, enumerable: true, configurable: true }); };
+  const _joinArr = (a, sep) => { let out = ""; for (let i = 0; i < a.length; i++) out += (i ? sep : "") + _toString(a[i]); return out; };
+  const _stripCR = s => s.length > 0 && _strCharCodeAt(s, s.length - 1) === 13 ? _strSlice(s, 0, -1) : s;
+  const _stripHash = u => { const s = _toString(u); const i = _strIndexOf(s, "#"); return i < 0 ? s : _strSlice(s, 0, i); };
   // blob: URLs and what they hold (lazy text decode so binary GLB/image/video blobs skip UTF-8 decode on createObjectURL)
   const blobObjs = new Map(); const blobs = { has: u => blobObjs.has(u), get: u => { const b = blobObjs.get(u); return b ? b._t : undefined; }, set: () => {}, delete: () => {} }; const mseUrls = new Map(); let blobCount = 0;
   // events the person's own actions make (a tap, typing, Enter, a scroll) are trusted, as a browser's are
@@ -90,18 +123,55 @@
     }
     return __fv(op, a | 0, b | 0, s === undefined ? "" : String(s), t === undefined ? "" : String(t));
   };
+  const _parseUrl = (u, base, docFlag = 0) => {
+    const r = call(OP.GET, 3, docFlag, _usv(u), base === undefined ? "\u0000" : _usv(base));
+    if (r === "\u0000") return null;
+    const i0 = _strIndexOf(r, "\u0001");
+    if (i0 < 0) return null;
+    const href = _strSlice(r, 0, i0);
+    const i1 = _strIndexOf(r, "\u0001", i0 + 1);
+    if (i1 < 0) return null;
+    const protocol = _strSlice(r, i0 + 1, i1);
+    let pos = i1 + 1;
+    for (let k = 2; k < 10; k++) {
+      const next = _strIndexOf(r, "\u0001", pos);
+      if (next < 0) return null;
+      pos = next + 1;
+    }
+    const o = _objCreate(null);
+    o.href = href;
+    o.protocol = protocol;
+    o.origin = _strSlice(r, pos);
+    return o;
+  };
+  const _splitNetReply = r => {
+    const s = _toString(r);
+    const i1 = _strIndexOf(s, "\u0001");
+    if (i1 < 0) return null;
+    const i2 = _strIndexOf(s, "\u0001", i1 + 1);
+    if (i2 < 0) return null;
+    const i3 = _strIndexOf(s, "\u0001", i2 + 1);
+    if (i3 < 0) return null;
+    const o = _objCreate(null);
+    o.status = +_strSlice(s, 0, i1);
+    o.headers = _strSlice(s, i1 + 1, i2);
+    o.url = _strSlice(s, i2 + 1, i3);
+    o.body = _strSlice(s, i3 + 1);
+    return o;
+  };
+  let _pageHref = "about:blank", _pageOrigin = "null";
   // a request started on the host's network (op 76) and its callback, given the answer (status \u0001 headers \u0001
   // URL \u0001 body) when it comes, a task of its own
-  const netWaiting = new Map();
+  const netWaiting = new _NativeMap();
   let workerParent = -1, workerOwn = 0;
-  const netStart = (flags, line, rest, cb) => { const id = +raw(76, flags, workerOwn, line, rest); if (id > 0) netWaiting.set(id, cb); else setTimeout(() => cb("0\u0001\u0001\u0001"), 0); };
-  global.__netDone = (id, r) => { const cb = netWaiting.get(id); if (!cb) return; netWaiting.delete(id); try { cb(r); } catch (e) { report(e); } };
-  const imgWaiting = new Map();
-  global.__imgDone = (id, ok) => { const cb = imgWaiting.get(id); if (!cb) return; imgWaiting.delete(id); try { cb(!!ok); } catch (e) { report(e); } };
-  const streamWaiting = new Map();
-  global.__streamHead = (id, status, headers, url) => { const s = streamWaiting.get(id); if (s && s.head) try { s.head(status, headers, url); } catch (e) { report(e); } };
-  global.__streamChunk = (id, chunk) => { const s = streamWaiting.get(id); if (s && s.chunk) try { s.chunk(chunk); } catch (e) { report(e); } };
-  global.__streamEnd = (id, ok, err) => { const s = streamWaiting.get(id); if (!s) return; streamWaiting.delete(id); if (s.end) try { s.end(ok, err); } catch (e) { report(e); } };
+  const netStart = (flags, line, rest, cb) => { const id = +raw(76, flags, workerOwn, line, rest); if (id > 0) _mapSet(netWaiting, id, cb); else setTimeout(() => cb("0\u0001\u0001\u0001"), 0); };
+  global.__netDone = (id, r) => { const cb = _mapGet(netWaiting, id); if (!cb) return; _mapDelete(netWaiting, id); try { cb(r); } catch (e) { report(e); } };
+  const imgWaiting = new _NativeMap();
+  global.__imgDone = (id, ok) => { const cb = _mapGet(imgWaiting, id); if (!cb) return; _mapDelete(imgWaiting, id); try { cb(!!ok); } catch (e) { report(e); } };
+  const streamWaiting = new _NativeMap();
+  global.__streamHead = (id, status, headers, url) => { const s = _mapGet(streamWaiting, id); if (s && s.head) try { s.head(status, headers, url); } catch (e) { report(e); } };
+  global.__streamChunk = (id, chunk) => { const s = _mapGet(streamWaiting, id); if (s && s.chunk) try { s.chunk(chunk); } catch (e) { report(e); } };
+  global.__streamEnd = (id, ok, err) => { const s = _mapGet(streamWaiting, id); if (!s) return; _mapDelete(streamWaiting, id); if (s.end) try { s.end(ok, err); } catch (e) { report(e); } };
   const wsWaiting = new Map();
   global.__wsEvent = (id, kind, data, code, clean) => { const w = wsWaiting.get(id); if (w) try { w._onHost(kind, data, code, clean); } catch (e) { report(e); } };
   const selArg = (args, s) => { if (args.length === 0) throw new TypeError("one argument"); return String(s); };
@@ -616,8 +686,8 @@
       // (DOM §2.7 "default passive value")
       let passive = opts && typeof opts === "object" && opts.passive !== undefined ? !!opts.passive : null;
       if (passive === null) passive = (type === "touchstart" || type === "touchmove" || type === "wheel" || type === "mousewheel") && (self === global || self === document || self === document.documentElement || self === document.body);
-      if (!self._l) Object.defineProperty(self, "_l", { value: new Map(), enumerable: false, writable: true });
-      const list = self._l.get(type) || [];
+      if (!self._l) _defineProperty(self, "_l", { value: new _NativeMap(), enumerable: false, writable: true });
+      const list = _mapGet(self._l, type) || [];
       if (!list.some(x => x.fn === fn && x.capture === capture)) list.push({ fn, capture, once, passive });
       // an element its scripts follow a finger on: the client lets a finger drag it rather than scroll the page
       if (dragTypes.has(type) && !passive && self instanceof Element && self !== document.documentElement && self !== document.body) dragTargets.add(self);
@@ -625,14 +695,14 @@
         if (hoverTargets.size === 0) call(123, 0, "");
         hoverTargets.add(self);
       }
-      self._l.set(type, list);
+      _mapSet(self._l, type, list);
     }
     removeEventListener(type, fn, opts) {
       const self = this == null ? global : this;
       const capture = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
       if (!self._l) return;
-      const list = self._l.get(type); if (!list) return;
-      self._l.set(type, list.filter(x => !(x.fn === fn && x.capture === capture)));
+      const list = _mapGet(self._l, type); if (!list) return;
+      _mapSet(self._l, type, list.filter(x => !(x.fn === fn && x.capture === capture)));
     }
     _fire(ev, capture, skipAttr) {
       const onKey = "on" + ev.type;
@@ -651,7 +721,7 @@
           } catch (x) { report(x); }
         }
       }
-      const list = this._l && this._l.get(ev.type);
+      const list = this._l && _mapGet(this._l, ev.type);
       if (typeof on === "function" && !capture) {
         ev._ct = this;
         // (a window's onerror is given the error's message, place and value, and true from it cancels it)
@@ -10759,19 +10829,29 @@
     global.dispatchEvent(new global.HashChangeEvent("hashchange", { oldURL: oldUrl, newURL: newUrl }));
   };
 
-  global.__setUrl = u => { theLocation = new Location(u); theNavigation._initUrl(theLocation.href); };
+  global.__setUrl = u => {
+    const p = _parseUrl(u);
+    _pageHref = p ? p.href : "about:blank";
+    _pageOrigin = p ? p.origin : "null";
+    theLocation = new Location(u);
+    theNavigation._initUrl(theLocation.href);
+  };
   class History {
     constructor() { throw new TypeError("Illegal constructor"); }
     pushState(s, t, u) {
       const nextUrl = (u !== undefined && u !== null && u !== "") ? new URL(String(u), location.href).href : location.href;
       this.state = s;
       location._set(nextUrl);
+      const p = _parseUrl(nextUrl);
+      if (p && p.origin === _pageOrigin) _pageHref = p.href;
       theNavigation._syncHistory("push", s, nextUrl);
     }
     replaceState(s, t, u) {
       const nextUrl = (u !== undefined && u !== null && u !== "") ? new URL(String(u), location.href).href : location.href;
       this.state = s;
       location._set(nextUrl);
+      const p = _parseUrl(nextUrl);
+      if (p && p.origin === _pageOrigin) _pageHref = p.href;
       theNavigation._syncHistory("replace", s, nextUrl);
     }
     back() { if (theNavigation.canGoBack) theNavigation.back(); }
@@ -10964,6 +11044,8 @@
     const mapSet = callBind(Map.prototype.set);
     const mapDelete = callBind(Map.prototype.delete);
     const mapForEach = callBind(Map.prototype.forEach);
+    const wmGet = callBind(WeakMap.prototype.get);
+    const wmSet = callBind(WeakMap.prototype.set);
     const defineProperty = Object.defineProperty;
     const arrPush = callBind(Array.prototype.push);
     const arrSplice = callBind(Array.prototype.splice);
@@ -10977,24 +11059,46 @@
     const { parse, stringify } = JSON;
     const start = now();
     self.performance = { timeOrigin: Date.now(), now: () => Math.floor((now() - start) * 100) / 100 };
+    const out = [];
+    const send = (...args) => arrPush(out, args);
     const listeners = new WeakMap();
+    let onfetchHandler = null, lastHasFetch = false;
+    const hasFetchListener = () => {
+      if (typeof self.onfetch === "function") return true;
+      const list = wmGet(listeners, self);
+      if (!list) return false;
+      for (let i = 0; i < list.length; i++) if (list[i].type === "fetch") return true;
+      return false;
+    };
+    const syncHasFetch = () => {
+      const cur = hasFetchListener();
+      if (cur !== lastHasFetch) {
+        lastHasFetch = cur;
+        send("hasFetch", 0, cur);
+      }
+    };
     class EventTarget {
       addEventListener(type, fn, opts) {
         if (!fn || opts?.signal?.aborted) return;
         const target = this ?? self, capture = typeof opts === "boolean" ? opts : !!opts?.capture;
-        const list = listeners.get(target) || [];
-        type = String(type);
+        const list = wmGet(listeners, target) || [];
+        type = toString(type);
         if (list.some(l => l.type === type && l.fn === fn && l.capture === capture)) return;
         const l = { type, fn, capture, once: !!opts?.once, passive: !!opts?.passive };
         list.push(l);
-        listeners.set(target, list);
+        wmSet(listeners, target, list);
+        if (target === self && type === "fetch") syncHasFetch();
         if (opts?.signal) opts.signal.addEventListener("abort", () => target.removeEventListener(type, fn, capture), { once: true });
       }
       removeEventListener(type, fn, opts) {
         const target = this ?? self, capture = typeof opts === "boolean" ? opts : !!opts?.capture;
-        const list = listeners.get(target);
-        const i = list?.findIndex(l => l.type === String(type) && l.fn === fn && l.capture === capture);
-        if (i >= 0) list.splice(i, 1);
+        const list = wmGet(listeners, target);
+        type = toString(type);
+        const i = list?.findIndex(l => l.type === type && l.fn === fn && l.capture === capture);
+        if (i >= 0) {
+          list.splice(i, 1);
+          if (target === self && type === "fetch") syncHasFetch();
+        }
       }
       dispatchEvent(ev) {
         const target = this ?? self;
@@ -11004,11 +11108,14 @@
         ev._tg = ev._ct = target;
         ev._ph = 2;
         try {
-          const list = listeners.get(target) || [];
+          const list = wmGet(listeners, target) || [];
           for (const capture of [true, false]) {
             for (const l of list.slice()) {
               if (ev._now || l.type !== ev.type || l.capture !== capture || !list.includes(l)) continue;
-              if (l.once) target.removeEventListener(l.type, l.fn, capture);
+              if (l.once) {
+                target.removeEventListener(l.type, l.fn, capture);
+                if (target === self && l.type === "fetch") syncHasFetch();
+              }
               ev._passive = l.passive;
               try { typeof l.fn === "function" ? l.fn.call(target, ev) : l.fn.handleEvent(ev); }
               catch (e) { report(e); if (ev._onThrow) ev._onThrow(e); }
@@ -11065,7 +11172,13 @@
     readOnly(self, "navigator", Object.freeze(nav));
     readOnly(self, "origin", origin, false);
     readOnly(self, "isSecureContext", secure);
-    for (const k of ["install", "activate", "fetch", "message", "error", "push", "sync", "notificationclick"]) self["on" + k] = null;
+    for (const k of ["install", "activate", "message", "error", "push", "sync", "notificationclick"]) self["on" + k] = null;
+    defineProperty(self, "onfetch", {
+      enumerable: true,
+      configurable: true,
+      get() { return onfetchHandler; },
+      set(v) { onfetchHandler = v; syncHasFetch(); },
+    });
     self.console = {
       log: (...a) => op(23, 0, 0, arrJoin(a, " ")), warn: (...a) => op(23, 1, 0, arrJoin(a, " ")),
       error: (...a) => op(23, 2, 0, arrJoin(a, " ")),
@@ -11121,11 +11234,14 @@
       }
       return "";
     };
+    // One request may take 5 s and the script watchdog fires at 10 s, so no request starts later than 4.5 s after
+    // the first one of the same host call, however many importScripts() calls it makes.
+    let importDeadline = 0;
     self.importScripts = (...urls) => {
       if (type === "module") throw new NativeTypeError("Module scripts don't support importScripts()");
       const resolved = new NativeMap();
       for (let i = 0; i < urls.length; i++) mapSet(resolved, i, scriptHref(urls[i], scriptURL));
-      const deadline = now() + 8000;
+      if (!importDeadline) importDeadline = now() + 4500;
       for (let i = 0; i < urls.length; i++) {
         const href = mapGet(resolved, i);
         if (!mapHas(scripts, href)) {
@@ -11134,7 +11250,7 @@
           // redirects (32); validate each redirect hop before fetching it.
           let currentHref = href;
           for (let hops = 0; ; hops++) {
-            if (now() >= deadline) throw networkError();
+            if (now() >= importDeadline) throw networkError();
             const res = op(62, 4 | 32, 0, "GET\x01" + currentHref, "\x02");
             const i1 = strIndexOf(res, "\x01"), i2 = strIndexOf(res, "\x01", i1 + 1), i3 = strIndexOf(res, "\x01", i2 + 1);
             if (i1 <= 0 || i2 < 0 || i3 < 0) throw networkError();
@@ -11162,9 +11278,8 @@
 
     // Let the page schedule tasks, but retain callbacks, arguments and signals
     // here. A cleared timer cannot fire even if already queued on the page.
-    const out = [], pending = new Map(), callbacks = new Map();
+    const pending = new NativeMap(), callbacks = new NativeMap();
     let nextId = 1, nesting = 0, claimed = false;
-    const send = (...args) => arrPush(out, args);
     const timer = (repeat, fn, ms, args) => {
       const internal = args === null;
       const id = internal ? -nextId++ : nextId++;
@@ -11228,17 +11343,21 @@
     readOnly(self, "registration", registration);
 
     return (action, payload) => {
+      importDeadline = 0;
       const msg = parse(payload);
       const id = msg[0], data = msg[1], error = msg[2];
       switch (action) {
         case "close": return dropStorage();
-        case "drain": return stringify(arrSplice(out, 0));
+        case "drain":
+          syncHasFetch();
+          return stringify(arrSplice(out, 0));
         case "scriptHref": return scriptHref(data, id);
         case "installed": {
           state = "activated";
+          lastHasFetch = hasFetchListener();
           const saved = [];
           mapForEach(scripts, (v, k) => defineProperty(saved, saved.length, { value: [k, v], enumerable: true }));
-          return stringify({ claimed, imports: saved });
+          return stringify({ claimed, imports: saved, hasFetch: lastHasFetch });
         }
         case "timer": {
           const cb = mapGet(callbacks, id);
@@ -11546,6 +11665,9 @@
             if (extra) p.reject(new TypeError(extra)); else p.resolve(value);
             break;
           }
+          case "hasFetch":
+            entry.hasFetch = !!value;
+            break;
           case "message":
             container.dispatchEvent(new MessageEvent("message", { data: value, origin: entry.origin, source: entry.sw }));
             break;
@@ -11726,7 +11848,7 @@
       swRandom("random", swNonce);
       const channel = "$sw" + swNonce[0] + "_" + swNonce[1] + "_" + swNonce[2] + "_" + swNonce[3], worldKey = "sw:" + channel;
       const entry = { scope, scriptURL, origin, worldKey, channel, type, updateViaCache, code,
-        timers: new Map(), fetches: new Map(), events: new Map(), nextEvent: 0 };
+        hasFetch: false, timers: new Map(), fetches: new Map(), events: new Map(), nextEvent: 0 };
       const sw = entry.sw = makeWorkerObj(entry);
       const registration = regs.get(scope)?.reg;
       const { userAgent, language, languages, onLine, platform, hardwareConcurrency, cookieEnabled } = navigator;
@@ -11755,6 +11877,7 @@
         }
         const info = swDecode(invoke(entry, "installed"));
         entry.imports = info.imports;
+        entry.hasFetch = !!info.hasFetch;
         if (origin && !restored) {
           const rec = swEncode({ scope, scriptURL, code, type, updateViaCache, imports: entry.imports });
           raw(121, 3, 0, origin, SW_REG_PFX + encodeURIComponent(scope) + "\t" + rec);
@@ -11814,6 +11937,13 @@
         }
       }
       if (!best || !fvWorld) return null;
+      if (!best.hasFetch) {
+        if (best.queued && !best.closed) {
+          best.queued = false;
+          drain(best);
+        }
+        if (!best.hasFetch || best.closed) return null;
+      }
       // bodyOut has already packed binary bodies as one Latin-1 character per byte.
       const request = { url, method, headers: headersList };
       if (binary) request.bodyB64 = swBtoa(body);
@@ -13440,7 +13570,7 @@
     static parse(u, b) { try { return new URL(u, b); } catch { return null; } }
   }
   for (const k of ["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "searchParams", "hash"]) { const d = Object.getOwnPropertyDescriptor(URL.prototype, k); if (d) Object.defineProperty(URL.prototype, k, Object.assign({}, d, { enumerable: true })); }
-  class Headers { constructor(h) { this._m = new Map(); if (h) for (const [k, v] of (h[Symbol.iterator] ? h : Object.entries(h))) this._m.set(k.toLowerCase(), String(v)); } get(k) { return this._m.get(k.toLowerCase()) || null; } set(k, v) { this._m.set(k.toLowerCase(), String(v)); } has(k) { return this._m.has(k.toLowerCase()); } forEach(f) { this._m.forEach((v, k) => f(v, k, this)); } append(k, v) { const o = this._m.get(k.toLowerCase()); this._m.set(k.toLowerCase(), o === undefined ? String(v) : o + ", " + v); } delete(k) { this._m.delete(k.toLowerCase()); } getSetCookie() { const c = this._m.get("set-cookie"); return c ? [c] : []; } *entries() { yield* [...this._m.entries()].sort((a, b) => a[0] < b[0] ? -1 : 1); } *keys() { for (const [k] of this.entries()) yield k; } *values() { for (const [, v] of this.entries()) yield v; } [Symbol.iterator]() { return this.entries(); } }
+  class Headers { constructor(h) { this._m = new _NativeMap(); if (h instanceof Headers) _mapForEach(h._m, (v, k) => _mapSet(this._m, k, v)); else if (h) for (const [k, v] of (h[Symbol.iterator] ? h : Object.entries(h))) _mapSet(this._m, _strToLowerCase(_toString(k)), _toString(v)); } get(k) { return _mapGet(this._m, _strToLowerCase(_toString(k))) || null; } set(k, v) { _mapSet(this._m, _strToLowerCase(_toString(k)), _toString(v)); } has(k) { return _mapHas(this._m, _strToLowerCase(_toString(k))); } forEach(f) { _mapForEach(this._m, (v, k) => f(v, k, this)); } append(k, v) { const lk = _strToLowerCase(_toString(k)); const o = _mapGet(this._m, lk); _mapSet(this._m, lk, o === undefined ? _toString(v) : o + ", " + _toString(v)); } delete(k) { _mapDelete(this._m, _strToLowerCase(_toString(k))); } getSetCookie() { const c = _mapGet(this._m, "set-cookie"); return c ? [c] : []; } *entries() { yield* [...this._m.entries()].sort((a, b) => a[0] < b[0] ? -1 : 1); } *keys() { for (const [k] of this.entries()) yield k; } *values() { for (const [, v] of this.entries()) yield v; } [Symbol.iterator]() { return this.entries(); } }
   // Streams (WHATWG): a readable stream fed by its source's controller and read in order, a writable one, and a
   // transform between them; enough for what pages build on them (React's streamed data, fetch bodies)
   let _streamsReady = false;
@@ -13546,7 +13676,8 @@
   // UTF-8, a byte order mark dropped (the Fetch standard's "UTF-8 decode")
   const latin1Text = r => { if (r.startsWith("\xef\xbb\xbf")) r = r.slice(3); if (!/[\x80-\xff]/.test(r)) return r; try { return decodeURIComponent(escape(r)); } catch (e) { return new TextDecoder().decode(latin1Bytes(r)); } };
   // what a script may not say in a request's headers (Fetch §2.2.2): the browser's own
-  const forbiddenHeader = k => { k = String(k).toLowerCase(); return k.startsWith("proxy-") || k.startsWith("sec-") || ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method", "access-control-request-private-network", "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "via"].includes(k); };
+  const _forbiddenHeaders = new _NativeSet(["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method", "access-control-request-private-network", "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "via"]);
+  const forbiddenHeader = k => { k = _strToLowerCase(_toString(k)); return _strStartsWith(k, "proxy-") || _strStartsWith(k, "sec-") || _setHas(_forbiddenHeaders, k); };
   // a request body: (string to send, whether it is bytes)
   // a body's Content-Type when the page gives none (Fetch's "extract a body"): text, form fields, a blob's own type;
   // a FormData goes as multipart with its boundary
@@ -13555,7 +13686,20 @@
   const formBytes = f => { const enc = new TextEncoder(), parts = [], bd = formBoundary(f); const q = s => String(s).replace(/"/g, "%22").replace(/\r|\n/g, m => m === "\r" ? "%0D" : "%0A"); for (const [k, v] of f._p) { if (v instanceof Blob) { parts.push(enc.encode("--" + bd + "\r\nContent-Disposition: form-data; name=\"" + q(k) + "\"; filename=\"" + q(v.name || "blob") + "\"\r\nContent-Type: " + (v.type || "application/octet-stream") + "\r\n\r\n"), v._u, enc.encode("\r\n")); } else parts.push(enc.encode("--" + bd + "\r\nContent-Disposition: form-data; name=\"" + q(k) + "\"\r\n\r\n" + String(v).replace(/\r?\n|\r/g, "\r\n") + "\r\n")); } parts.push(enc.encode("--" + bd + "--\r\n")); let n = 0; for (const x of parts) n += x.length; const u = new Uint8Array(n); let i = 0; for (const x of parts) { u.set(x, i); i += x.length; } return u; };
   // the header lines a request goes with: the page's (forbidden ones dropped), its body's type when it gives none, and
   // for a method with a body and no type an empty one (the network library would otherwise say a form's)
-  const requestLines = (lines, method, body) => { const has = lines.some(l => /^content-type\s*:/i.test(l)); if (!has) { const t = bodyType(body); if (t) lines.push("Content-Type: " + t); else if (method !== "GET" && method !== "HEAD") lines.push("Content-Type:"); } return lines; };
+  const requestLines = (lines, method, body) => {
+    let has = false;
+    for (let i = 0; i < lines.length; i++) {
+      const l = _toString(lines[i]);
+      const ci = _strIndexOf(l, ":");
+      if (ci > 0 && _strToLowerCase(_strTrim(_strSlice(l, 0, ci))) === "content-type") { has = true; break; }
+    }
+    if (!has) {
+      const t = bodyType(body);
+      if (t) _arrAppend(lines, "Content-Type: " + t);
+      else if (method !== "GET" && method !== "HEAD") _arrAppend(lines, "Content-Type:");
+    }
+    return lines;
+  };
   const bodyOut = b => b == null ? ["", false] : b instanceof FormData ? [bytesLatin1(formBytes(b)), true] : typeof b === "string" ? [b, false] : b instanceof URLSearchParams ? [b.toString(), false] : b instanceof ArrayBuffer ? [bytesLatin1(new Uint8Array(b)), true] : ArrayBuffer.isView(b) ? [bytesLatin1(new Uint8Array(b.buffer, b.byteOffset, b.byteLength)), true] : b && b._bytes ? [bytesLatin1(b._bytes()), true] : [String(b), false];
   class Response {
     constructor(b, i = {}) {
@@ -13571,7 +13715,7 @@
       if (i._type === undefined && i.status !== undefined && (i.status < 200 || i.status > 599)) throw new RangeError("status must be 200 to 599");
       this.status = i.status === undefined ? 200 : i.status; this.ok = this.status >= 200 && this.status < 300; this.headers = new Headers(i.headers);
       // its address without a fragment; what kind of answer (basic: from the page's own origin); the reason phrase
-      this.url = i.url ? String(i.url).split("#")[0] : ""; this.type = i._type || "default"; this.statusText = i.statusText === undefined ? "" : String(i.statusText); this.redirected = !!i._redirected;
+      this.url = i.url ? _stripHash(i.url) : ""; this.type = i._type || "default"; this.statusText = i.statusText === undefined ? "" : _toString(i.statusText); this.redirected = !!i._redirected;
     }
     _text() { if (this._b === undefined) this._b = latin1Text(this._raw); return this._b; }
     _bytes() { return this._raw !== undefined ? latin1Bytes(this._raw) : new TextEncoder().encode(this._b); }
@@ -13630,7 +13774,13 @@
     get signal() { return this._signal; }
     constructor(input, init = {}) {
       const from = input instanceof Request ? input : null;
-      this._url = from ? from.url : new URL(String(input), location.href).href;
+      if (from) {
+        this._url = from.url;
+      } else {
+        const parsed = _parseUrl(input, _pageHref);
+        if (!parsed) throw new _NativeTypeError("Invalid URL");
+        this._url = parsed.href;
+      }
       this.method = String(init.method || (from && from.method) || "GET").toUpperCase();
       this.headers = new Headers(init.headers || (from && from.headers) || {});
       this.mode = init.mode || (from && from.mode) || "cors"; this.credentials = init.credentials || (from && from.credentials) || "same-origin";
@@ -13705,43 +13855,164 @@
   // it asks for them, is first asked about (a preflight) when its method or headers are not the simple ones, and its
   // answer is the page's only when the server allows that origin; of the answer's headers a script sees the
   // safelisted ones and those the server exposes
-  const corsUnsafeByte = /[\x00-\x08\x0a-\x1f"():<>?@[\\\]{}\x7f]/;
-  const corsSafeHeader = (k, v) => {
-    k = k.toLowerCase();
-    if (v.length > 128) return false;
-    if (k === "accept") return !corsUnsafeByte.test(v);
-    if (k === "accept-language" || k === "content-language") return /^[0-9A-Za-z *,\-.;=]*$/.test(v);
-    if (k === "content-type") { if (corsUnsafeByte.test(v)) return false; const t = v.split(";")[0].trim().toLowerCase(); return t === "application/x-www-form-urlencoded" || t === "multipart/form-data" || t === "text/plain"; }
-    if (k === "range") return /^bytes=\d+-\d*$/.test(v);
+  const _hasCorsUnsafeByte = v => {
+    for (let i = 0; i < v.length; i++) {
+      const c = _strCharCodeAt(v, i);
+      if (c < 0x20 ? c !== 0x09 : (c === 0x7f || c === 34 || c === 40 || c === 41 || c === 58 || c === 60 || c === 62 || c === 63 || c === 64 || c === 91 || c === 92 || c === 93 || c === 123 || c === 125)) return true;
+    }
     return false;
   };
-  const corsHeaderMap = raw => { const m = new Map(); for (const l of String(raw || "").split(/\r?\n/).slice(1)) { const i = l.indexOf(":"); if (i > 0) { const k = l.slice(0, i).trim().toLowerCase(), v = l.slice(i + 1).trim(); m.set(k, m.has(k) ? m.get(k) + ", " + v : v); } } return m; };
-  const corsOk = (raw, creds) => { const h = corsHeaderMap(raw); const o = h.get("access-control-allow-origin"); if (o === undefined) return false; if (o === "*" && !creds) return true; if (o !== location.origin) return false; return !creds || h.get("access-control-allow-credentials") === "true"; };
-  const corsSafeResponse = new Set(["cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma"]);
-  const corsExposed = (raw, creds) => {
-    const ex = (corsHeaderMap(raw).get("access-control-expose-headers") || "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
-    const all = !creds && ex.includes("*"); const lines = String(raw || "").split(/\r?\n/);
-    return [lines[0], ...lines.slice(1).filter(l => { const i = l.indexOf(":"); if (i <= 0) return false; const k = l.slice(0, i).trim().toLowerCase(); return corsSafeResponse.has(k) || ex.includes(k) || (all && !/^set-cookie2?$/.test(k)); })].join("\r\n");
+  const _isCorsLangVal = v => {
+    for (let i = 0; i < v.length; i++) {
+      const c = _strCharCodeAt(v, i);
+      if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 32 || c === 42 || c === 44 || c === 45 || c === 46 || c === 59 || c === 61)) return false;
+    }
+    return true;
   };
-  const crossOrigin = url => { try { const u = new URL(url); return (u.protocol === "http:" || u.protocol === "https:") && u.origin !== location.origin; } catch (e) { return false; } };
+  const _isCorsRangeVal = v => {
+    if (!_strStartsWith(v, "bytes=")) return false;
+    const dash = _strIndexOf(v, "-", 6);
+    if (dash <= 6) return false;
+    for (let i = 6; i < dash; i++) { const c = _strCharCodeAt(v, i); if (c < 48 || c > 57) return false; }
+    for (let i = dash + 1; i < v.length; i++) { const c = _strCharCodeAt(v, i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
+  const corsSafeHeader = (k, v) => {
+    k = _strToLowerCase(_toString(k));
+    v = _toString(v);
+    if (v.length > 128) return false;
+    if (k === "accept") return !_hasCorsUnsafeByte(v);
+    if (k === "accept-language" || k === "content-language") return _isCorsLangVal(v);
+    if (k === "content-type") {
+      if (_hasCorsUnsafeByte(v)) return false;
+      const semi = _strIndexOf(v, ";");
+      const t = _strToLowerCase(_strTrim(semi < 0 ? v : _strSlice(v, 0, semi)));
+      return t === "application/x-www-form-urlencoded" || t === "multipart/form-data" || t === "text/plain";
+    }
+    if (k === "range") return _isCorsRangeVal(v);
+    return false;
+  };
+  const corsHeaderMap = rawH => {
+    const m = new _NativeMap();
+    const s = rawH ? _toString(rawH) : "";
+    const firstNl = _strIndexOf(s, "\n");
+    if (firstNl < 0) return m;
+    for (let pos = firstNl + 1; pos < s.length;) {
+      const nl = _strIndexOf(s, "\n", pos);
+      const line = _stripCR(_strSlice(s, pos, nl < 0 ? s.length : nl));
+      const colon = _strIndexOf(line, ":");
+      if (colon > 0) {
+        const k = _strToLowerCase(_strTrim(_strSlice(line, 0, colon)));
+        const v = _strTrim(_strSlice(line, colon + 1));
+        _mapSet(m, k, _mapHas(m, k) ? _mapGet(m, k) + ", " + v : v);
+      }
+      if (nl < 0) break;
+      pos = nl + 1;
+    }
+    return m;
+  };
+  const _corsCsvSet = (val, lower) => {
+    const set = new _NativeSet();
+    if (!val) return set;
+    const s = _toString(val);
+    for (let pos = 0; pos <= s.length;) {
+      const comma = _strIndexOf(s, ",", pos);
+      const part = _strTrim(_strSlice(s, pos, comma < 0 ? s.length : comma));
+      if (part.length > 0) _setAdd(set, lower ? _strToLowerCase(part) : part);
+      if (comma < 0) break;
+      pos = comma + 1;
+    }
+    return set;
+  };
+  const corsOk = (rawH, creds) => {
+    const h = corsHeaderMap(rawH);
+    const o = _mapGet(h, "access-control-allow-origin");
+    if (o === undefined) return false;
+    if (o === "*" && !creds) return true;
+    if (o !== _pageOrigin) return false;
+    return !creds || _mapGet(h, "access-control-allow-credentials") === "true";
+  };
+  const corsSafeResponse = new _NativeSet(["cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma"]);
+  const corsExposed = (rawH, creds) => {
+    const s = rawH ? _toString(rawH) : "";
+    const firstNl = _strIndexOf(s, "\n");
+    const statusLine = _stripCR(firstNl < 0 ? s : _strSlice(s, 0, firstNl));
+    if (firstNl < 0) return statusLine;
+    const ex = _corsCsvSet(_mapGet(corsHeaderMap(s), "access-control-expose-headers"), true);
+    const all = !creds && _setHas(ex, "*");
+    let out = statusLine;
+    for (let pos = firstNl + 1; pos < s.length;) {
+      const nl = _strIndexOf(s, "\n", pos);
+      const line = _stripCR(_strSlice(s, pos, nl < 0 ? s.length : nl));
+      const colon = _strIndexOf(line, ":");
+      if (colon > 0) {
+        const k = _strToLowerCase(_strTrim(_strSlice(line, 0, colon)));
+        if (_setHas(corsSafeResponse, k) || _setHas(ex, k) || (all && k !== "set-cookie" && k !== "set-cookie2")) {
+          out += "\r\n" + line;
+        }
+      }
+      if (nl < 0) break;
+      pos = nl + 1;
+    }
+    return out;
+  };
+  const crossOrigin = url => {
+    const p = _parseUrl(url);
+    return p !== null && (p.protocol === "http:" || p.protocol === "https:") && p.origin !== _pageOrigin;
+  };
+  const _isSimpleMethod = m => m === "GET" || m === "HEAD" || m === "POST";
+  const _corsUnsafeHeaders = lines => {
+    const seen = new _NativeSet();
+    const out = [];
+    for (let idx = 0; idx < lines.length; idx++) {
+      const l = _toString(lines[idx]);
+      const ci = _strIndexOf(l, ":");
+      if (ci < 0) continue;
+      const k = _strTrim(_strSlice(l, 0, ci));
+      const v = _strTrim(_strSlice(l, ci + 1));
+      const lk = _strToLowerCase(k);
+      // (an empty Content-Type line is the host's way to send none: not a header the page set)
+      if (v === "" && lk === "content-type") continue;
+      if (!corsSafeHeader(k, v) && !_setHas(seen, lk)) {
+        _setAdd(seen, lk);
+        _arrAppend(out, lk);
+      }
+    }
+    _arrSort(out);
+    return out;
+  };
   // a request to another origin, sent once its preflight (when it needs one) allows it; cb gets its answer, or a
   // network error (status 0) when the server does not allow it (at once when sync)
   const corsSend = (flags, method, url, lines, body, creds, cb, sync) => {
     const fail = "0\u0001\u0001\u0001";
-    const send = (f, m, ls, b, then) => { if (sync) then(call(62, f, 0, m + "\u0001" + url, ls.join("\n") + "\u0002" + b)); else netStart(f, m + "\u0001" + url, ls.join("\n") + "\u0002" + b, then); };
-    const go = () => send(flags | 8 | (creds ? 0 : 4), method, lines, body, r => { const p = String(r).split("\u0001"); if (!+p[0] || !corsOk(p[1], creds)) return cb(fail); p[1] = corsExposed(p[1], creds); cb(p.join("\u0001")); });
-    // (an empty Content-Type line is the host's way to send none: not a header the page set)
-    const unsafe = [...new Set(lines.map(l => [l.slice(0, l.indexOf(":")).trim(), l.slice(l.indexOf(":") + 1).trim()]).filter(([k, v]) => !(v === "" && k.toLowerCase() === "content-type") && !corsSafeHeader(k, v)).map(([k]) => k.toLowerCase()))].sort();
-    const simple = ["GET", "HEAD", "POST"].includes(method);
+    const send = (f, m, ls, b, then) => {
+      const payload = _joinArr(ls, "\n") + "\u0002" + b;
+      if (sync) then(call(62, f, 0, m + "\u0001" + url, payload));
+      else netStart(f, m + "\u0001" + url, payload, then);
+    };
+    const go = () => send(flags | 8 | (creds ? 0 : 4), method, lines, body, r => {
+      const p = _splitNetReply(r);
+      if (!p || !p.status || !corsOk(p.headers, creds)) return cb(fail);
+      cb(_toString(p.status) + "\u0001" + corsExposed(p.headers, creds) + "\u0001" + p.url + "\u0001" + p.body);
+    });
+    const unsafe = _corsUnsafeHeaders(lines);
+    const simple = _isSimpleMethod(method);
     if (simple && !unsafe.length) return go();
-    const pre = ["Access-Control-Request-Method: " + method]; if (unsafe.length) pre.push("Access-Control-Request-Headers: " + unsafe.join(","));
+    const pre = [];
+    _arrAppend(pre, "Access-Control-Request-Method: " + method);
+    if (unsafe.length) _arrAppend(pre, "Access-Control-Request-Headers: " + _joinArr(unsafe, ","));
     send(8 | 4 | (flags & 16), "OPTIONS", pre, "", r => {
-      const p = String(r).split("\u0001"); const st = +p[0];
-      if (!(st >= 200 && st < 300) || !corsOk(p[1], creds)) return cb(fail);
-      const h = corsHeaderMap(p[1]); const list = k => (h.get(k) || "").split(",").map(x => x.trim()).filter(Boolean);
-      const ms = list("access-control-allow-methods"), hs = list("access-control-allow-headers").map(x => x.toLowerCase());
-      if (!simple && !ms.includes(method) && !(ms.includes("*") && !creds)) return cb(fail);
-      for (const n of unsafe) if (!hs.includes(n) && !(hs.includes("*") && !creds && n !== "authorization")) return cb(fail);
+      const p = _splitNetReply(r);
+      const st = p ? p.status : 0;
+      if (!(st >= 200 && st < 300) || !corsOk(p.headers, creds)) return cb(fail);
+      const h = corsHeaderMap(p.headers);
+      const ms = _corsCsvSet(_mapGet(h, "access-control-allow-methods"), false);
+      const hs = _corsCsvSet(_mapGet(h, "access-control-allow-headers"), true);
+      if (!simple && !_setHas(ms, method) && !(_setHas(ms, "*") && !creds)) return cb(fail);
+      for (let i = 0; i < unsafe.length; i++) {
+        const n = unsafe[i];
+        if (!_setHas(hs, n) && !(_setHas(hs, "*") && !creds && n !== "authorization")) return cb(fail);
+      }
       go();
     });
   };
@@ -13756,143 +14027,163 @@
       sig._follow(r => { if (abortHook) abortHook(r); rej(r); });
     }
     const req = u && u.url ? u : null;
-    const url = new URL(req ? req.url : u, location.href).href;
-    const method = String(o.method || (req && req.method) || "GET").toUpperCase();
+    const parsedUrl = _parseUrl(req ? req.url : u, _pageHref);
+    if (!parsedUrl) { rej(new _NativeTypeError("Invalid URL")); return; }
+    const url = parsedUrl.href;
+    const method = _strToUpperCase(_toString(o.method || (req && req.method) || "GET"));
     const hs = new Headers(o.headers || (req && req.headers) || {});
-    const lines = []; hs.forEach((v, k) => { if (!forbiddenHeader(k)) lines.push(k + ": " + v); });
+    const lines = []; _mapForEach(hs._m, (v, k) => { if (!forbiddenHeader(k)) _arrAppend(lines, k + ": " + v); });
     const given = o.body !== undefined ? o.body : req && req._body;
     requestLines(lines, method, given);
     const [body, bin] = bodyOut(given);
-    if (!(o && o._bypassSW) && (url.startsWith("http://") || url.startsWith("https://"))) {
+    if (!(o && o._bypassSW) && (_strStartsWith(url, "http://") || _strStartsWith(url, "https://"))) {
       if (!theSW) { try { theSW = makeSW(); } catch (_) {} }
       if (_swInterceptFetch) {
-        const hdrPairs = []; hs.forEach((v, k) => hdrPairs.push([k, v]));
+        const hdrPairs = []; _mapForEach(hs._m, (v, k) => _arrAppend(hdrPairs, [k, v]));
         const swHit = _swInterceptFetch(url, method, hdrPairs, given == null ? null : body, bin);
         if (swHit) { swHit.then(res, rej); return; }
       }
     }
-    if (url.startsWith("blob:")) {
-      const b = blobObjs.get(url.split("#")[0]);
-      if (method !== "GET" || !b) { rej(new TypeError("Failed to fetch")); return; }
-      const h = { "content-type": b.type, "content-length": String(b.size) };
+    if (_strStartsWith(url, "blob:")) {
+      const b = _mapGet(blobObjs, _stripHash(url));
+      if (method !== "GET" || !b) { rej(new _NativeTypeError("Failed to fetch")); return; }
+      const h = { "content-type": b.type, "content-length": _toString(b.size) };
       res(new Response(b._u.slice(), { status: 200, statusText: "OK", headers: h, url, _type: "basic" }));
       return;
     }
-    if (url.startsWith("data:")) {
-      const comma = url.indexOf(",");
-      if (comma < 0) { rej(new TypeError("Failed to fetch")); return; }
-      let meta = url.slice(5, comma), rawData = url.slice(comma + 1), isB64 = false;
-      if (/;base64$/i.test(meta)) { isB64 = true; meta = meta.slice(0, -7); }
+    if (_strStartsWith(url, "data:")) {
+      const comma = _strIndexOf(url, ",");
+      if (comma < 0) { rej(new _NativeTypeError("Failed to fetch")); return; }
+      let meta = _strSlice(url, 5, comma), rawData = _strSlice(url, comma + 1), isB64 = false;
+      if (_strToLowerCase(_strSlice(meta, -7)) === ";base64") { isB64 = true; meta = _strSlice(meta, 0, -7); }
       const mime = meta || "text/plain;charset=US-ASCII";
       try {
         let bytes;
         if (isB64) {
           const binStr = atob(decodeURIComponent(rawData).replace(/\s+/g, ""));
           bytes = new Uint8Array(binStr.length);
-          for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+          for (let i = 0; i < binStr.length; i++) bytes[i] = _strCharCodeAt(binStr, i);
         } else {
           bytes = new TextEncoder().encode(decodeURIComponent(rawData));
         }
-        res(new Response(bytes, { status: 200, statusText: "OK", headers: { "content-type": mime, "content-length": String(bytes.length) }, url, _type: "basic" }));
-      } catch (e) { rej(new TypeError("Failed to fetch")); }
+        res(new Response(bytes, { status: 200, statusText: "OK", headers: { "content-type": mime, "content-length": _toString(bytes.length) }, url, _type: "basic" }));
+      } catch (e) { rej(new _NativeTypeError("Failed to fetch")); }
       return;
     }
     const parseHeaders = rawH => {
       const h = new Headers();
-      for (const l of String(rawH || "").split(/\r?\n/).slice(1)) {
-        const i = l.indexOf(":");
-        if (i > 0) {
-          const k = l.slice(0, i).trim(), v = l.slice(i + 1).trim();
-          if (k.toLowerCase() === "content-type") {
-            if (v !== "" || !h.has(k)) h.set(k, v);
-          } else {
-            h.append(k, v);
+      const s = rawH ? _toString(rawH) : "";
+      const firstNl = _strIndexOf(s, "\n");
+      const firstLine = _stripCR(firstNl < 0 ? s : _strSlice(s, 0, firstNl));
+      if (firstNl >= 0) {
+        for (let pos = firstNl + 1; pos < s.length;) {
+          const nl = _strIndexOf(s, "\n", pos);
+          const l = _stripCR(_strSlice(s, pos, nl < 0 ? s.length : nl));
+          const i = _strIndexOf(l, ":");
+          if (i > 0) {
+            const lk = _strToLowerCase(_strTrim(_strSlice(l, 0, i))), v = _strTrim(_strSlice(l, i + 1));
+            if (lk === "content-type") {
+              if (v !== "" || !_mapHas(h._m, lk)) _mapSet(h._m, lk, v);
+            } else {
+              const prev = _mapGet(h._m, lk);
+              _mapSet(h._m, lk, prev === undefined ? v : prev + ", " + v);
+            }
           }
+          if (nl < 0) break;
+          pos = nl + 1;
         }
       }
-      const line = (String(rawH || "").split(/\r?\n/)[0] || "").match(/^\S+\s+\d+\s*(.*)$/);
-      return [h, line ? line[1] : ""];
+      let statusText = "";
+      const sp1 = _strIndexOf(firstLine, " ");
+      if (sp1 > 0) {
+        let p = sp1 + 1;
+        while (p < firstLine.length && _strCharCodeAt(firstLine, p) === 32) p++;
+        const sp2 = _strIndexOf(firstLine, " ", p);
+        if (sp2 > p) statusText = _strTrim(_strSlice(firstLine, sp2 + 1));
+      }
+      return [h, statusText];
     };
     const redirectMode = (o && o.redirect) || (req && req.redirect) || "follow";
     const answer = r => {
-      const p = String(r).split("\u0001"); const status = +p[0];
-      if (!status) { rej(new TypeError("Failed to fetch")); return; }
-      const [h, statusText] = parseHeaders(p[1]);
-      let type = "cors"; try { type = new URL(url).origin === location.origin ? "basic" : "cors"; } catch (e) {}
-      const redirected = p[2].split("#")[0] !== url.split("#")[0];
-      if (redirected && redirectMode === "error") { rej(new TypeError("Failed to fetch: redirected")); return; }
+      const p = _splitNetReply(r);
+      const status = p ? p.status : 0;
+      if (!status) { rej(new _NativeTypeError("Failed to fetch")); return; }
+      const [h, statusText] = parseHeaders(p.headers);
+      const type = parsedUrl.origin === _pageOrigin ? "basic" : "cors";
+      const redirected = _stripHash(p.url) !== _stripHash(url);
+      if (redirected && redirectMode === "error") { rej(new _NativeTypeError("Failed to fetch: redirected")); return; }
       if (redirected && redirectMode === "manual") { res(new Response(null, { status: 0, statusText: "", headers: {}, url: "", _type: "opaqueredirect" })); return; }
-      res(new Response(null, { status, statusText, headers: h, url: p[2], _raw: p.slice(3).join("\u0001"), _type: type, _redirected: redirected }));
+      res(new Response(null, { status, statusText, headers: h, url: p.url, _raw: p.body, _type: type, _redirected: redirected }));
     };
     const cross = crossOrigin(url), mode = o.mode || (req && req.mode) || "cors", cred = o.credentials || (req && req.credentials) || "same-origin";
     const ka = (o.keepalive || (req && req.keepalive) ? 16 : 0) | (o._sse ? 32 : 0) | (o === swImportOptions ? 64 : 0);
-    if (cross && mode === "same-origin") { rej(new TypeError("Failed to fetch: another origin in same-origin mode")); return; }
+    if (cross && mode === "same-origin") { rej(new _NativeTypeError("Failed to fetch: another origin in same-origin mode")); return; }
     if (cross && mode === "no-cors") {
-      if (!["GET", "HEAD", "POST"].includes(method)) { rej(new TypeError("Failed to fetch: no-cors is for GET, HEAD and POST")); return; }
-      netStart((bin ? 1 : 0) | 2 | ka | (cred === "include" ? 0 : 4), method + "\u0001" + url, lines.join("\n") + "\u0002" + body, r => {
-        if (!+String(r).split("\u0001")[0]) rej(new TypeError("Failed to fetch"));
+      if (!_isSimpleMethod(method)) { rej(new _NativeTypeError("Failed to fetch: no-cors is for GET, HEAD and POST")); return; }
+      netStart((bin ? 1 : 0) | 2 | ka | (cred === "include" ? 0 : 4), method + "\u0001" + url, _joinArr(lines, "\n") + "\u0002" + body, r => {
+        const p = _splitNetReply(r);
+        if (!p || !p.status) rej(new _NativeTypeError("Failed to fetch"));
         else res(new Response(null, { status: 0, statusText: "", headers: {}, url: "", _type: "opaque" }));
       });
       return;
     }
     const startStream = (flags, isCors, withCreds) => {
-      const id = +raw(119, flags, workerOwn > 0 ? -workerOwn : 0, method + "\u0001" + url, lines.join("\n") + "\u0002" + body);
-      if (!(id > 0)) { setTimeout(() => rej(new TypeError("Failed to fetch")), 0); return; }
+      const id = +raw(119, flags, workerOwn > 0 ? -workerOwn : 0, method + "\u0001" + url, _joinArr(lines, "\n") + "\u0002" + body);
+      if (!(id > 0)) { setTimeout(() => rej(new _NativeTypeError("Failed to fetch")), 0); return; }
       let ctrl = null, headDone = false, aborted = false;
       abortHook = reason => {
         if (aborted) return;
         aborted = true;
-        streamWaiting.delete(id);
+        _mapDelete(streamWaiting, id);
         try { raw(119, id, 1, "", ""); } catch (e) {}
         if (ctrl) try { ctrl.error(reason); } catch (e) {}
       };
-      streamWaiting.set(id, {
+      _mapSet(streamWaiting, id, {
         head(status, rawH, finalUrl) {
           if (aborted || headDone) return;
           headDone = true;
           if (!status) {
-            streamWaiting.delete(id);
-            rej(new TypeError("Failed to fetch"));
+            _mapDelete(streamWaiting, id);
+            rej(new _NativeTypeError("Failed to fetch"));
             return;
           }
           if (isCors) {
             if (!corsOk(rawH, withCreds)) {
-              streamWaiting.delete(id);
+              _mapDelete(streamWaiting, id);
               try { raw(119, id, 1, "", ""); } catch (e) {}
-              rej(new TypeError("Failed to fetch"));
+              rej(new _NativeTypeError("Failed to fetch"));
               return;
             }
             rawH = corsExposed(rawH, withCreds);
           }
           const fin = finalUrl || url;
-          const redirected = fin.split("#")[0] !== url.split("#")[0];
+          const redirected = _stripHash(fin) !== _stripHash(url);
           if (mode === "same-origin" && crossOrigin(fin)) {
-            streamWaiting.delete(id);
+            _mapDelete(streamWaiting, id);
             try { raw(119, id, 1, "", ""); } catch (e) {}
-            rej(new TypeError("Failed to fetch: redirected to another origin in same-origin mode"));
+            rej(new _NativeTypeError("Failed to fetch: redirected to another origin in same-origin mode"));
             return;
           }
           if (redirected && redirectMode === "error") {
-            streamWaiting.delete(id);
+            _mapDelete(streamWaiting, id);
             try { raw(119, id, 1, "", ""); } catch (e) {}
-            rej(new TypeError("Failed to fetch: redirected"));
+            rej(new _NativeTypeError("Failed to fetch: redirected"));
             return;
           }
           if (redirected && redirectMode === "manual") {
-            streamWaiting.delete(id);
+            _mapDelete(streamWaiting, id);
             try { raw(119, id, 1, "", ""); } catch (e) {}
             res(new Response(null, { status: 0, statusText: "", headers: {}, url: "", _type: "opaqueredirect" }));
             return;
           }
           const [h, statusText] = parseHeaders(rawH);
-          let type = isCors ? "cors" : "basic";
-          try { type = new URL(url).origin === location.origin ? "basic" : "cors"; } catch (e) {}
+          const type = parsedUrl.origin === _pageOrigin ? "basic" : "cors";
           const stream = new global.ReadableStream({
             start(c) { ctrl = c; },
             cancel() {
               if (!aborted) {
                 aborted = true;
-                streamWaiting.delete(id);
+                _mapDelete(streamWaiting, id);
                 try { raw(119, id, 1, "", ""); } catch (e) {}
               }
             },
@@ -13906,21 +14197,21 @@
         end(ok, err) {
           if (aborted) return;
           if (!headDone) {
-            rej(new TypeError("Failed to fetch"));
+            rej(new _NativeTypeError("Failed to fetch"));
           } else if (ctrl) {
-            try { if (ok) ctrl.close(); else ctrl.error(new TypeError(err || "Failed to fetch")); } catch (e) {}
+            try { if (ok) ctrl.close(); else ctrl.error(new _NativeTypeError(err || "Failed to fetch")); } catch (e) {}
           }
         },
       });
     };
-    if (url.startsWith("data:") || url.startsWith("chrome-extension://")) {
-      netStart((bin ? 1 : 0) | 2 | ka | (cred === "omit" ? 4 : 0), method + "\u0001" + url, lines.join("\n") + "\u0002" + body, answer);
+    if (_strStartsWith(url, "data:") || _strStartsWith(url, "chrome-extension://")) {
+      netStart((bin ? 1 : 0) | 2 | ka | (cred === "omit" ? 4 : 0), method + "\u0001" + url, _joinArr(lines, "\n") + "\u0002" + body, answer);
       return;
     }
     if (cross) {
       const withCreds = cred === "include";
-      const unsafe = [...new Set(lines.map(l => [l.slice(0, l.indexOf(":")).trim(), l.slice(l.indexOf(":") + 1).trim()]).filter(([k, v]) => !(v === "" && k.toLowerCase() === "content-type") && !corsSafeHeader(k, v)).map(([k]) => k.toLowerCase()))].sort();
-      const simple = ["GET", "HEAD", "POST"].includes(method);
+      const unsafe = _corsUnsafeHeaders(lines);
+      const simple = _isSimpleMethod(method);
       if (simple && !unsafe.length) {
         startStream((bin ? 1 : 0) | 2 | 8 | ka | (withCreds ? 0 : 4), true, withCreds);
       } else {
@@ -14191,28 +14482,51 @@
     _emit(t, target = this, loaded = 0, total = 0) { target.dispatchEvent(t === "readystatechange" ? new Event(t) : new global.ProgressEvent(t, { lengthComputable: total > 0, loaded, total })); }
     open(m, u, async, user, pass) {
       if (arguments.length < 2) throw new TypeError("open needs a method and a URL");
-      m = String(m); if (!xhrToken.test(m)) throw new DOMException("Invalid method", "SyntaxError");
-      if (/^(connect|trace|track)$/i.test(m)) throw new DOMException("Forbidden method", "SecurityError");
-      if (/^(delete|get|head|options|post|put)$/i.test(m)) m = m.toUpperCase();
-      let url; try { url = docURL(String(u), document ? document.baseURI : location.href); } catch (e) { throw new DOMException("Invalid URL", "SyntaxError"); }
+      m = _toString(m); if (!_reTest(xhrToken, m)) throw new DOMException("Invalid method", "SyntaxError");
+      const lm = _strToLowerCase(m);
+      if (lm === "connect" || lm === "trace" || lm === "track") throw new DOMException("Forbidden method", "SecurityError");
+      if (lm === "delete" || lm === "get" || lm === "head" || lm === "options" || lm === "post" || lm === "put") m = _strToUpperCase(m);
+      const baseHref = (document && document.baseURI) || _pageHref;
+      const parsed = _parseUrl(u, baseHref, 1) || _parseUrl(u, _pageHref, 1);
+      if (!parsed) throw new DOMException("Invalid URL", "SyntaxError");
       const sync = arguments.length > 2 && !async;
       if (!this._inWorker && workerParent < 0 && sync && this._rt !== "") throw new DOMException("a synchronous request has no responseType", "InvalidAccessError");
-      this._gen++; this._m = m; this._u = url.href; this._sync = sync; this._h = []; this._send = false;
+      this._gen++; this._m = m; this._u = parsed.href; this._sync = sync; this._h = []; this._send = false;
       this._st = 0; this._stt = ""; this._rh = ""; this._raw = null; this._url = "";
       if (this._rs !== 1) { this._rs = 1; this._emit("readystatechange"); }
     }
     setRequestHeader(k, v) {
       if (arguments.length < 2) throw new TypeError("setRequestHeader needs a name and a value");
       if (this._rs !== 1 || this._send) throw new DOMException("setRequestHeader is for an opened request not sent", "InvalidStateError");
-      k = String(k); v = String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
-      if (!xhrToken.test(k) || /[\0\r\n]/.test(v)) throw new DOMException("Invalid header", "SyntaxError");
+      k = _toString(k); v = _toString(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+      if (!_reTest(xhrToken, k) || _reTest(/[\0\r\n]/, v)) throw new DOMException("Invalid header", "SyntaxError");
       if (forbiddenHeader(k)) return;
-      const i = this._h.findIndex(l => l.slice(0, l.indexOf(":")).toLowerCase() === k.toLowerCase());
-      if (i >= 0) this._h[i] += ", " + v; else this._h.push(k + ": " + v);
+      const lk = _strToLowerCase(k);
+      let idx = -1;
+      for (let j = 0; j < this._h.length; j++) {
+        const l = _toString(this._h[j]);
+        const ci = _strIndexOf(l, ":");
+        if (ci > 0 && _strToLowerCase(_strSlice(l, 0, ci)) === lk) { idx = j; break; }
+      }
+      if (idx >= 0) this._h[idx] += ", " + v; else _arrAppend(this._h, k + ": " + v);
     }
-    _lines() { return (this._rh || "").split(/\r?\n/).slice(1).filter(Boolean); }
-    getResponseHeader(k) { if (this._rs < 2) return null; k = String(k).toLowerCase(); const vs = []; for (const l of this._lines()) { const i = l.indexOf(":"); if (i > 0 && l.slice(0, i).trim().toLowerCase() === k && !/^set-cookie2?$/.test(k)) vs.push(l.slice(i + 1).trim()); } return vs.length ? vs.join(", ") : null; }
-    getAllResponseHeaders() { if (this._rs < 2) return ""; const m = new Map(); for (const l of this._lines()) { const i = l.indexOf(":"); if (i <= 0) continue; const k = l.slice(0, i).trim().toLowerCase(); if (/^set-cookie2?$/.test(k)) continue; const v = l.slice(i + 1).trim(); m.set(k, m.has(k) ? m.get(k) + ", " + v : v); } return [...m.keys()].sort().map(k => k + ": " + m.get(k) + "\r\n").join(""); }
+    getResponseHeader(k) {
+      if (this._rs < 2) return null;
+      const lk = _strToLowerCase(_toString(k));
+      if (lk === "set-cookie" || lk === "set-cookie2") return null;
+      const v = _mapGet(corsHeaderMap(this._rh), lk);
+      return v === undefined ? null : v;
+    }
+    getAllResponseHeaders() {
+      if (this._rs < 2) return "";
+      const m = corsHeaderMap(this._rh);
+      const keys = [];
+      _mapForEach(m, (_v, k) => { if (k !== "set-cookie" && k !== "set-cookie2") _arrAppend(keys, k); });
+      _arrSort(keys);
+      let out = "";
+      for (let i = 0; i < keys.length; i++) out += keys[i] + ": " + _mapGet(m, keys[i]) + "\r\n";
+      return out;
+    }
     overrideMimeType(t) { if (this._rs === 3 || this._rs === 4) throw new DOMException("overrideMimeType is for before loading", "InvalidStateError"); this._mime = String(t); }
     _type() { return (this._mime !== null ? this._mime : this.getResponseHeader("content-type") || "").toLowerCase(); }
     _text() { if (this._raw === null) return ""; const cs = /charset=["']?([^;"'\s]+)/.exec(this._type()); if (cs && cs[1].toLowerCase() === "x-user-defined") { let o = ""; for (let i = 0; i < this._raw.length; i++) { const b = this._raw.charCodeAt(i); o += String.fromCharCode(b < 0x80 ? b : 0xF700 + b); } return o; } if (cs) { try { return new TextDecoder(cs[1]).decode(latin1Bytes(this._raw)); } catch (e) {} } return latin1Text(this._raw); }
@@ -14256,10 +14570,21 @@
       const fail = kind => { if (gen !== this._gen) return; this._gen++; this._rs = 4; this._send = false; this._raw = null; this._st = 0; this._stt = ""; this._rh = ""; this._emit("readystatechange"); if (this._sync) throw new DOMException("network error", "NetworkError"); if (this._upHad) { this._emit(kind, this.upload); this._emit("loadend", this.upload); } this._emit(kind); this._emit("loadend"); };
       const done = r => {
         if (gen !== this._gen) return;
-        const p = String(r).split("\u0001"); const st = +p[0];
+        const p = _splitNetReply(r);
+        const st = p ? p.status : 0;
         if (!st) return fail("error");
-        this._st = st; this._rh = p[1]; this._url = p[2] || this._u; const raw = p.slice(3).join("\u0001");
-        const sl = /^HTTP\/[\d.]+ \d+ ?(.*)$/.exec((this._rh || "").split(/\r?\n/)[0] || ""); this._stt = sl ? sl[1].trim() : "";
+        this._st = st; this._rh = p.headers; this._url = p.url || this._u; const raw = p.body;
+        const firstNl = _strIndexOf(this._rh, "\n");
+        const firstLine = _stripCR(firstNl < 0 ? this._rh : _strSlice(this._rh, 0, firstNl));
+        let stt = "";
+        const sp1 = _strIndexOf(firstLine, " ");
+        if (sp1 > 0) {
+          let sp = sp1 + 1;
+          while (sp < firstLine.length && _strCharCodeAt(firstLine, sp) === 32) sp++;
+          const sp2 = _strIndexOf(firstLine, " ", sp);
+          if (sp2 > sp) stt = _strTrim(_strSlice(firstLine, sp2 + 1));
+        }
+        this._stt = stt;
         const n = raw.length;
         if (this._sync) { this._raw = raw; this._rs = 4; this._send = false; this._emit("readystatechange"); this._emit("load", this, n, n); this._emit("loadend", this, n, n); return; }
         if (this._upHad) { this._emit("progress", this.upload, out.length, out.length); this._emit("load", this.upload, out.length, out.length); this._emit("loadend", this.upload, out.length, out.length); }
@@ -14271,7 +14596,7 @@
       };
       // (to another origin: through CORS, with cookies only when withCredentials asks for them)
       const cross = crossOrigin(this._u);
-      if (this._sync) { if (cross) corsSend((bin ? 1 : 0) | 2, this._m, this._u, this._h, out, this.withCredentials, done, true); else done(call(62, (bin ? 1 : 0) | 2, 0, this._m + "\u0001" + this._u, this._h.join("\n") + "\u0002" + out)); return; }
+      if (this._sync) { if (cross) corsSend((bin ? 1 : 0) | 2, this._m, this._u, this._h, out, this.withCredentials, done, true); else done(call(62, (bin ? 1 : 0) | 2, 0, this._m + "\u0001" + this._u, _joinArr(this._h, "\n") + "\u0002" + out)); return; }
       this._send = true;
       // (upload events only when the page listens for them and there is a body, as the standard says)
       const up = this.upload; this._upHad = body != null && ((up._l && up._l.size > 0) || ["onloadstart", "onprogress", "onload", "onloadend", "onerror", "onabort", "ontimeout"].some(k => typeof up[k] === "function"));
@@ -14279,7 +14604,7 @@
       if (this._upHad) this._emit("loadstart", this.upload, 0, out.length);
       if (this._timeout) setTimeout(() => { if (gen === this._gen && this._rs !== 4) fail("timeout"); }, this._timeout);
       if (cross) corsSend((bin ? 1 : 0) | 2, this._m, this._u, this._h, out, this.withCredentials, done, false);
-      else netStart((bin ? 1 : 0) | 2, this._m + "\u0001" + this._u, this._h.join("\n") + "\u0002" + out, done);
+      else netStart((bin ? 1 : 0) | 2, this._m + "\u0001" + this._u, _joinArr(this._h, "\n") + "\u0002" + out, done);
     }
   }
   for (const [k, v] of [["UNSENT", 0], ["OPENED", 1], ["HEADERS_RECEIVED", 2], ["LOADING", 3], ["DONE", 4]]) { Object.defineProperty(XMLHttpRequest, k, { value: v, enumerable: true }); Object.defineProperty(XMLHttpRequest.prototype, k, { value: v, enumerable: true }); }
@@ -14328,7 +14653,8 @@
   const viewBytes = a => a instanceof ArrayBuffer ? new Uint8Array(a) : ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(0);
   class TextDecoder {
     constructor(label = "utf-8", o = {}) {
-      const e = getEncodingNames().get(String(label).trim().toLowerCase());
+      const lbl = String(label).trim().toLowerCase();
+      const e = (lbl === "utf-8" || lbl === "utf8") ? "UTF-8" : getEncodingNames().get(lbl);
       if (!e || e === "replacement") throw new RangeError("unknown encoding: " + label);
       this._enc = e.toLowerCase(); this._fatal = !!(o && o.fatal); this._ignoreBOM = !!(o && o.ignoreBOM); this._rest = []; this._started = false;
     }
@@ -20693,7 +21019,7 @@
   // here, given to the host's own calls only, which name them with its key: __fvH(key).__click(...)
   {
     const hostOnly = Object.create(null);
-    for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvSetLang", "__fvTabWidth", "__fvSetHidden", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty", "__fvIdbDropCtx"]) {
+    for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvSetLang", "__fvTabWidth", "__fvSetHidden", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty", "__fvIdbDropCtx", "__setUrl"]) {
       const f = global[k]; if (typeof f === "function") { hostOnly[k] = f; delete global[k]; }
     }
     Object.freeze(hostOnly);
