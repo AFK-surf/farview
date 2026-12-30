@@ -247,7 +247,22 @@
   let hasXmlDocs = false, hasPrefixedHtml = false, hasNsAttrs = false, hasOtherDocs = false, docRootId = 0, onAttrGen = 0;
   const connIds = new Set(); let connVer = 0;
   // custom elements: their classes by name, names by class, the element being upgraded, shadow roots made by scripts
-  const ceDefs = new Map(), ceTags = new Map(), ceWaits = new Map(), shadowRoots = []; let upgrading = null;
+  const ceDefs = new Map(), ceTags = new Map(), ceWaits = new Map(), ceDisabledShadow = new Map(); let upgrading = null;
+  const shadowRootRefs = [];
+  let _srCount = 0;
+  const addShadowRootRef = sr => { shadowRootRefs.push(new WeakRef(sr)); _srCount++; };
+  const liveShadowRoots = () => {
+    if (!_srCount) return [];
+    const out = [];
+    let w = 0;
+    for (let i = 0; i < shadowRootRefs.length; i++) {
+      const sr = shadowRootRefs[i].deref();
+      if (sr) { shadowRootRefs[w++] = shadowRootRefs[i]; out.push(sr); }
+    }
+    shadowRootRefs.length = w;
+    _srCount = w;
+    return out;
+  };
   const FV_DOC = Symbol("fv.doc");
   const FV_CE_CONN = Symbol("fv.ceConn");
   const ceUpgrade = e => {
@@ -288,16 +303,119 @@
   // a <link> put into the document loads, as a browser's does: its load event after the code that inserted it (a
   // bundler's preloader waits on it before importing what needs the sheet); the sheet itself the layout reads
   const linksLoaded = new Set();
-  // the links, scripts and frames of a subtree put in, found in one query (each node put in was asked three times)
+  const stylesLoadSeq = new WeakMap();
+  const styleLoadPending = new WeakMap();
+  const isCssStyleEl = s => {
+    if (!s || s.localName !== "style") return false;
+    const ty = (s.getAttribute("type") || "").trim().toLowerCase();
+    return ty === "" || ty === "text/css";
+  };
+  const beginStyleLoad = s => {
+    if (s.ownerDocument !== document || global.__readyState === "complete" || styleLoadPending.get(s)) return;
+    styleLoadPending.set(s, true);
+    call(OP.SHEET, 3, 1, "");
+  };
+  const endStyleLoad = s => {
+    if (!styleLoadPending.get(s)) return;
+    styleLoadPending.delete(s);
+    call(OP.SHEET, 3, -1, "");
+  };
+  const invalidateStyleSheet = s => {
+    if (!s || s.localName !== "style") return;
+    stylesLoadSeq.set(s, (stylesLoadSeq.get(s) || 0) + 1);
+    if (s._sheet) {
+      const hadOwn = !!s._sheet._own;
+      s._sheet = null;
+      s._sheetText = undefined;
+      if (hadOwn) call(61, s._id, 1, "");
+    }
+  };
+  const updateStyleBlock = (s, invalidateCssom = false) => {
+    if (!s || s.localName !== "style") return;
+    if (invalidateCssom) invalidateStyleSheet(s);
+    if (!isCssStyleEl(s) || !s.isConnected) {
+      endStyleLoad(s);
+      return;
+    }
+    const seq = (stylesLoadSeq.get(s) || 0) + 1;
+    stylesLoadSeq.set(s, seq);
+    beginStyleLoad(s);
+    setTimeout(() => {
+      if (stylesLoadSeq.get(s) !== seq) return;
+      if (!s.isConnected) { endStyleLoad(s); return; }
+      const ok = call(OP.SHEET, 2, s._id, "") !== "0";
+      if (stylesLoadSeq.get(s) !== seq) return;
+      if (s.isConnected) s.dispatchEvent(new Event(ok ? "load" : "error"));
+      endStyleLoad(s);
+    }, 0);
+  };
+  const stylesInserted = list => { for (const s of list) updateStyleBlock(s, false); };
+  const collectLocalShadowStyles = (root, includeSelf, styles, links) => {
+    const visit = (node, checkSelf) => {
+      if (!node) return;
+      if (checkSelf && node._nodeType === 1 && typeof node._knownShadow === "function") {
+        const sr = node._knownShadow();
+        if (sr) {
+          const srMask = fvi(110, sr._id, 2);
+          if (srMask & 1) {
+            for (const e of sr.querySelectorAll(links ? "style,link" : "style")) {
+              if (e.localName === "style") styles.push(e);
+              else if (links) links.push(e);
+            }
+          }
+          if (srMask & 2) visit(sr, false);
+        }
+      }
+      let k = fvi(110, node._id, 1);
+      while (k > 0) {
+        const el = k < 65536 ? wArr[k] || wrap(k) : wrap(k);
+        if (el && el._nodeType === 1) {
+          const m = fvi(110, el._id, 2);
+          if (m & 2) visit(el, true);
+        }
+        k = fvi(OP.SIBLING, k, 3);
+      }
+    };
+    visit(root, includeSelf);
+  };
+  const onSubtreeDisconnected = (node, onlyChildren) => {
+    if (!node || !node.isConnected) return;
+    if (!onlyChildren && node._nodeType === 1 && node.localName === "style") {
+      invalidateStyleSheet(node);
+      endStyleLoad(node);
+      return;
+    }
+    if (node._noKids || (node._nodeType !== 1 && node._nodeType !== 11)) return;
+    const mask = fvi(110, node._id, onlyChildren ? 3 : 2);
+    if (!mask) return;
+    const styles = [];
+    if ((mask & 1) && node.querySelectorAll) {
+      for (const e of node.querySelectorAll("style")) styles.push(e);
+    }
+    if (mask & 2) {
+      collectLocalShadowStyles(node, !onlyChildren, styles, null);
+    }
+    for (let i = 0; i < styles.length; i++) {
+      invalidateStyleSheet(styles[i]);
+      endStyleLoad(styles[i]);
+    }
+  };
+  // the links, scripts, styles and frames of a subtree put in, found in one query (each node put in was asked three times)
   const insertedKinds = n => {
     const ln = n.localName;
-    if (ln === "link") return { links: [n], scripts: [], frames: [] };
-    if (ln === "script") return { links: [], scripts: [n], frames: [] };
-    if (ln === "iframe") return { links: [], scripts: [], frames: [n] };
-    if (n._noKids || !n.querySelectorAll || !calli(110, n._id, 2)) return null;
-    const links = [], scripts = [], frames = [];
-    for (const e of n.querySelectorAll("link,script,iframe")) { const t = e.localName; (t === "link" ? links : t === "script" ? scripts : t === "iframe" ? frames : []).push(e); }
-    return links.length || scripts.length || frames.length ? { links, scripts, frames } : null;
+    if (ln === "link") return { links: [n], scripts: [], frames: [], styles: [] };
+    if (ln === "script") return { links: [], scripts: [n], frames: [], styles: [] };
+    if (ln === "iframe") return { links: [], scripts: [], frames: [n], styles: [] };
+    if (ln === "style") return { links: [], scripts: [], frames: [], styles: [n] };
+    if (n._noKids || !n.querySelectorAll) return null;
+    const mask = fvi(110, n._id, 2);
+    if (!mask) return null;
+    const links = [], scripts = [], frames = [], styles = [];
+    if (mask & 1) {
+      for (const e of n.querySelectorAll("link,script,iframe,style")) { const t = e.localName; (t === "link" ? links : t === "script" ? scripts : t === "iframe" ? frames : t === "style" ? styles : []).push(e); }
+    }
+    if (mask & 2) collectLocalShadowStyles(n, true, styles, links);
+    return links.length || scripts.length || frames.length || styles.length ? { links, scripts, frames, styles } : null;
   };
   const linksInserted = list => {
     for (const l of list) {
@@ -308,7 +426,17 @@
       setTimeout(() => l.dispatchEvent(new Event("load")), 0);
     }
   };
-  global.__initialLinks = () => { linksInserted(document.querySelectorAll("link[href]")); for (const im of document.querySelectorAll("img[onload],img[onerror]")) if (im._loadSoon && imgHasSource(im)) im._loadSoon(); };
+  global.__initialLinks = () => {
+    linksInserted(document.querySelectorAll("link[href]"));
+    for (const st of document.querySelectorAll("style")) {
+      if (st.hasAttribute("onload") || st.hasAttribute("onerror") || /@import\b/i.test(st.textContent || "")) updateStyleBlock(st, false);
+    }
+    for (const im of document.querySelectorAll("img[onload],img[onerror]")) if (im._loadSoon && imgHasSource(im)) im._loadSoon();
+    if (!document._active) {
+      const af = document.querySelector("[autofocus]");
+      if (af && typeof af.focus === "function") setTimeout(() => { if (!document._active && af.isConnected) af.focus(); }, 0);
+    }
+  };
   // what a script's type (or, without one, its language) makes it, as the host reads it (page.mbt script_kind)
   const jsEssences = new Set(["application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript"]);
   const scriptKind = s => {
@@ -319,6 +447,7 @@
   };
   const scriptsInserted = kinds => {
     linksInserted(kinds.links);
+    if (kinds.styles && kinds.styles.length) stylesInserted(kinds.styles);
     for (const s of kinds.scripts) {
       if (startedScripts.has(s._id)) continue;
       const ty = scriptKind(s);
@@ -579,7 +708,7 @@
     // what is in its own tree
     _dispatch(ev) {
       const target = this;
-      const rt = ev.relatedTarget, hasRt = shadowRoots.length > 0 && rt && typeof rt.nodeType === "number";
+      const rt = ev.relatedTarget, hasRt = _srCount > 0 && rt && typeof rt.nodeType === "number";
       const onKey = "on" + ev.type;
       // Fast path for non-shadow DOM nodes: build the whole ancestor path and check for inline on<type>
       // attributes in a single host call (OP.PATH), avoiding O(depth) OP.PARENT + OP.GETA crossings.
@@ -642,7 +771,7 @@
         Object.defineProperty(path, path.length, { value: n, writable: true, enumerable: true, configurable: true });
         let p = null;
         if (n === global) p = null;
-        else if (isShadowRootNode(n)) p = !ev.composed && n === troot ? null : n.host;
+        else if (isShadowRootNode(n)) p = (!ev.composed && n === troot) || (hasRt && n.host && evRetarget(target, n.host) === evRetarget(rt, n.host)) ? null : n.host;
         else {
           const pn = n.parentNode;
           if ((n.nodeType === 1 || n.nodeType === 3) && pn && pn.nodeType === 1 && typeof pn._knownShadow === "function" && !!pn._knownShadow()) p = evSlotOf(n) || pn;
@@ -676,11 +805,16 @@
   // (a node's in one call to the host, as getRootNode() is; a window or other target walked as before)
   function evTreeRoot(n) { if (n && typeof n._id === "number" && typeof n.nodeType === "number") return wrap(calli(OP.ROOTOF, n._id, 0)); let r = n; while (r && r.parentNode) r = r.parentNode; return r; }
   function isShadowHostChild(n) { const p = n.parentNode; return !!p && p.nodeType === 1 && typeof p._knownShadow === "function" && !!p._knownShadow(); }
-  // the slot a host's child is assigned to: the first slot in the host's shadow tree with its slot name
+  // the slot a host's child is assigned to: manual assignment when slotAssignment === "manual",
+  // otherwise the first slot in the host's shadow tree with its slot name
   function evSlotOf(n) {
     const host = n.parentNode; const sr = host && typeof host._knownShadow === "function" && host._knownShadow(); if (!sr) return null;
+    if (sr.slotAssignment === "manual") {
+      const ms = n._manualSlot;
+      return ms && evTreeRoot(ms) === sr ? ms : null;
+    }
+    if (n.nodeType !== 1 && n.nodeType !== 3) return null;
     const name = n.nodeType === 1 ? (n.getAttribute("slot") || "") : "";
-    if (n.nodeType === 3 && !n.data.length) return null;
     for (const s of sr.querySelectorAll("slot")) if ((s.getAttribute("name") || "") === name) return s;
     return null;
   }
@@ -908,7 +1042,14 @@
     get nextSibling() { const s = fvi(OP.SIBLING, this._id, 1); return s > 0 ? (s < 65536 ? wArr[s] || wrap(s) : wrap(s)) : null; }
     get previousSibling() { const s = fvi(OP.SIBLING, this._id, 0); return s > 0 ? (s < 65536 ? wArr[s] || wrap(s) : wrap(s)) : null; }
     // the root asked of the host in one go (pages ask these of every node, often)
-    get ownerDocument() { if (this._nodeType === 9) return null; if (!hasOtherDocs) return this[FV_DOC] || document; const r = wrap(calli(OP.ROOTOF, this._id, 0)); return r._nodeType === 9 ? r : this[FV_DOC] || document; }
+    get ownerDocument() {
+      if (this._nodeType === 9) return null;
+      if (!hasOtherDocs) return this[FV_DOC] || document;
+      const r = wrap(calli(OP.ROOTOF, this._id, 0));
+      if (r._nodeType === 9) return r;
+      if (isShadowRootNode(r)) return r._host ? r._host.ownerDocument : (r[FV_DOC] || document);
+      return this[FV_DOC] || (r && r !== this ? r[FV_DOC] : null) || document;
+    }
     get isConnected() {
       if (this._nodeType === 9) return true;
       const dv = fvVer ? fvVer[2] : 0;
@@ -924,7 +1065,7 @@
       return false;
     }
     hasChildNodes() { return calli(110, this._id, 0) !== 0; }
-    getRootNode() { return wrap(calli(OP.ROOTOF, this._id, 0)); }
+    getRootNode(o) { return wrap(calli(OP.ROOTOF, this._id, o && o.composed ? 1 : 0)); }
     contains(o) { return o instanceof Node && call(OP.WITHIN, this._id, o._id) === "1"; }
     _check(c, ref, skip) {
       // DOM §4.2.3 "ensure pre-insertion validity", in its order
@@ -934,7 +1075,15 @@
       const ct = c._nodeType;
       // (asked of the host in one call: walking up here was a call for each ancestor of every node put in)
       if (c === this) throw new DOMException("cycle", "HierarchyRequestError");
-      if ((ct === 1 || ct === 9 || ct === 11) && !c._noKids && fvi(112, c._id, this._id)) throw new DOMException("cycle", "HierarchyRequestError");
+      if ((ct === 1 || ct === 9 || ct === 11) && !c._noKids && ((_srCount > 0 && evShadowAncestor(c, this)) || fvi(112, c._id, this._id))) throw new DOMException("cycle", "HierarchyRequestError");
+      if (ct === 11 && _srCount > 0) {
+        let k = fvi(110, c._id, 0);
+        while (k > 0) {
+          const kn = k < 65536 ? wArr[k] || wrap(k) : wrap(k);
+          if (kn === this || evShadowAncestor(kn, this)) throw new DOMException("cycle", "HierarchyRequestError");
+          k = fvi(OP.SIBLING, k, 1);
+        }
+      }
       if (ref && fvi(OP.PARENT, ref._id, 0) !== this._id) throw new DOMException("not a child", "NotFoundError");
       if (ct !== 1 && ct !== 3 && ct !== 4 && ct !== 7 && ct !== 8 && ct !== 10 && ct !== 11) throw new DOMException("bad node", "HierarchyRequestError");
       if (ct === 10 && pt !== 9) throw new DOMException("bad place", "HierarchyRequestError");
@@ -963,6 +1112,11 @@
       this._check(c, ref);
       if (c._nodeType === 11) { batched([this, c], () => { for (const k of [...c.childNodes]) this.insertBefore(k, ref); }); return c; }
       const was = ceDefs.size && c.isConnected ? ceSubtree(c) : null;
+      const _cDoc = c.ownerDocument || document;
+      const _actBefore = _cDoc && _cDoc._active;
+      if (_actBefore && (_actBefore === c || evShadowAncestor(c, _actBefore)) && fvi(OP.PARENT, c._id, 0) !== 0) {
+        _cDoc._active = null;
+      }
       if (liveRanges.size && c.parentNode) rangeRemove(c.parentNode, c);
       this._noKids = false;
       const promoted = !!c._tree;
@@ -974,25 +1128,29 @@
       }
       rangeInsert(this, c);
       if (was) ceDisconnected(was);
-      const conn = (ceDefs.size || c._nodeType === 1) ? this.isConnected : false;
+      const conn = (ceDefs.size || c._nodeType === 1 || this._nodeType === 1) ? this.isConnected : false;
       if (conn && fvVer && fvVer[2]) { const dv = fvVer[2]; if (connVer !== dv) { if (connIds.size) connIds.clear(); connVer = dv; } connIds.add(c._id); }
       if (ceDefs.size && conn) ceConnected(c);
       const kinds = c._nodeType === 1 && conn ? insertedKinds(c) : null;
       if (kinds) scriptsInserted(kinds);
+      if (conn && this._nodeType === 1 && this.localName === "style") updateStyleBlock(this, true);
       if (kinds && kinds.frames.length && this.isConnected) { for (const i of kinds.frames) { const src = i.getAttribute("src"); if (i.getAttribute("srcdoc") === null && (src === null || src.trim() === "" || src.trim() === "about:blank")) { i._syncLoaded = true; i.dispatchEvent(new Event("load")); } else setTimeout(() => frameLoad(i), 0); } }
       return c;
     }
     appendChild(c) { return this.insertBefore(c, null); }
-    removeChild(c) { if (!isNode(c)) throw new TypeError("not a Node"); if (fvi(OP.PARENT, c._id, 0) !== this._id) throw new DOMException("not a child", "NotFoundError"); const gone = ceDefs.size && c.isConnected ? ceSubtree(c) : null; rangeRemove(this, c); if (global.__leaving) global.__leaving(c); if (!onMutate && !onSlotMutate && !observers.length) { if (!fvi(OP.DETACH, c._id, 0)) call(OP.DETACH, c._id); } else call(OP.DETACH, c._id); if (gone) ceDisconnected(gone); return c; }
+    removeChild(c) { if (!isNode(c)) throw new TypeError("not a Node"); if (fvi(OP.PARENT, c._id, 0) !== this._id) throw new DOMException("not a child", "NotFoundError"); if (hasOtherDocs && !c[FV_DOC]) { const od = this._nodeType === 9 ? this : this.ownerDocument; if (od && od !== document) c[FV_DOC] = od; } const gone = ceDefs.size && c.isConnected ? ceSubtree(c) : null; clearFocusIfRemoving(c, false); onSubtreeDisconnected(c, false); rangeRemove(this, c); if (global.__leaving) global.__leaving(c); if (!onMutate && !onSlotMutate && !observers.length) { if (!fvi(OP.DETACH, c._id, 0)) call(OP.DETACH, c._id); } else call(OP.DETACH, c._id); if (gone) ceDisconnected(gone); if (this._nodeType === 1 && this.localName === "style" && this.isConnected) updateStyleBlock(this, true); return c; }
     replaceChild(n, o) { if (!isNode(o)) throw new TypeError("not a Node"); this._check(n, o, o); if (o.parentNode !== this) throw new DOMException("not a child", "NotFoundError"); const next = o.nextSibling === n ? n.nextSibling : o.nextSibling; if (n !== o && n.parentNode && n.nodeType !== 11) n.parentNode.removeChild(n); batched([this], () => { if (n !== o) this.removeChild(o); else { this.removeChild(o); } this.insertBefore(n, next); }); return o; }
     remove() { const p = this.parentNode; if (p) p.removeChild(this); }
     cloneNode(deep) {
+      if (isShadowRootNode(this)) throw new DOMException("ShadowRoot nodes are not clonable.", "NotSupportedError");
       // (DOM §4.5 clone: the copies are created in the node's document, so a document's own are upgraded, connected or
       // not; an inert one's stay as they are, the copy's root marked before its wrapper is made)
       const ce = ceDefs.size && (this.nodeType === 1 || this.nodeType === 11), dp = deep ? 1 : 0, cid = calli(OP.CLONE, this._id, dp) || +call(OP.CLONE, this._id, dp);
       const inert = ce && inertRoots.has(this.nodeType === 11 ? this._id : calli(OP.ROOTOF, this._id, 0));
       if (inert) inertRoots.add(cid);
-      const c = wrap(cid); if (this.nodeType === 1) cloneControls(this, c, deep); if (this.nodeType === 9) { for (const k of ["_xml", "_ct", "_blank"]) if (this[k] !== undefined) c[k] = this[k]; Object.setPrototypeOf(c, Object.getPrototypeOf(this)); }
+      const c = wrap(cid);
+      if (hasOtherDocs && this._nodeType !== 9) { const od = this.ownerDocument; if (od && od !== document) c[FV_DOC] = od; }
+      if (this.nodeType === 1) cloneControls(this, c, deep); if (this.nodeType === 9) { for (const k of ["_xml", "_ct", "_blank"]) if (this[k] !== undefined) c[k] = this[k]; Object.setPrototypeOf(c, Object.getPrototypeOf(this)); }
       if (ce && !inert) ceUpgradeTree(c);
       return c; }
     normalize() {
@@ -1038,7 +1196,7 @@
       return k.indexOf(a[i]) < k.indexOf(b[i]) ? 4 : 2;
     }
     get textContent() { const t = this.nodeType; if (t === 9 || t === 10) return null; return call(OP.DATA, this._id, 1); }
-    set textContent(v) { const t = this.nodeType; if (t === 9 || t === 10) return; if (t === 1 || t === 11) { const s = v === null ? "" : String(v); if (s) this._noKids = false; if (!observers.length && !liveRanges.size && !ceDefs.size && global.__leavingNone && global.__leavingNone()) { call(113, this._id, 0, s); return; } batched([this], () => { for (const k of [...this.childNodes]) k.remove(); if (s) this.appendChild(document.createTextNode(s)); }); } else this.data = v === null ? "" : String(v); }
+    set textContent(v) { const t = this.nodeType; if (t === 9 || t === 10) return; if (t === 1 || t === 11) { const s = v === null ? "" : String(v); if (s) this._noKids = false; clearFocusIfRemoving(this, true); onSubtreeDisconnected(this, true); if (!observers.length && !liveRanges.size && !ceDefs.size && global.__leavingNone && global.__leavingNone()) { call(113, this._id, 0, s); if (t === 1 && this.localName === "style") updateStyleBlock(this, true); return; } batched([this], () => { for (const k of [...this.childNodes]) k.remove(); if (s) this.appendChild(document.createTextNode(s)); }); if (t === 1 && this.localName === "style") updateStyleBlock(this, true); } else this.data = v === null ? "" : String(v); }
     get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 || t === 7 ? call(OP.DATA, this._id, 0) : null; }
     set nodeValue(v) { const t = this.nodeType; if (t === 3 || t === 8 || t === 7 || t === 4) this.data = v === null ? "" : String(v); }
     // the document's base URL: its first base element with an href, read against the document's own URL
@@ -1059,13 +1217,16 @@
     append(...n) { this.appendChild(nodesOf(n)); },
     prepend(...n) { this.insertBefore(nodesOf(n), this.firstChild); },
     replaceChildren(...n) {
-      if (!observers.length && !liveRanges.size && !ceDefs.size && this.nodeType === 1 && this.localName !== "template" && (!global.__leavingNone || global.__leavingNone())) {
+      const _docAct = ((this.nodeType === 9 ? this : this.ownerDocument) || document)._active;
+      const _conn = this.isConnected;
+      if (!_docAct && !observers.length && !liveRanges.size && !ceDefs.size && this.nodeType === 1 && this.localName !== "template" && this.localName !== "style" && (!_conn || (this._noKids || !fvi(110, this._id, 3))) && (!global.__leavingNone || global.__leavingNone())) {
         let fast = true;
         const seen = n.length > 1 ? new Set() : null;
         for (let i = 0; i < n.length; i++) {
           const x = n[i];
           if (x instanceof Node) {
             if (x.nodeType === 11 || x.nodeType === 9 || x.nodeType === 10 || x === this || (x.ownerDocument === this.ownerDocument && x.contains(this))) { fast = false; break; }
+            if (x.nodeType === 1 && (x.localName === "style" || x.localName === "link" || x.localName === "script" || x.localName === "iframe" || x._sr || (_conn && !x._noKids && calli(110, x._id, 2)))) { fast = false; break; }
             if (seen) { if (seen.has(x)) { fast = false; break; } seen.add(x); }
           }
         }
@@ -1076,12 +1237,22 @@
             const id = x instanceof Node ? x._id : document.createTextNode(String(x))._id;
             idsStr = i === 0 ? String(id) : idsStr + "," + id;
           }
+          clearFocusIfRemoving(this, true);
           if (n.length > 0) this._noKids = false;
           call(125, this._id, 0, idsStr);
           return;
         }
       }
-      const f = nodesOf(n); this._check(f, null); batched([this, f], () => { for (const k of [...this.childNodes]) k.remove(); this.appendChild(f); });
+      const conv = new Array(n.length);
+      for (let i = 0; i < n.length; i++) {
+        const x = n[i];
+        if (x instanceof Node) { this._check(x, null); conv[i] = x; }
+        else conv[i] = String(x);
+      }
+      clearFocusIfRemoving(this, true);
+      onSubtreeDisconnected(this, true);
+      const f = nodesOf(conv); this._check(f, null);
+      batched([this, f], () => { for (const k of [...this.childNodes]) k.remove(); this.appendChild(f); });
     },
     getElementsByTagName(t) {
       // DOM §4.4: by qualified name; an HTML element of an HTML document by its lowercase
@@ -1123,7 +1294,7 @@
     get data() { return call(OP.DATA, this._id, 0); }
     set data(v) { this._replace(0, this.length, v === null ? "" : String(v)); }
     get length() { return this.data.length; }
-    _replace(o, c, s) { const d = this.data; if (o > d.length) throw new DOMException("offset", "IndexSizeError"); if (o + c > d.length) c = d.length - o; call(OP.SETDATA, this._id, 0, d.slice(0, o) + s + d.slice(o + c)); rangeData(this, o, c, s.length); }
+    _replace(o, c, s) { const d = this.data; if (o > d.length) throw new DOMException("offset", "IndexSizeError"); if (o + c > d.length) c = d.length - o; call(OP.SETDATA, this._id, 0, d.slice(0, o) + s + d.slice(o + c)); rangeData(this, o, c, s.length); const p = this.parentNode; if (p && p.nodeType === 1 && p.localName === "style" && p.isConnected) updateStyleBlock(p, true); }
     substringData(o, c) { if (o > this.length) throw new DOMException("offset", "IndexSizeError"); return this.data.substr(o, c); }
     appendData(s) { this._replace(this.length, 0, String(s)); }
     insertData(o, s) { this._replace(o >>> 0, 0, String(s)); }
@@ -1174,8 +1345,114 @@
     }
     get innerHTML() { return call(OP.HTML, this._id); } set innerHTML(v) { call(OP.SETHTML, this._id, 0, v === null ? "" : String(v)); } getElementById(i) { return this.querySelector("#" + CSS.escape(i)); }
   }
+  // HTML §13.3 getHTML(options) shared implementation for Element and ShadowRoot
+  const clearFocusIfRemoving = (node, onlyChildren) => {
+    const d = (node && node.nodeType === 9 ? node : (node && node.ownerDocument)) || document;
+    const act = d && d._active;
+    if (!act) return;
+    let hit = false;
+    if (!onlyChildren) {
+      hit = act === node || evShadowAncestor(node, act);
+    } else if (act !== node) {
+      // Clearing light DOM children of a shadow host must NOT clear focus inside that host's own shadow root.
+      for (let p = act; p; ) {
+        const par = p.parentNode;
+        if (par === node) { hit = true; break; }
+        p = par || (isShadowRootNode(p) ? p.host : null);
+        if (p === node) break;
+      }
+    }
+    if (hit) d._active = null;
+  };
+  const getHTMLImpl = (node, options) => {
+    if (options !== undefined && options !== null && typeof options !== "object" && typeof options !== "function") throw new TypeError("Failed to execute 'getHTML': parameter 1 is not of type 'GetHTMLOptions'.");
+    const serializable = !!(options && options.serializableShadowRoots);
+    let idsCsv = "";
+    const srs = options ? options.shadowRoots : undefined;
+    if (srs !== undefined) {
+      if (srs === null || (typeof srs !== "object" && typeof srs !== "function")) throw new TypeError("Failed to execute 'getHTML': shadowRoots is not iterable.");
+      const iterFn = srs[Symbol.iterator];
+      if (typeof iterFn !== "function") throw new TypeError("Failed to execute 'getHTML': shadowRoots is not iterable.");
+      const seen = new Set();
+      const ids = [];
+      const it = iterFn.call(srs);
+      const nextFn = it.next;
+      if (typeof nextFn !== "function") throw new TypeError("Failed to execute 'getHTML': shadowRoots iterator has no next method.");
+      for (;;) {
+        const step = nextFn.call(it);
+        if (step.done) break;
+        const sr = step.value;
+        if (!isShadowRootNode(sr)) throw new TypeError("Failed to execute 'getHTML': shadowRoots contains a non-ShadowRoot value.");
+        if (!seen.has(sr._id)) { seen.add(sr._id); ids.push(sr._id); }
+      }
+      idsCsv = ids.join(",");
+    }
+    return call(OP.HTML, node._id, serializable ? 2 : 1, idsCsv);
+  };
+  // CSSOM View + Shadow DOM hit-testing retargeted against Document or ShadowRoot
+  const hitRawElement = (x, y) => {
+    const id = +call(OP.HIT, 0, 0, (+x || 0) + "," + ((+y || 0) + (global.scrollY || 0)));
+    if (!id) return null;
+    const rawEl = wrap(id);
+    const el = isShadowRootNode(rawEl) ? rawEl.host : rawEl;
+    return el && el.nodeType === 1 ? el : null;
+  };
+  const hitElementFor = (ctx, x, y) => {
+    const el = hitRawElement(x, y);
+    if (!el) return null;
+    const ret = evRetarget(el, ctx);
+    return ret && ret.nodeType === 1 ? ret : null;
+  };
+  const hitElementsFor = (ctx, x, y) => {
+    const id = +call(OP.HIT, 0, 0, (+x || 0) + "," + ((+y || 0) + (global.scrollY || 0)));
+    if (!id) return [];
+    const rawEl = wrap(id);
+    let cur = isShadowRootNode(rawEl) ? rawEl.host : rawEl;
+    const out = [];
+    let isFirst = true;
+    while (cur && cur.nodeType === 1) {
+      const skipContents = !isFirst && cur.localName === "slot" && getComputedStyle(cur).display === "contents";
+      if (!skipContents) {
+        const ret = evRetarget(cur, ctx);
+        if (ret && ret.nodeType === 1 && out[out.length - 1] !== ret) out.push(ret);
+      }
+      isFirst = false;
+      const sl = evSlotOf(cur);
+      if (sl) {
+        cur = sl;
+      } else {
+        const p = cur.parentNode;
+        if (!p) break;
+        if (isShadowRootNode(p)) cur = p.host;
+        else if (p.nodeType === 1) cur = p;
+        else break;
+      }
+    }
+    return out;
+  };
   // a shadow root: a fragment with a host (scripts test for the class and build on it)
-  class ShadowRoot extends DocumentFragment { constructor(id) { super(id, WRAP_ID); } get innerHTML() { return call(OP.HTML, this._id); } set innerHTML(v) { const s = v === null ? "" : String(v); call(OP.SETHTML, this._id, 0, s); loadImgsIn(this, s); } }
+  class ShadowRoot extends DocumentFragment {
+    constructor(id) { super(id, WRAP_ID); }
+    get mode() { return this._mode || "open"; }
+    get delegatesFocus() { return !!this._delegatesFocus; }
+    get slotAssignment() { return this._slotAssignment || "named"; }
+    get clonable() { return !!this._clonable; }
+    get serializable() { return !!this._serializable; }
+    get host() { return this._host || null; }
+    get innerHTML() { return call(OP.HTML, this._id); }
+    set innerHTML(v) { const s = v === null ? "" : String(v); clearFocusIfRemoving(this, true); onSubtreeDisconnected(this, true); call(OP.SETHTML, this._id, 0, s); loadImgsIn(this, s); if (this.isConnected && s.indexOf("<") !== -1 && /<style\b/i.test(s)) stylesInserted(this.querySelectorAll("style")); }
+    getHTML(options) { return getHTMLImpl(this, options); }
+    elementFromPoint(x, y) { return hitElementFor(this, x, y); }
+    elementsFromPoint(x, y) { return hitElementsFor(this, x, y); }
+    get activeElement() {
+      const d = this.ownerDocument || document;
+      const e = d._active;
+      if (!e || !e.isConnected) return null;
+      if (!evShadowAncestor(this, e)) return null;
+      const r = evRetarget(e, this);
+      return r && r.nodeType === 1 && evTreeRoot(r) === this ? r : null;
+    }
+  }
   defGlobal("ShadowRoot", ShadowRoot);
   mix(DocumentFragment, ParentNode);
 
@@ -1714,7 +1991,7 @@
     closest(s) { if (arguments.length === 0) throw new TypeError("closest needs a selector"); const r = call(OP.MATCH, this._id, -1, String(s)); if (r === "!") throw new DOMException("bad selector", "SyntaxError"); const id = +r; return id ? wrap(id) : null; }
     webkitMatchesSelector(s) { return this.matches(s); }
     get innerHTML() { return call(OP.HTML, this._id); }
-    set innerHTML(v) { onAttrGen++; this._noKids = false; rangeEmptied(this); const conn = ceDefs.size && this.isConnected; const gone = conn ? ceSubtree(this).slice(1) : null; const s = v === null ? "" : String(v); call(OP.SETHTML, this._id, 0, s); if (gone && gone.length) ceDisconnected(gone); if (s.indexOf("<") !== -1 && /<script\b/i.test(s)) for (const sc of this.querySelectorAll("script")) startedScripts.add(sc._id); if (conn && s.indexOf("<") !== -1) for (const k of this.children) ceConnected(k); loadImgsIn(this, s); }
+    set innerHTML(v) { const s = v === null ? "" : String(v); onAttrGen++; this._noKids = false; clearFocusIfRemoving(this, true); onSubtreeDisconnected(this, true); rangeEmptied(this); const conn = ceDefs.size && this.isConnected; const gone = conn ? ceSubtree(this).slice(1) : null; call(OP.SETHTML, this._id, 0, s); if (gone && gone.length) ceDisconnected(gone); if (s.indexOf("<") !== -1 && /<script\b/i.test(s)) for (const sc of this.querySelectorAll("script")) startedScripts.add(sc._id); if (conn && s.indexOf("<") !== -1) for (const k of this.children) ceConnected(k); loadImgsIn(this, s); if (this.isConnected) { if (this.localName === "style") updateStyleBlock(this, true); else if (s.indexOf("<") !== -1 && /<style\b/i.test(s)) stylesInserted(this.querySelectorAll("style")); } else if (this.localName === "style") invalidateStyleSheet(this); }
     get outerHTML() { return call(OP.OUTER, this._id); }
     // (a script in markup inserted so does not run, as the fragment parser marks it started; document.write's does)
     insertAdjacentHTML(pos, html) { const s = html === null ? "" : String(html); const t = document.createElement(this.parentNode && (pos === "beforebegin" || pos === "afterend") ? this.parentNode.localName : this.localName); onAttrGen++; call(OP.SETHTML, t._id, 0, s); if (arguments[2] !== true) for (const sc of t.querySelectorAll("script")) startedScripts.add(sc._id); const imgs = s.indexOf("<") !== -1 && /<img\b/i.test(s) ? [...t.querySelectorAll("img")] : null; const p = String(pos).toLowerCase(); if (!["beforebegin", "afterbegin", "beforeend", "afterend"].includes(p)) throw new DOMException("position", "SyntaxError"); if ((p === "beforebegin" || p === "afterend") && !this.parentNode) return; const f = (this.ownerDocument || document).createDocumentFragment(); for (const c of [...t.childNodes]) f.appendChild(c); this._adj(p, f); if (imgs) for (const im of imgs) if (im._loadSoon && imgHasSource(im)) im._loadSoon(); }
@@ -1761,7 +2038,37 @@
     scroll(a, b) { if (this === pageScroller()) global.scrollTo(a, b); else if (a && typeof a === "object") { if (a.top !== undefined) this.scrollTop = a.top; if (a.left !== undefined) this.scrollLeft = a.left; } else if (b !== undefined) { this.scrollLeft = a; this.scrollTop = b; } }
     scrollBy(a, b) { if (this === pageScroller()) global.scrollBy(a, b); else if (a && typeof a === "object") { if (a.top !== undefined) { const dy = +a.top; if (Number.isFinite(dy)) this.scrollTop = this.scrollTop + dy; } if (a.left !== undefined) { const dx = +a.left; if (Number.isFinite(dx)) this.scrollLeft = this.scrollLeft + dx; } } else if (b !== undefined) { const dx = +a, dy = +b; if (Number.isFinite(dx)) this.scrollLeft = this.scrollLeft + dx; if (Number.isFinite(dy)) this.scrollTop = this.scrollTop + dy; } }
     // the page scrolled so the element shows: its top at the view's top (block start), bottom, center, or nearest
-    scrollIntoView(o) { if (!this.isConnected) return; const r = this.getBoundingClientRect(); const block = o === false ? "end" : o && typeof o === "object" && o.block ? o.block : "start"; const vh = global.innerHeight, y0 = global.scrollY || 0; let y = block === "end" ? y0 + r.bottom - vh : block === "center" ? y0 + r.top + r.height / 2 - vh / 2 : block === "nearest" ? (r.top < 0 ? y0 + r.top : r.bottom > vh ? y0 + r.bottom - vh : y0) : y0 + r.top; pageScroll(global.scrollX || 0, y); } focus() { if (isDisabledControl(this) || (this.closest && this.closest("[inert]"))) return; const d = this.ownerDocument || document; const old = d._active; if (old === this || !this.isConnected) return; if (old && old.isConnected) { d._active = null; old.dispatchEvent(new FocusEvent("blur", { relatedTarget: this })); old.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: this })); } d._active = this; this.dispatchEvent(new FocusEvent("focus", { relatedTarget: old || null })); this.dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: old || null })); } blur() { const d = this.ownerDocument || document; if (d._active !== this) return; d._active = null; this.dispatchEvent(new FocusEvent("blur")); this.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); } click() {
+    scrollIntoView(o) { if (!this.isConnected) return; const r = this.getBoundingClientRect(); const block = o === false ? "end" : o && typeof o === "object" && o.block ? o.block : "start"; const vh = global.innerHeight, y0 = global.scrollY || 0; let y = block === "end" ? y0 + r.bottom - vh : block === "center" ? y0 + r.top + r.height / 2 - vh / 2 : block === "nearest" ? (r.top < 0 ? y0 + r.top : r.bottom > vh ? y0 + r.bottom - vh : y0) : y0 + r.top; pageScroll(global.scrollX || 0, y); }
+    focus() {
+      if (isDisabledControl(this) || (this.closest && this.closest("[inert]"))) return;
+      if (!this.isConnected) return;
+      const d = this.ownerDocument || document;
+      if (d !== document && !d._frame) return;
+      const sr = this._knownShadow();
+      if (sr && sr.delegatesFocus) {
+        if (d._active && d._active.isConnected && evShadowAncestor(sr, d._active)) return;
+        const target = findFirstDelegateFocus(sr);
+        if (!target) return;
+        if (target !== this) { target.focus(); return; }
+      }
+      const old = d._active;
+      if (old === this) return;
+      if (old && old.isConnected) { d._active = null; old.dispatchEvent(new FocusEvent("blur", { composed: true, relatedTarget: this })); old.dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true, relatedTarget: this })); }
+      d._active = this;
+      this.dispatchEvent(new FocusEvent("focus", { composed: true, relatedTarget: old || null }));
+      this.dispatchEvent(new FocusEvent("focusin", { bubbles: true, composed: true, relatedTarget: old || null }));
+    }
+    blur() {
+      const d = this.ownerDocument || document;
+      const cur = d._active;
+      if (!cur) return;
+      const sr = this._knownShadow();
+      const target = cur === this ? this : (sr && evShadowAncestor(sr, cur) ? cur : null);
+      if (!target) return;
+      d._active = null;
+      target.dispatchEvent(new FocusEvent("blur", { composed: true }));
+      target.dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true }));
+    } click() {
       // a disabled control is not clicked; nor one whose click is already being dispatched (HTML §6.6.3)
       if (isDisabledControl(this) || this._clicking) return;
       this._clicking = true;
@@ -1769,29 +2076,182 @@
         const ok = this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }));
         if (ok && this.closest && this.closest("[data-fv-pdf-download]")) call(124, 0, 0, "");
       } finally { this._clicking = false; } }
+    getHTML(options) { return getHTMLImpl(this, options); }
     // a shadow root the markup declared: given to the first attachShadow, emptied (HTML §4.12.3)
     // kept once known (component libraries ask every element, often): a root stays; "none" holds until markup is
     // parsed into the page again (a declarative shadow root may come with it)
     get shadowRoot() { const f = this._knownShadow(); return f && f.mode === "open" ? f : null; }
     _knownShadow() {
       if (this._sr || (this._sr === null && this._srAt === htmlParses)) return this._sr;
-      const [id, mode] = call(OP.GETSHADOW, this._id).split(" ");
-      this._sr = +id === 0 ? null : this._shadowWrap(+id, mode); this._srAt = htmlParses;
+      const parts = call(OP.GETSHADOW, this._id).split(" ");
+      const id = +parts[0];
+      const mode = parts[1] || "open";
+      const flags = parts.length > 2 ? +parts[2] : (mode === "closed" ? 1 : 0);
+      this._sr = id === 0 ? null : this._shadowWrap(id, mode, flags); this._srAt = htmlParses;
       return this._sr;
     }
-    _shadowWrap(id, mode) { const f = wrap(id); if (!f._adoptSync) { Object.setPrototypeOf(f, global.ShadowRoot.prototype); f.host = this; f.mode = mode; adoptable(f, () => f._id); shadowRoots.push(f); if (typeof slotMutateFn === "function") onSlotMutate = slotMutateFn; } return f; }
-    attachShadow(o) {
+    _shadowWrap(id, mode, flags) {
+      const f = wrap(id);
+      if (f && !f._adoptSync) {
+        Object.setPrototypeOf(f, global.ShadowRoot.prototype);
+        f._host = this;
+        f._mode = mode || ((flags & 1) ? "closed" : "open");
+        f._delegatesFocus = !!(flags & 2);
+        f._clonable = !!(flags & 4);
+        f._serializable = !!(flags & 8);
+        f._slotAssignment = (flags & 16) ? "manual" : "named";
+        f._declarative = !!(flags & 32);
+        adoptable(f, () => f._id);
+        addShadowRootRef(f);
+        if (typeof slotMutateFn === "function") onSlotMutate = slotMutateFn;
+      }
+      return f;
+    }
+    _attachDeclarativeShadow(mode, delegatesFocus, clonable, serializable, slotAssignment) {
+      if (!isShadowHostAllowed(this)) return null;
+      const existing = this._knownShadow();
+      if (existing) return null;
       this._noKids = false;
-      const [id0, mode0] = call(OP.GETSHADOW, this._id).split(" ");
-      if (+id0 !== 0) { if (this._attached) throw new DOMException("shadow", "NotSupportedError"); this._attached = true; const f = this._shadowWrap(+id0, mode0); for (const k of [...f.childNodes]) f.removeChild(k); return f; }
-      this._attached = true;
-      const f = document.createDocumentFragment(); Object.setPrototypeOf(f, global.ShadowRoot.prototype); f.host = this; f.mode = o && o.mode || "open"; f.slotAssignment = o && o.slotAssignment === "manual" ? "manual" : "named"; adoptable(f, () => f._id); shadowRoots.push(f); if (typeof slotMutateFn === "function") onSlotMutate = slotMutateFn; call(OP.SHADOW, this._id, f._id, f.mode); this._sr = f; return f; }
+      const f = (this.ownerDocument || document).createDocumentFragment();
+      Object.setPrototypeOf(f, global.ShadowRoot.prototype);
+      const sa = slotAssignment === "manual" ? "manual" : "named";
+      f._host = this;
+      f._mode = mode;
+      f._delegatesFocus = !!delegatesFocus;
+      f._clonable = !!clonable;
+      f._serializable = !!serializable;
+      f._slotAssignment = sa;
+      f._declarative = true;
+      const flags = (mode === "closed" ? 1 : 0) | (f._delegatesFocus ? 2 : 0) | (f._clonable ? 4 : 0) | (f._serializable ? 8 : 0) | (sa === "manual" ? 16 : 0) | 32;
+      adoptable(f, () => f._id);
+      addShadowRootRef(f);
+      if (typeof slotMutateFn === "function") onSlotMutate = slotMutateFn;
+      if (call(OP.SHADOW, this._id, f._id, mode, String(flags)) === "ERR") return null;
+      this._sr = f;
+      this._srAt = htmlParses;
+      return f;
+    }
+    attachShadow(o) {
+      if (o === null || (typeof o !== "object" && typeof o !== "function")) throw new TypeError("Failed to execute 'attachShadow' on 'Element': 1 argument required, and must be an object.");
+      // WebIDL ShadowRootInit dictionary member conversion in lexicographical order, once per member
+      const clonable = Boolean(o.clonable);
+      const delegatesFocus = Boolean(o.delegatesFocus);
+      const rawMode = o.mode;
+      if (rawMode === undefined) throw new TypeError("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': Required member is undefined.");
+      const mode = String(rawMode);
+      if (mode !== "open" && mode !== "closed") throw new TypeError("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': The provided value '" + mode + "' is not a valid enum value of type ShadowRootMode.");
+      const serializable = Boolean(o.serializable);
+      let slotAssignment = "named";
+      const rawSA = o.slotAssignment;
+      if (rawSA !== undefined) {
+        const sa = String(rawSA);
+        if (sa !== "named" && sa !== "manual") throw new TypeError("Failed to execute 'attachShadow' on 'Element': Failed to read the 'slotAssignment' property from 'ShadowRootInit': The provided value '" + sa + "' is not a valid enum value of type SlotAssignmentMode.");
+        slotAssignment = sa;
+      }
+      if (!isShadowHostAllowed(this)) throw new DOMException("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow.", "NotSupportedError");
+      this._noKids = false;
+      const existing = this._knownShadow();
+      if (existing) {
+        if (!existing._declarative) throw new DOMException("Shadow root cannot be created on a host which already hosts a shadow tree.", "NotSupportedError");
+        if (existing.mode !== mode) throw new DOMException("Declarative shadow root mode does not match.", "NotSupportedError");
+        existing._declarative = false;
+        call(OP.SHADOW, this._id, 0, "claim");
+        for (const k of [...existing.childNodes]) existing.removeChild(k);
+        return existing;
+      }
+      const f = (this.ownerDocument || document).createDocumentFragment();
+      Object.setPrototypeOf(f, global.ShadowRoot.prototype);
+      f._host = this;
+      f._mode = mode;
+      f._delegatesFocus = delegatesFocus;
+      f._clonable = clonable;
+      f._serializable = serializable;
+      f._slotAssignment = slotAssignment;
+      f._declarative = false;
+      const flags = (mode === "closed" ? 1 : 0) | (delegatesFocus ? 2 : 0) | (clonable ? 4 : 0) | (serializable ? 8 : 0) | (slotAssignment === "manual" ? 16 : 0);
+      if (call(OP.SHADOW, this._id, f._id, mode, String(flags)) === "ERR") throw new DOMException("Shadow root cannot be created on a host which already hosts a shadow tree.", "NotSupportedError");
+      adoptable(f, () => f._id);
+      addShadowRootRef(f);
+      if (typeof slotMutateFn === "function") onSlotMutate = slotMutateFn;
+      this._sr = f;
+      this._srAt = htmlParses;
+      return f;
+    }
   }
+  const _propEnum = Object.prototype.propertyIsEnumerable;
   mix(Element, ParentNode); mix(Element, NonDoc);
   // WebIDL §3.7.4: mark EventTarget/Node/Element prototype ops & accessors enumerable and install
   // Element.prototype on* handlers BEFORE HTMLElement and 45+ HTML*Element subclasses are created,
   // avoiding O(props * subclasses) V8 PrototypeUsers chain invalidations on every iframe context.
-  const _propEnum = Object.prototype.propertyIsEnumerable;
+  const SHADOW_HOST_TAGS = new Set(["article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"]);
+  const CE_FORBIDDEN = new Set(["annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph"]);
+  const isValidCustomElementName = name => {
+    if (typeof name !== "string" || name.length < 2 || name.indexOf("-") < 0 || CE_FORBIDDEN.has(name)) return false;
+    const c0 = name.charCodeAt(0);
+    if (c0 < 97 || c0 > 122) return false;
+    for (let i = 1; i < name.length; ) {
+      const cp = name.codePointAt(i);
+      const step = cp > 0xFFFF ? 2 : 1;
+      const ok = cp === 45 || cp === 46 || (cp >= 48 && cp <= 57) || cp === 95 || (cp >= 97 && cp <= 122) ||
+        cp === 0xB7 || (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0x37D) ||
+        (cp >= 0x37F && cp <= 0x1FFF) || cp === 0x200C || cp === 0x200D || cp === 0x203F || cp === 0x2040 ||
+        (cp >= 0x2070 && cp <= 0x218F) || (cp >= 0x2C00 && cp <= 0x2FEF) || (cp >= 0x3001 && cp <= 0xD7FF) ||
+        (cp >= 0xF900 && cp <= 0xFDCF) || (cp >= 0xFDF0 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0xEFFFF);
+      if (!ok) return false;
+      i += step;
+    }
+    return true;
+  };
+  const isShadowHostAllowed = el => {
+    if (!el || el.nodeType !== 1 || el.namespaceURI !== NS_HTML) return false;
+    const tag = el.localName;
+    if (!SHADOW_HOST_TAGS.has(tag) && !isValidCustomElementName(tag)) return false;
+    const defName = el._ceIs || (isValidCustomElementName(tag) ? tag : null);
+    if (defName && ceDisabledShadow.get(defName)) return false;
+    return true;
+  };
+  const isFocusableForDelegate = e => {
+    if (!e || e.nodeType !== 1 || isDisabledControl(e) || (e.closest && e.closest("[inert]"))) return false;
+    const cs = getComputedStyle(e);
+    if (cs.display === "none" || cs.visibility === "hidden") return false;
+    const ti = e.getAttribute("tabindex");
+    if (ti !== null && /^[ \t\n\f\r]*[+-]?\d+/.test(ti)) return true;
+    const tag = e.localName;
+    if (tag === "input") return (e.getAttribute("type") || "").toLowerCase() !== "hidden";
+    if (tag === "button" || tag === "select" || tag === "textarea" || tag === "iframe" || tag === "summary") return true;
+    if ((tag === "a" || tag === "area") && e.hasAttribute("href")) return true;
+    if (e.isContentEditable) return true;
+    return false;
+  };
+  const findFirstDelegateFocus = root => {
+    let first = null, auto = null;
+    const walk = node => {
+      for (const c of node.childNodes) {
+        if (c.nodeType !== 1) continue;
+        const cs = getComputedStyle(c);
+        if (cs.display === "none") continue;
+        if (c.hasAttribute("inert")) continue;
+        const sr = c._knownShadow();
+        if (sr && sr.delegatesFocus) {
+          const inner = findFirstDelegateFocus(sr);
+          if (inner) {
+            if (!first) first = inner;
+            if (!auto && c.hasAttribute("autofocus")) { auto = inner; return; }
+          }
+          continue;
+        }
+        if (isFocusableForDelegate(c)) {
+          if (!first) first = c;
+          if (!auto && c.hasAttribute("autofocus")) { auto = c; return; }
+        }
+        if (c.localName === "slot" && typeof slotAssigned === "function" && slotAssigned(c).length > 0) continue;
+        walk(c);
+        if (auto) return;
+      }
+    };
+    walk(root);
+    return auto || first;
+  };
   const _ENUM_TRUE = { enumerable: true };
   const _makeEnum = C => {
     const p = C && C.prototype;
@@ -1991,14 +2451,35 @@
   // a clone of a form control keeps what was done to it (HTML's cloning steps): its value once set, its checkedness
   // once changed, its indeterminateness
   const cloneControls = (from, to, deep) => {
-    const a = [from], b = [to];
-    if (deep && from.querySelectorAll) { a.push(...from.querySelectorAll("input,textarea")); b.push(...to.querySelectorAll("input,textarea")); }
-    for (let i = 0; i < a.length && i < b.length; i++) {
-      const x = a[i], y = b[i];
-      if (!(x.localName === "input" || x.localName === "textarea") || x.localName !== y.localName) continue;
-      if (x._dirty || x._userEdited) { call(OP.VALUE, y._id, 1, call(OP.VALUE, x._id, 0)); y._dirty = true; }
-      if (x.localName === "input") { if (x._dirtyChecked) { call(OP.CHECKED, y._id, x.checked ? 1 : 0); y._dirtyChecked = true; } if (x._ind) y._ind = true; }
-    }
+    const syncKids = (pX, pY) => {
+      let kx = fvi(110, pX._id, 0), ky = fvi(110, pY._id, 0);
+      while (kx > 0 && ky > 0) {
+        const nx = kx < 65536 ? wArr[kx] || wrap(kx) : wrap(kx);
+        const ny = ky < 65536 ? wArr[ky] || wrap(ky) : wrap(ky);
+        if (nx._nodeType === 1 && ny._nodeType === 1) syncTree(nx, ny);
+        kx = fvi(OP.SIBLING, kx, 1);
+        ky = fvi(OP.SIBLING, ky, 1);
+      }
+    };
+    const syncOne = (x, y) => {
+      if (!x || !y || x._nodeType !== 1 || y._nodeType !== 1) return;
+      if ((x.localName === "input" || x.localName === "textarea") && x.localName === y.localName) {
+        if (x._dirty || x._userEdited) { call(OP.VALUE, y._id, 1, call(OP.VALUE, x._id, 0)); y._dirty = true; }
+        if (x.localName === "input") { if (x._dirtyChecked) { call(OP.CHECKED, y._id, x.checked ? 1 : 0); y._dirtyChecked = true; } if (x._ind) y._ind = true; }
+      }
+      const srX = x._sr;
+      if (srX && srX.clonable) {
+        const srY = y._knownShadow && y._knownShadow();
+        if (srY) syncKids(srX, srY);
+      }
+    };
+    const syncTree = (x, y) => {
+      if (!x || !y || x._nodeType !== 1 || y._nodeType !== 1) return;
+      syncOne(x, y);
+      syncKids(x, y);
+    };
+    if (deep) syncTree(from, to);
+    else syncOne(from, to);
   };
   // a control's form (HTML "form owner"): the one its form attribute names, if it names a form in its tree, else the
   // nearest form around it
@@ -5028,7 +5509,7 @@
     Object.defineProperty(C.prototype, "formNoValidate", { configurable: true, get() { return this.hasAttribute("formnovalidate"); }, set(v) { if (v) this.setAttribute("formnovalidate", ""); else this.removeAttribute("formnovalidate"); } });
   }
   Object.defineProperty(HTMLButtonElement.prototype, "type", { configurable: true, get() { const t = (this.getAttribute("type") || "").toLowerCase(); return ["submit", "reset", "button"].includes(t) ? t : "submit"; }, set(v) { this.setAttribute("type", v); } });
-  class HTMLTextAreaElement extends HTMLElement { get value() { return call(OP.VALUE, this._id, 0); } set value(v) { const old = this.value; call(OP.VALUE, this._id, 1, v === null ? "" : String(v)); const now = this.value; if (now !== old) this._sel = [now.length, now.length, "none"]; } get form() { return formOwner(this); } }
+  class HTMLTextAreaElement extends HTMLElement { get value() { return call(OP.VALUE, this._id, 0); } set value(v) { const old = this.value; this._dirty = true; call(OP.VALUE, this._id, 1, v === null ? "" : String(v)); const now = this.value; if (now !== old) this._sel = [now.length, now.length, "none"]; } get form() { return formOwner(this); } }
   // the caret and selection of text fields: at the end of the words unless a script put them elsewhere (what a
   // search box's suggestions read the typed prefix by)
   // (HTML §4.10.6: selection applies to text, search, url, tel and password inputs and textareas; the others answer
@@ -5301,10 +5782,11 @@
     // (live, and reached by an element's id or name too: document.forms.search)
     _coll(sel) { const self = this; return listProxy(() => [...self.querySelectorAll(sel)]); } get fonts() { return fontSet1(); }
     get URL() { return this._blank ? "about:blank" : location.href; } get documentURI() { return this.URL; } get domain() { return location.hostname; }
-    createElement(t) {
+    createElement(t, opts) {
       if (typeof t !== "string") t = String(t);
+      const isOpt = opts && typeof opts === "object" && opts.is !== undefined ? String(opts.is) : null;
       // (a tag an HTML document made before: checked and lowered then, the same each time)
-      if (!this._xml) {
+      if (!this._xml && !isOpt) {
         const m = htmlCreateFast.get(t);
         if (m !== undefined) {
           const nid = (m.hc >= 0 ? fvi(OP.CREATE, m.hc, 0) : 0) || +__fv(OP.CREATE, 0, 0, m.lower, "");
@@ -5329,7 +5811,8 @@
       const hc = hotTagCode.get(lt);
       const nid = (hc !== undefined ? fvi(OP.CREATE, hc, 0) : 0) || +call(OP.CREATE, 0, 0, lt);
       const w = wrapElement(nid, lt, 0, this === document);
-      if (!this._xml && !ceDefs.has(lt)) {
+      if (isOpt) w._ceIs = isOpt;
+      if (!this._xml && !isOpt && !ceDefs.has(lt)) {
         if (htmlCreateFast.size > 1024) htmlCreateFast.clear();
         htmlCreateFast.set(t, { lower: lt, hc: hc !== undefined ? hc : -1, proto: Object.getPrototypeOf(w) });
       }
@@ -5382,8 +5865,9 @@
     // a frame's document written anew: open() empties it, write() keeps the words, close() parses them into it
     open() { if (this === document && (parentCtx < 0 || this.readyState === "loading")) return this; for (const c of [...this.childNodes]) this.removeChild(c); this._buf = ""; return this; }
     close() { if (this._buf === undefined) return; const d = wrap(+call(OP.NEWDOC, 3, 0, this._buf)); this._buf = undefined; call(OP.ADOPT, this._id, d._id); if (this === document) for (const sc of [...this.querySelectorAll("script")]) { const p = sc.parentNode, n = sc.nextSibling; p.removeChild(sc); p.insertBefore(sc, n); } const f = this._frame; if (f) setTimeout(() => f.dispatchEvent(new Event("load")), 0); }
-    elementFromPoint(x, y) { const id = +call(OP.HIT, 0, 0, (+x || 0) + "," + ((+y || 0) + (global.scrollY || 0))); return id ? wrap(id) : null; }
-    elementsFromPoint(x, y) { const out = []; for (let e = this.elementFromPoint(x, y); e && e.nodeType === 1; e = e.parentElement) out.push(e); return out; } get activeElement() { const e = this._active; return e && e.isConnected && e.ownerDocument === this ? e : (this.body || this.documentElement || null); } set activeElement(v) { this._active = v; } get _active() { return this.__act; } set _active(v) { const o = this.__act; this.__act = v; if (o !== v && global.__focusMoved) global.__focusMoved(o, v); } getSelection() { return this === document || !this._blank ? global.getSelection() : selectionOf(this); }
+    elementFromPoint(x, y) { return hitElementFor(this, x, y); }
+    elementsFromPoint(x, y) { return hitElementsFor(this, x, y); }
+    get activeElement() { const e = this._active; if (!e || !e.isConnected || e.ownerDocument !== this) return this.body || this.documentElement || null; return evRetarget(e, this); } set activeElement(v) { this._active = v; } get _active() { return this.__act; } set _active(v) { const o = this.__act; this.__act = v; if (o !== v && global.__focusMoved) global.__focusMoved(o, v); } getSelection() { return this === document || !this._blank ? global.getSelection() : selectionOf(this); }
   }
   mix(Document, ParentNode);
   class HTMLDocument extends Document {}
@@ -5800,7 +6284,31 @@
     else if (k === 7) w = new ProcessingInstruction(id);
     else if (k === 8) { w = Object.create(Comment.prototype); w._id = id; }
     else if (k === 10) w = new DocumentType(id);
-    else if (k === 11) { w = Object.create(DocumentFragment.prototype); w._id = id; }
+    else if (k === 11) {
+      if (kn & 256) {
+        w = Object.create(ShadowRoot.prototype);
+        w._id = id;
+        wSet(id, w);
+        const parts = call(OP.GETSHADOW, id, 1).split(" ");
+        const hostId = +parts[0];
+        const mode = parts[1] || "open";
+        const flags = parts.length > 2 ? +parts[2] : (mode === "closed" ? 1 : 0);
+        const host = hostId ? wrap(hostId) : null;
+        w._host = host;
+        w._mode = mode || ((flags & 1) ? "closed" : "open");
+        w._delegatesFocus = !!(flags & 2);
+        w._clonable = !!(flags & 4);
+        w._serializable = !!(flags & 8);
+        w._slotAssignment = (flags & 16) ? "manual" : "named";
+        w._declarative = !!(flags & 32);
+        adoptable(w, () => w._id);
+        addShadowRootRef(w);
+        if (typeof slotMutateFn === "function") onSlotMutate = slotMutateFn;
+        if (host) { host._sr = w; host._srAt = htmlParses; }
+        return w;
+      }
+      w = Object.create(DocumentFragment.prototype); w._id = id;
+    }
     else { if (docRootId !== 0 && id !== docRootId) hasOtherDocs = true; w = new HTMLDocument(id); if (call(OP.TAG, id) === "#xml") { Object.setPrototypeOf(w, XMLDocument.prototype); w._xml = true; hasXmlDocs = true; } }
     wSet(id, w);
     return w;
@@ -12030,10 +12538,149 @@
   // (the element's running animations show what they show at the page's time now: a timer between frames reads them
   // where they are; each at most once a task)
   const computedOf = (id, n) => { if (animsLive.size) for (const a of animsLive) if (a._shownAt !== virtual && a._effect && a._effect._target && a._effect._target._id === id && a.playState === "running") a._show(); const v = call(OP.CSS, id, 0, n); if (v !== "") return v; const l = logicalCss(id, n); return l === null ? v : l; };
-  // a ::before's or ::after's style (":before" too): its own rules' values, "none" content where none is given
-  const pseudoOf = p => { const m = /^::?(before|after)$/i.exec(String(p == null ? "" : p).trim()); return m ? (m[1].toLowerCase() === "before" ? 2 : 3) : 0; };
-  const pseudoCss = (id, which, n) => { const v = call(OP.CSS, id, which, n); return v === "" && n === "content" ? "none" : v; };
-  global.getComputedStyle = (e, pseudo) => { const which = pseudoOf(pseudo); const read = which ? n => pseudoCss(e._id, which, n) : n => computedOf(e._id, n); return new Proxy({}, { get: (_, k) => { if (k === "getPropertyValue") return n => read(String(n)); if (typeof k !== "string") return undefined; return read(cssName(k)); }, has: (_, k) => typeof k === "string" && (k === "getPropertyValue" || read(cssName(k)) !== "") }); };
+  // a ::before's, ::after's, or other valid pseudo-element's style; invalid/unmatched pseudo-elements return null
+  const pseudoOf = p => {
+    if (p === undefined || p === null) return "";
+    const s = String(p).trim();
+    if (s === "") return "";
+    const m = /^::?(before|after|first-line|first-letter)$/i.exec(s);
+    if (m) return m[1].toLowerCase();
+    const m2 = /^::(marker|placeholder|backdrop|selection|file-selector-button)$/i.exec(s);
+    if (m2) return m2[1].toLowerCase();
+    return s.startsWith(":") ? null : "";
+  };
+  const pseudoCss = (id, pe, n) => {
+    const v = pe === "before" ? call(OP.CSS, id, 2, n) : pe === "after" ? call(OP.CSS, id, 3, n) : call(OP.CSS, id, 7, n, pe);
+    return v === "" && n === "content" && (pe === "before" || pe === "after") ? "none" : v;
+  };
+  const COMPUTED_STD_PROPS = Object.freeze([
+    "accent-color", "align-content", "align-items", "align-self", "animation-delay", "animation-direction",
+    "animation-duration", "animation-fill-mode", "animation-iteration-count", "animation-name",
+    "animation-play-state", "animation-timing-function", "appearance", "aspect-ratio", "backdrop-filter",
+    "backface-visibility", "background-attachment", "background-blend-mode", "background-clip",
+    "background-color", "background-image", "background-origin", "background-position", "background-position-x",
+    "background-position-y", "background-repeat", "background-size", "block-size", "border-block-end-color", "border-block-end-style", "border-block-end-width",
+    "border-block-start-color", "border-block-start-style", "border-block-start-width", "border-bottom-color",
+    "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style", "border-bottom-width",
+    "border-collapse", "border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source",
+    "border-image-width", "border-inline-end-color", "border-inline-end-style", "border-inline-end-width",
+    "border-inline-start-color", "border-inline-start-style", "border-inline-start-width", "border-left-color",
+    "border-left-style", "border-left-width", "border-right-color", "border-right-style", "border-right-width",
+    "border-spacing", "border-top-color", "border-top-left-radius", "border-top-right-radius", "border-top-style",
+    "border-top-width", "bottom", "box-shadow", "box-sizing", "break-after", "break-before", "break-inside",
+    "caption-side", "caret-color", "clear", "clip", "clip-path", "color", "color-scheme", "column-count",
+    "column-gap", "column-rule-color", "column-rule-style", "column-rule-width", "column-width", "contain",
+    "container-name", "container-type", "content", "content-visibility", "counter-increment", "counter-reset",
+    "counter-set", "cursor", "direction",
+    "display", "empty-cells", "fill", "fill-opacity", "fill-rule", "filter", "flex-basis", "flex-direction",
+    "flex-grow", "flex-shrink", "flex-wrap", "float", "flood-color", "flood-opacity", "font-family",
+    "font-feature-settings", "font-kerning", "font-size", "font-stretch", "font-style", "font-variant-alternates",
+    "font-variant-caps", "font-variant-ligatures", "font-variant-numeric", "font-variation-settings", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows", "grid-column-end", "grid-column-start",
+    "grid-row-end", "grid-row-start", "grid-template-areas", "grid-template-columns", "grid-template-rows",
+    "height", "hyphens", "image-rendering", "inline-size", "inset-block-end", "inset-block-start",
+    "inset-inline-end", "inset-inline-start", "isolation", "justify-content", "justify-items", "justify-self",
+    "left", "letter-spacing", "lighting-color", "line-break", "line-clamp", "line-height", "list-style-image",
+    "list-style-position", "list-style-type", "margin-block-end", "margin-block-start", "margin-bottom",
+    "margin-inline-end", "margin-inline-start", "margin-left", "margin-right", "margin-top", "mask-clip",
+    "mask-composite", "mask-image", "mask-position", "mask-size", "max-block-size", "max-height", "max-inline-size",
+    "max-width", "min-block-size", "min-height",
+    "min-inline-size", "min-width", "mix-blend-mode", "object-fit", "object-position", "opacity", "order",
+    "outline-color", "outline-offset", "outline-style", "outline-width", "overflow-wrap", "overflow-x",
+    "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "padding-block-end", "padding-block-start",
+    "padding-bottom", "padding-inline-end", "padding-inline-start", "padding-left", "padding-right",
+    "padding-top", "page-break-after", "page-break-before", "perspective", "perspective-origin", "pointer-events",
+    "position", "quotes", "resize", "right", "rotate", "row-gap", "scale", "scroll-behavior", "scrollbar-gutter",
+    "stop-color", "stop-opacity", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap",
+    "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stroke-width", "tab-size", "table-layout",
+    "text-align", "text-decoration-color", "text-decoration-line", "text-decoration-style",
+    "text-decoration-thickness", "text-indent", "text-orientation", "text-overflow", "text-shadow",
+    "text-transform", "text-wrap-mode", "text-wrap-style", "top", "touch-action", "transform", "transform-origin",
+    "transform-style",
+    "transition-behavior", "transition-delay", "transition-duration", "transition-property",
+    "transition-timing-function", "translate", "unicode-bidi", "user-select", "vertical-align", "visibility",
+    "white-space", "width", "will-change", "word-break", "word-spacing", "word-wrap", "writing-mode", "z-index", "zoom",
+  ]);
+  const COMPUTED_STD_SET = new Set(COMPUTED_STD_PROPS);
+  global.getComputedStyle = (e, pseudo) => {
+    if (!e || e.nodeType !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+    const pe = pseudoOf(pseudo);
+    const read = pe === null ? () => "" : (pe ? n => pseudoCss(e._id, pe, n) : n => computedOf(e._id, n));
+    let listCache = null, listVer = -1;
+    const propList = () => {
+      if (pe === null || !e.isConnected) return [];
+      const dv = domVersion();
+      if (listCache && listVer === dv) return listCache;
+      const extraRaw = pe === "" ? call(OP.CSS, e._id, 4, "") : pe === "before" ? call(OP.CSS, e._id, 5, "") : pe === "after" ? call(OP.CSS, e._id, 6, "") : call(OP.CSS, e._id, 8, "", pe);
+      if (extraRaw === "\u0000") {
+        listCache = [];
+        listVer = dv;
+        return listCache;
+      }
+      if (!extraRaw) {
+        listCache = COMPUTED_STD_PROPS;
+        listVer = dv;
+        return listCache;
+      }
+      const out = COMPUTED_STD_PROPS.slice();
+      const parts = extraRaw.split("\n");
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i];
+        if (p && !COMPUTED_STD_SET.has(p)) out.push(p);
+      }
+      listCache = out;
+      listVer = dv;
+      return out;
+    };
+    const isIdx = k => {
+      if (typeof k !== "string" || k.length === 0) return false;
+      const c0 = k.charCodeAt(0);
+      if (c0 < 48 || c0 > 57) return false;
+      if (k.length > 1 && c0 === 48) return false;
+      for (let i = 1; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+      return true;
+    };
+    const roThrow = () => { throw new DOMException("These styles are computed, and therefore read-only.", "NoModificationAllowedError"); };
+    const target = Object.create(CSSStyleDeclaration.prototype);
+    return new Proxy(target, {
+      get(_, k, receiver) {
+        if (k === Symbol.iterator) return function () { const l = propList(); let i = 0; return { next: () => i < l.length ? { value: l[i++], done: false } : { value: undefined, done: true }, [Symbol.iterator]() { return this; } }; };
+        if (k === Symbol.toStringTag) return "CSSStyleDeclaration";
+        if (typeof k !== "string") return Reflect.get(target, k, receiver);
+        if (k === "getPropertyValue") return n => { const s = String(n); return read(s.startsWith("--") ? s : s.toLowerCase()); };
+        if (k === "getPropertyPriority") return () => "";
+        if (k === "item") return function (i) { if (arguments.length === 0) throw new TypeError("Failed to execute 'item' on 'CSSStyleDeclaration': 1 argument required, but only 0 present."); const l = propList(); const idx = Number(i) >>> 0; return idx < l.length ? l[idx] : ""; };
+        if (k === "length") return propList().length;
+        if (k === "cssText") return "";
+        if (k === "parentRule") return null;
+        if (k === "setProperty" || k === "removeProperty") return roThrow;
+        if (isIdx(k)) { const l = propList(); const idx = +k; return idx < l.length ? l[idx] : undefined; }
+        if (k in target) { const v = Reflect.get(target, k, receiver); return typeof v === "function" ? v.bind(receiver) : v; }
+        return read(cssName(k));
+      },
+      has(_, k) {
+        if (k === Symbol.iterator || k in target) return true;
+        if (typeof k !== "string") return false;
+        if (k === "getPropertyValue" || k === "getPropertyPriority" || k === "item" || k === "length" || k === "cssText" || k === "parentRule" || k === "setProperty" || k === "removeProperty") return true;
+        if (isIdx(k)) return +k < propList().length;
+        return read(cssName(k)) !== "";
+      },
+      ownKeys() {
+        const l = propList();
+        const ks = new Array(l.length);
+        for (let i = 0; i < l.length; i++) ks[i] = String(i);
+        return ks;
+      },
+      getOwnPropertyDescriptor(_, k) {
+        if (isIdx(k)) {
+          const l = propList();
+          const idx = +k;
+          if (idx < l.length) return { value: l[idx], writable: false, enumerable: true, configurable: true };
+        }
+        return undefined;
+      },
+      set() { roThrow(); },
+    });
+  };
   // the selection (Selection API): at most one range, kept live as ranges are, with its direction
   class Selection {
     constructor(doc) { this._doc = doc; this._r = null; this._back = false; }
@@ -13417,7 +14064,8 @@
   lazyGlobal(["ClipboardEvent", "ClipboardItem", "Clipboard"], ensureClipboard);
   // a copy, cut or paste: its event at the focused element (or the body), and what it does unless cancelled
   global.__clipboardCommand = c => {
-    const t = (document.activeElement && document.activeElement !== document.body ? document.activeElement : null) || document.body || document.documentElement;
+    const _rawAct = document._active && document._active.isConnected ? document._active : null;
+    const t = (_rawAct && _rawAct !== document.body ? _rawAct : null) || document.body || document.documentElement;
     const dt = new global.DataTransfer();
     if (c === "paste") { for (const [k, v] of clip) dt.setData(k, v); dt._mode = "ro"; }
     const go = t.dispatchEvent(trustedEvent(() => new global.ClipboardEvent(c, { bubbles: true, cancelable: true, composed: true, clipboardData: dt })));
@@ -13446,8 +14094,23 @@
       n = String(n);
       if (!/^[a-z][^A-Z]*-[^A-Z]*$/.test(n)) throw new DOMException(n, "SyntaxError");
       if (ceDefs.has(n) || ceTags.has(C)) throw new DOMException(n, "NotSupportedError");
-      ceDefs.set(n, C); ceTags.set(C, n);
-      const roots = [document, ...shadowRoots];
+      const dfRaw = C && C.disabledFeatures;
+      let disableShadow = false;
+      if (dfRaw !== undefined) {
+        if (dfRaw === null || (typeof dfRaw !== "object" && typeof dfRaw !== "function")) throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': disabledFeatures is not iterable.");
+        const iterFn = dfRaw[Symbol.iterator];
+        if (typeof iterFn !== "function") throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': disabledFeatures is not iterable.");
+        const it = iterFn.call(dfRaw);
+        const nextFn = it.next;
+        if (typeof nextFn !== "function") throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': disabledFeatures is not iterable.");
+        for (;;) {
+          const step = nextFn.call(it);
+          if (step.done) break;
+          if (String(step.value) === "shadow") disableShadow = true;
+        }
+      }
+      ceDefs.set(n, C); ceTags.set(C, n); ceDisabledShadow.set(n, disableShadow);
+      const roots = [document, ...liveShadowRoots()];
       for (const r of roots) for (const e of r.querySelectorAll(n)) ceUpgrade(e);
       const w = ceWaits.get(n); if (w) { ceWaits.delete(n); w.ok(C); }
     }
@@ -13807,7 +14470,7 @@
   const dragAt = (id, rx, ry, x, y) => {
     let t = id ? wrap(id) : null, cx = x, cy = y;
     if (t && t.nodeType === 1 && t.isConnected && t.getBoundingClientRect) { const r = t.getBoundingClientRect(); cx = r.left + rx * r.width; cy = r.top + ry * r.height; }
-    else t = document.elementFromPoint(x, y) || document.body || document.documentElement;
+    else t = hitRawElement(x, y) || document.body || document.documentElement;
     return [t, cx, cy];
   };
   const dragFire = (t, type, cx, cy) => trustedEvent(() => {
@@ -13850,7 +14513,7 @@
   // the downloads the page's links asked for since the host last took them: a line each, its address, the name the
   // link gave, a blob's type and bytes in base64, tab-separated
   global.__takeDownloads = () => { const d = global.__fvDownloads || []; global.__fvDownloads = []; return d.map(x => x.join("\t")).join("\n"); };
-  global.__focus = id => { const e = wrap(id); document.activeElement = e; e.dispatchEvent(new FocusEvent("focus")); e.dispatchEvent(new FocusEvent("focusin", { bubbles: true })); };
+  global.__focus = id => { const e = wrap(id); document.activeElement = e; e.dispatchEvent(new FocusEvent("focus", { composed: true })); e.dispatchEvent(new FocusEvent("focusin", { bubbles: true, composed: true })); };
   global.__takeNavigate = () => { const u = global.__navigate || ""; global.__navigate = ""; return u; };
   global.__hoverIds = () => { const out = []; for (const e of hoverTargets) { if (e.isConnected) out.push(e._id); else hoverTargets.delete(e); } return out.join(","); };
   global.__dragIds = () => { const out = []; for (const e of dragTargets) { if (e.isConnected) out.push(e._id); else dragTargets.delete(e); } return out.join(","); };
@@ -13904,7 +14567,7 @@
   global.__mouse = (kind, x, y, button, buttons, pointerType) => {
     const pid = (pointerType || "mouse") === "mouse" ? 1 : 2; activePointers.add(pid);
     settleCapture(pid, { bubbles: true, composed: true, pointerType: pointerType || "mouse", clientX: x, clientY: y });
-    const t = (captures.get(pid) && captures.get(pid).isConnected ? captures.get(pid) : null) || document.elementFromPoint(x, y) || document.body || document.documentElement; if (!t) return;
+    const t = (captures.get(pid) && captures.get(pid).isConnected ? captures.get(pid) : null) || hitRawElement(x, y) || document.body || document.documentElement; if (!t) return;
     const common = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, view: global, button: kind === "move" ? -1 : button, buttons };
     const pt = pointerType || "mouse";
     const ptr = ty => t.dispatchEvent(new PointerEvent(ty, Object.assign({ pointerId: pt === "mouse" ? 1 : 2, pointerType: pt, isPrimary: true, width: 1, height: 1, pressure: buttons ? 0.5 : 0 }, common)));
@@ -13933,7 +14596,7 @@
       if (dndActive) {
         const dBase = { bubbles: true, cancelable: true, composed: true, dataTransfer: dndDT, clientX: x, clientY: y, screenX: x, screenY: y, view: global, button: 0, buttons: 1 };
         if (dndSrc && dndSrc.isConnected) dndSrc.dispatchEvent(new global.DragEvent("drag", dBase));
-        const over = document.elementFromPoint(x, y) || document.body || document.documentElement;
+        const over = hitRawElement(x, y) || document.body || document.documentElement;
         if (over !== dndOver) {
           const prev = dndOver; dndOver = over;
           if (over) over.dispatchEvent(new global.DragEvent("dragenter", Object.assign({}, dBase, { relatedTarget: prev })));
@@ -13959,7 +14622,15 @@
       if (ptr("pointerdown")) mouse("mousedown");
       let f = t.closest && t.closest("button, input, select, textarea, a[href], [tabindex], [contenteditable]");
       if (!f && t.closest) f = labelTargetControl(t, t.closest("label"));
-      if (f && !isDisabledControl(f) && !(f.closest && f.closest("[inert]")) && f !== document.activeElement && typeof f.focus === "function") f.focus();
+      if (!f) {
+        for (let x = t; x && x.nodeType === 1; ) {
+          const sr = x._knownShadow && x._knownShadow();
+          if (sr && sr.delegatesFocus) { f = x; break; }
+          const p = x.parentNode;
+          x = p && isShadowRootNode(p) ? p.host : (p && p.nodeType === 1 ? p : null);
+        }
+      }
+      if (f && !isDisabledControl(f) && !(f.closest && f.closest("[inert]")) && f !== document._active && typeof f.focus === "function") f.focus();
       return;
     }
     if (dndActive) {
@@ -13981,7 +14652,7 @@
   // point of the page: the page's contextmenu event there; "0" where the page took it (its own menu)
   global.__menu = (id, x, y) => {
     const cx = x - (global.scrollX || 0), cy = y - (global.scrollY || 0);
-    const t = (id ? wrap(id) : null) || document.elementFromPoint(cx, cy) || document.body; if (!t) return "1";
+    const t = (id ? wrap(id) : null) || hitRawElement(cx, cy) || document.body; if (!t) return "1";
     return t.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, screenX: cx, screenY: cy, view: global, button: 2, buttons: 0 })) ? "1" : "0";
   };
   // a key pressed or let go (WebDriver's key actions): its events at the focused element, and what a key does there:
@@ -14015,7 +14686,7 @@
         if (n.nodeType !== 1 || n.hasAttribute("inert")) return;
         if (n.localName === "slot" && n.assignedNodes) { const a = n.assignedNodes({ flatten: true }); if (a.length) { for (const c of a) visit(c); return; } }
         const sr = shadowOf(n);
-        if (stop(n)) out.push([idx(n), [n]]);
+        if (!(sr && sr.delegatesFocus) && stop(n)) out.push([idx(n), [n]]);
         if (sr) { const inner = scope(sr.childNodes); if (inner.length) out.push([n.hasAttribute("tabindex") ? Math.max(idx(n), 0) : 0, inner]); return; }
         for (const c of n.childNodes) visit(c);
       };
@@ -14041,7 +14712,7 @@
   };
   global.__keyev = (kind, key, code) => {
     global.__byPointer = false;
-    const t = document.activeElement || document.body; if (!t) return;
+    const t = (document._active && document._active.isConnected ? document._active : null) || document.body; if (!t) return;
     const keyCode = key.length === 1 ? key.toUpperCase().charCodeAt(0) : ({ Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Shift: 16, Control: 17, Alt: 18, Meta: 91, " ": 32 })[key] || 0;
     const ev = (ty, extra) => t.dispatchEvent(new KeyboardEvent(ty, Object.assign({ key, code: code || "", keyCode, which: keyCode, bubbles: true, cancelable: true, composed: true, view: global }, extra)));
     if (kind === "up") { ev("keyup"); return; }
@@ -14073,7 +14744,7 @@
     const editHost = t => { if (!t || t.nodeType !== 1 || !t.isContentEditable) return null; let h = t; for (let p = t.parentNode; p && p.nodeType === 1 && p.isContentEditable; p = p.parentNode) h = p; return h; };
     // the element a person's keys go to: the focused one (an editing host the selection is in, where the body has it)
     const target = () => {
-      let t = document.activeElement || document.body;
+      let t = (document._active && document._active.isConnected ? document._active : null) || document.body;
       if ((!t || t === document.body || t === document.documentElement) && document.designMode === "on") return document.body;
       if (t && !editHost(t) && !isField(t)) { const s = global.getSelection(), r = s && s.rangeCount ? s.getRangeAt(0) : null; const n = r ? (r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentNode) : null; const h = editHost(n); if (h && (t === document.body || t.contains(h))) return h; }
       return t;
@@ -15472,7 +16143,7 @@
     Object.defineProperties(HTMLSlotElement.prototype, {
       assignedNodes: { configurable: true, writable: true, value(o) { return o && o.flatten ? (isShadowRootNode(evTreeRoot(this)) ? slotFlattened(this) : [...this.childNodes].filter(n => n.nodeType === 1 || n.nodeType === 3)) : slotAssigned(this); } },
       assignedElements: { configurable: true, writable: true, value(o) { return this.assignedNodes(o).filter(n => n.nodeType === 1); } },
-      assign: { configurable: true, writable: true, value(...nodes) { for (const n of this._manual || []) if (n._manualSlot === this) n._manualSlot = null; this._manual = [...new Set(nodes)]; for (const n of this._manual) { if (n._manualSlot && n._manualSlot !== this) n._manualSlot._manual = n._manualSlot._manual.filter(x => x !== n); n._manualSlot = this; } if (onSlotMutate) onSlotMutate(); } },
+      assign: { configurable: true, writable: true, value(...nodes) { for (const n of this._manual || []) if (n._manualSlot === this) n._manualSlot = null; this._manual = [...new Set(nodes)]; for (const n of this._manual) { if (n._manualSlot && n._manualSlot !== this) n._manualSlot._manual = n._manualSlot._manual.filter(x => x !== n); n._manualSlot = this; } call(OP.SHADOW, this._id, -2, this._manual.map(x => x && x._id ? x._id : 0).filter(Boolean).join(",")); if (onSlotMutate) onSlotMutate(); } },
       name: { configurable: true, get() { return this.getAttribute("name") || ""; }, set(v) { this.setAttribute("name", v); } },
     });
   }
@@ -15481,24 +16152,46 @@
   const slotSeen = new WeakMap(); let slotCheckPending = false;
   const checkSlots = () => {
     slotCheckPending = false;
-    for (const sr of shadowRoots) for (const sl of sr.querySelectorAll("slot")) {
+    for (const sr of liveShadowRoots()) for (const sl of sr.querySelectorAll("slot")) {
       const now = slotAssigned(sl), was = slotSeen.get(sl) || [];
       if (now.length === was.length && now.every((n, i) => n === was[i])) continue;
       slotSeen.set(sl, now);
       sl.dispatchEvent(new Event("slotchange", { bubbles: true }));
     }
   };
-  const slotMutateFn = () => { if (!slotCheckPending && shadowRoots.length) { slotCheckPending = true; queueMicrotask(checkSlots); } };
-  if (shadowRoots.length) onSlotMutate = slotMutateFn;
+  const slotMutateFn = () => { if (!slotCheckPending && _srCount > 0) { slotCheckPending = true; queueMicrotask(checkSlots); } };
+  if (_srCount > 0) onSlotMutate = slotMutateFn;
   // markup with declarative shadow roots (HTML §8.5): a template with shadowrootmode becomes its parent's shadow root
-  const declareShadows = root => {
-    for (const t of [...root.querySelectorAll("template[shadowrootmode]")]) {
-      const mode = (t.getAttribute("shadowrootmode") || "").toLowerCase(), host = t.parentNode;
-      if ((mode !== "open" && mode !== "closed") || !host || host.nodeType !== 1 || host._attached) continue;
-      let sr; try { sr = host.attachShadow({ mode, delegatesFocus: t.hasAttribute("shadowrootdelegatesfocus"), clonable: t.hasAttribute("shadowrootclonable"), serializable: t.hasAttribute("shadowrootserializable") }); } catch (e) { continue; }
-      const content = t.content; for (const k of [...content.childNodes]) sr.appendChild(k);
-      t.remove(); declareShadows(sr);
-    }
+  const declareShadows = (root, allowSelfHost = false) => {
+    const walk = (node, canHost) => {
+      const kids = [...node.childNodes];
+      for (const c of kids) {
+        if (c.nodeType !== 1) continue;
+        if (c.namespaceURI === NS_HTML && c.localName === "template") {
+          const mode = (c.getAttribute("shadowrootmode") || "").toLowerCase();
+          if (canHost && (mode === "open" || mode === "closed") && node.nodeType === 1) {
+            const saAttr = (c.getAttribute("shadowrootslotassignment") || "").toLowerCase();
+            const sr = node._attachDeclarativeShadow(
+              mode,
+              c.hasAttribute("shadowrootdelegatesfocus"),
+              c.hasAttribute("shadowrootclonable"),
+              c.hasAttribute("shadowrootserializable"),
+              saAttr === "manual" ? "manual" : "named",
+            );
+            if (sr) {
+              const content = c.content;
+              for (const k of [...content.childNodes]) sr.appendChild(k);
+              c.remove();
+              walk(sr, true);
+              continue;
+            }
+          }
+          if (c.content) walk(c.content, false);
+        }
+        walk(c, true);
+      }
+    };
+    walk(root, allowSelfHost);
   };
   for (const C of [Element, global.ShadowRoot].filter(Boolean)) Object.defineProperty(C.prototype, "setHTMLUnsafe", { configurable: true, writable: true, value(html) { this.innerHTML = String(html); declareShadows(this); } });
   if (!Document.parseHTMLUnsafe) Document.parseHTMLUnsafe = html => { const d = new global.DOMParser().parseFromString(String(html), "text/html"); declareShadows(d); return d; };
@@ -15508,6 +16201,7 @@
   // a template's declarative shadow root attributes (HTML §4.12.3)
   if (global.HTMLTemplateElement && !("shadowRootMode" in HTMLTemplateElement.prototype)) {
     Object.defineProperty(HTMLTemplateElement.prototype, "shadowRootMode", { configurable: true, enumerable: true, get() { const v = (this.getAttribute("shadowrootmode") || "").toLowerCase(); return v === "open" || v === "closed" ? v : ""; }, set(v) { this.setAttribute("shadowrootmode", v); } });
+    Object.defineProperty(HTMLTemplateElement.prototype, "shadowRootSlotAssignment", { configurable: true, enumerable: true, get() { const v = (this.getAttribute("shadowrootslotassignment") || "").toLowerCase(); return v === "manual" ? "manual" : "named"; }, set(v) { this.setAttribute("shadowrootslotassignment", v); } });
     for (const [p, a] of [["shadowRootDelegatesFocus", "shadowrootdelegatesfocus"], ["shadowRootClonable", "shadowrootclonable"], ["shadowRootSerializable", "shadowrootserializable"]])
       Object.defineProperty(HTMLTemplateElement.prototype, p, { configurable: true, enumerable: true, get() { return this.hasAttribute(a); }, set(v) { if (v) this.setAttribute(a, ""); else this.removeAttribute(a); } });
   }
@@ -16146,7 +16840,14 @@
     for (const x of was) focusBits.delete(x._id);
     if (now.length) {
       const typed = v.isContentEditable || v.localName === "textarea" || (v.localName === "input" && !/^(button|submit|reset|checkbox|radio|image|file|color|range|hidden)$/i.test(v.type || ""));
-      now.forEach((x, i) => focusBits.set(x._id, i === 0 ? 4 | 16 | (typed || !global.__byPointer ? 8 : 0) : 16));
+      const focusHosts = new Set([v]);
+      for (let r = evTreeRoot(v); isShadowRootNode(r); r = evTreeRoot(r.host)) if (r.host) focusHosts.add(r.host);
+      now.forEach((x, i) => {
+        let bits = 16;
+        if (focusHosts.has(x)) bits |= 4;
+        if (i === 0 && (typed || !global.__byPointer)) bits |= 8;
+        focusBits.set(x._id, bits);
+      });
     }
     for (const x of new Set([...was, ...now])) elState(x);
   };
@@ -18350,7 +19051,7 @@
 
   // 3. W3C CJK IME CompositionEvent full pipeline
   function _imeTarget() {
-    const el = document.activeElement;
+    const el = (document._active && document._active.isConnected ? document._active : document.activeElement);
     if (!el) return null;
     const tag = (el.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable) return el;

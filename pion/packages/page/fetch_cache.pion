@@ -11,6 +11,7 @@ let fc_picture_accept : String = "Accept: image/webp,image/png,image/jpeg,image/
 
 struct FetchCache {
   cache : Map[String, (Bytes, String)]
+  meta : Map[String, (Int, String)]
   mut cache_bytes : Int
   inflight : Map[String, Int]
   inflight_by_id : intmap::IntMap[String]
@@ -29,6 +30,7 @@ struct FetchCache {
 
 let fcache : FetchCache = FetchCache::{
   cache: Map::new(),
+  meta: Map::new(),
   cache_bytes: 0,
   inflight: Map::new(),
   inflight_by_id: intmap::IntMap::new(),
@@ -56,6 +58,7 @@ fn fc_cache_put(u : String, item : (Bytes, String)) -> Unit {
   }
   if fcache.cache.length() >= 384 || fcache.cache_bytes + sz > 24 * 1024 * 1024 {
     fcache.cache.clear()
+    fcache.meta.clear()
     fcache.cache_bytes = 0
   }
   fcache.cache.set(u, item)
@@ -222,6 +225,7 @@ pub fn fc_evict_origin(origin : String, keep_origin : String) -> Int {
 
 pub fn fc_forget() -> Unit {
   fcache.cache.clear()
+  fcache.meta.clear()
   fcache.cache_bytes = 0
   fcache.inflight.clear()
   fcache.inflight_by_id.clear()
@@ -309,6 +313,7 @@ pub fn fc_fetch_ahead_typed(reqs : Array[(String, String)]) -> Unit {
             page_aux::CacheLookup::Fresh(entry) => {
               let fin = if entry.final_url != "" { entry.final_url } else { u }
               fc_cache_put(u, (entry.body, fin))
+              fcache.meta.set(u, (200, entry.content_type))
               continue
             }
             _ => ()
@@ -363,8 +368,10 @@ pub fn fc_handle_done(id : Int, ans : fetch::Answer) -> Bool {
         fcache.ahead -= 1
       }
       let fin = if ans.url != "" { ans.url } else { u }
+      let ct = page_aux::header_value(ans.headers, "content-type")
       if sec_coep_active() && fc_is_http_url(fin) && !sec_check_corp(st.url, fin, ans.headers, false) {
         fc_cache_put(u, (Bytes::new(0), fin))
+        fcache.meta.set(u, (0, ""))
         return true
       }
       if fc_is_http_url(u) && ans.status > 0 {
@@ -376,6 +383,7 @@ pub fn fc_handle_done(id : Int, ans : fetch::Answer) -> Bool {
         }
       }
       fc_cache_put(u, (ans.body, fin))
+      fcache.meta.set(u, (ans.status, ct))
       true
     }
     Option::None => false
@@ -413,6 +421,7 @@ pub fn fc_prefetch(urls : Array[String], resource_type~ : String = "other") -> U
 
 pub fn fc_prefetch_typed(reqs : Array[(String, String)]) -> Unit {
   let missing : Array[String] = []
+  let waiting : Array[String] = []
   let disk_opt = fc_disk()
   let now = if disk_opt.is_some() { page_aux::storage_now_unix() } else { 0L }
   let mut i = 0
@@ -423,35 +432,44 @@ pub fn fc_prefetch_typed(reqs : Array[(String, String)]) -> Unit {
       None => ""
     }
     if u != "" && !fcache.cache.contains(u) {
-      let mut hit = false
-      if fc_is_http_url(u) {
-        match disk_opt {
-          Option::Some(d) => match d.lookup(u, now) {
-            page_aux::CacheLookup::Fresh(entry) => {
-              let fin = if entry.final_url != "" { entry.final_url } else { u }
-              fc_cache_put(u, (entry.body, fin))
-              hit = true
+      if fcache.inflight.contains(u) {
+        waiting.push(u)
+      } else {
+        let mut hit = false
+        if fc_is_http_url(u) {
+          match disk_opt {
+            Option::Some(d) => match d.lookup(u, now) {
+              page_aux::CacheLookup::Fresh(entry) => {
+                let fin = if entry.final_url != "" { entry.final_url } else { u }
+                fc_cache_put(u, (entry.body, fin))
+                fcache.meta.set(u, (200, entry.content_type))
+                hit = true
+              }
+              _ => ()
             }
-            _ => ()
+            Option::None => ()
           }
-          Option::None => ()
         }
-      }
-      if !hit {
-        missing.push(u)
+        if !hit {
+          missing.push(u)
+        }
       }
     }
     i = i + 1
   }
-  if missing.length() == 0 {
-    return
+  if missing.length() > 0 {
+    let got = fetch::get_many(missing)
+    i = 0
+    while i < got.length() && i < missing.length() {
+      let u = missing[i]
+      let item = got[i]
+      fc_cache_put(u, item)
+      i = i + 1
+    }
   }
-  let got = fetch::get_many(missing)
   i = 0
-  while i < got.length() && i < missing.length() {
-    let u = missing[i]
-    let item = got[i]
-    fc_cache_put(u, item)
+  while i < waiting.length() {
+    let _ = fc_wait_inflight(waiting[i])
     i = i + 1
   }
 }
@@ -888,6 +906,68 @@ pub fn fc_get(u : String, resource_type~ : String = "other") -> (Bytes, String) 
   let res = fetch::get(req_u)
   fc_cache_put(req_u, res)
   res
+}
+
+pub fn fc_get_sheet(u : String) -> (Int, String, Bytes, String) {
+  let mut req_u = u
+  if fc_is_http_url(req_u) && ext_order.length() > 0 {
+    match extension_dnr_check(req_u, cur_url(), "stylesheet") {
+      extensions::DnrDecision::Blocked(_) => return (0, "", Bytes::new(0), req_u)
+      extensions::DnrDecision::Redirected(_, target) => {
+        if target != "" {
+          req_u = target
+        }
+      }
+      _ => ()
+    }
+  }
+  match (fcache.cache.get(req_u), fcache.meta.get(req_u)) {
+    (Option::Some((b, fin)), Option::Some((code, ct))) => return (code, ct, b, fin)
+    _ => ()
+  }
+  if fcache.inflight.contains(req_u) {
+    let _ = fc_wait_inflight(req_u)
+    match (fcache.cache.get(req_u), fcache.meta.get(req_u)) {
+      (Option::Some((b, fin)), Option::Some((code, ct))) => return (code, ct, b, fin)
+      _ => ()
+    }
+  }
+  if fc_is_http_url(req_u) {
+    match fc_disk() {
+      Option::Some(d) => {
+        let now = page_aux::storage_now_unix()
+        match d.lookup(req_u, now) {
+          page_aux::CacheLookup::Fresh(entry) => {
+            let fin = if entry.final_url != "" { entry.final_url } else { req_u }
+            fc_cache_put(req_u, (entry.body, fin))
+            fcache.meta.set(req_u, (200, entry.content_type))
+            return (200, entry.content_type, entry.body, fin)
+          }
+          _ => ()
+        }
+      }
+      Option::None => ()
+    }
+  }
+  let ans = fetch::request("GET", req_u, "", Bytes::new(0), true)
+  let fin = if ans.url != "" { ans.url } else { req_u }
+  let ct = page_aux::header_value(ans.headers, "content-type")
+  if sec_coep_active() && fc_is_http_url(fin) && !sec_check_corp(st.url, fin, ans.headers, false) {
+    fc_cache_put(req_u, (Bytes::new(0), fin))
+    fcache.meta.set(req_u, (0, ""))
+    return (0, "", Bytes::new(0), fin)
+  }
+  if fc_is_http_url(req_u) && ans.status > 0 {
+    match fc_disk() {
+      Option::Some(d) => {
+        let _ = d.store(req_u, ans.status, fin, ans.headers, ans.body, page_aux::storage_now_unix())
+      }
+      Option::None => ()
+    }
+  }
+  fc_cache_put(req_u, (ans.body, fin))
+  fcache.meta.set(req_u, (ans.status, ct))
+  (ans.status, ct, ans.body, fin)
 }
 
 pub fn fc_get_picture(u : String) -> (Bytes, String) {
