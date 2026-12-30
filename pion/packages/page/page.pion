@@ -47,7 +47,10 @@ struct State {
   mut dirty : Bool
   // counts changes to the document, so scripts can keep what they read from it until it changes
   mut version : Int
+  // Only root has geometry. A document viewer may need styles and resources
+  // long before a script or a drawn viewer needs the corresponding rectangles.
   mut root : Option[layout::Box]
+  mut pending_root : Option[layout::Box]
   mut engine : Option[css::Engine]
   mut started : Bool
   errors : Array[String]
@@ -83,6 +86,7 @@ let st : State = {
   js_href: "",
   version: 0,
   root: None,
+  pending_root: None,
   engine: None,
   started: false,
   errors: [],
@@ -4600,7 +4604,9 @@ fn try_paint_only_style_update(
   if main_dirty.v || changed_whole.v || !st.style_ok {
     return 0
   }
-  let root = match st.root {
+  // Paint-only changes can update a pending style in place too. The
+  // optional rectangle cache exists only after layout.
+  let root = match current_boxes() {
     Some(r) => r
     None => return 0
   }
@@ -7811,6 +7817,7 @@ fn box_pictures(
   root : layout::Box,
   svgs : intmap::IntMap[String],
   seen_svgs~ : Option[intmap::IntMap[Bool]] = None,
+  laid_out~ : Bool = true,
 ) -> Map[String, (Double, Double)] {
   let sizes : Map[String, (Double, Double)] = Map::new()
   // Uncached non-data URLs collected during the single walk so eager_pictures can prefetch them in parallel.
@@ -7820,12 +7827,25 @@ fn box_pictures(
   let bg_props = [css::p_background_image, css::p_mask_image, css::p__webkit_mask_image]
   let cur_svg_ver = svg_cache_ver.v
   let animation_targets = svg_animation_targets()
+  let pick_fonts = !laid_out && st.engine is Some(e) && e.font_faces().length() > 0
   let mut svg_total = 0
   let mut svg_hits = 0
   let mut svg_misses = 0
   // (each box with the opacity it is drawn at, its ancestors' too, as painting has it)
   let walk = [(root, 1.0)]
   while walk.pop() is Some((b, a0)) {
+    // Web faces load lazily. Use the generated runs (including pseudo content)
+    // for font selection and glyph fallback, without shaping or breaking lines.
+    if pick_fonts {
+      if b.kind is layout::Kind::TextRun(text) {
+        let font = st.fonts.pick(b.style)
+        let _ = st.fonts.other_faces(font, text)
+      } else if b.kind is layout::Kind::Replaced(_, _) && b.node is Some(n) &&
+      (n.tag == "input" || n.tag == "select" || n.tag == "textarea") {
+        // Control sizing normally picks the face even without a text run.
+        let _ = st.fonts.pick(b.style)
+      }
+    }
     let op_toks = b.style.get_id(css::p_opacity)
     let mut op_val = if op_toks.length() > 0 {
       match op_toks[0] {
@@ -7917,8 +7937,7 @@ fn box_pictures(
           Some(entry) if (entry.ver == cur_svg_ver || svg_references_match(entry)) &&
           (!entry.inputs.resources || entry.resources_ver == svg_resource_ver.v) &&
           entry.alpha == alpha &&
-          entry.bw == b.w &&
-          entry.bh == b.h &&
+          ((entry.bw == b.w && entry.bh == b.h) || !svg_needs_box(n)) &&
           entry.ov_vis == ov_vis &&
           st.pictures.contains(entry.key) && svg_inputs_match(entry.inputs, animation_targets) => {
             svgs.set(n.layout_id, entry.key)
@@ -8006,6 +8025,9 @@ fn box_pictures(
       _ => ()
     }
     for pid in bg_props {
+      // None of the image properties inherit. Most boxes have no such
+      // declaration, so avoid constructing three empty URL lists per box.
+      if !b.style.values.maybe_has_id(pid) { continue }
       for u in b.style.urls_id(pid) {
         if sizes.contains(u) {
           continue
@@ -8014,7 +8036,10 @@ fn box_pictures(
           if u.starts_with("data:") {
             st.pictures.set(u, data_url(u).unwrap_or(Bytes::new(0)))
           } else if !eager_pictures.v {
-            if b.y < st.h + 200.0 {
+            // Pending boxes have no trustworthy y (a reused box can even have
+            // its previous y). Give the first 24 distinct URLs priority.
+            let near = if laid_out { b.y < st.h + 200.0 } else { urgent_bg.length() < 24 }
+            if near {
               if !arr_has_str(urgent_bg, u) {
                 urgent_bg.push(u)
               }
@@ -8478,36 +8503,61 @@ let engines_made : Ref[Int] = Ref::{ v: 0 }
 /// The engine and font language the last layout was made with.
 let laid_with : Ref[(css::Engine, String)] = Ref::{ v: (css::Engine::new({ width: 0.0, height: 0.0 , media: "screen", dpr: css::media_dpr() }), "") }
 
-///|
-fn ensure_layout() -> Unit {
-  if !st.dirty && st.root is Some(_) {
-    return
+///| The current style tree, including paint-only changes. Geometry
+///| consumers always use st.root after ensure_layout().
+fn current_boxes() -> Option[layout::Box] {
+  match st.root {
+    Some(r) => Some(r)
+    None => st.pending_root
   }
+}
+
+fn layout_marker() -> (String) -> Unit {
+  if !fcache.prof { return fn(_name : String) {} }
+  let last = Ref::{ v: unsafe { fetch::now_us() } }
+  fn(name : String) {
+    let now = unsafe { fetch::now_us() }
+    let sp = name.split(" ")
+    add_phase(if sp.length() > 0 { sp[0] } else { name }, now - last.v)
+    last.v = now
+  }
+}
+
+fn ensure_layout() -> Unit {
+  if !st.dirty && st.root is Some(_) { return }
+  let mark = layout_marker()
+  let fresh = ensure_boxes(mark)
+  if st.pending_root is Some(root) && st.engine is Some(engine) {
+    finish_layout(root, engine, mark, fresh)
+  }
+}
+
+fn refresh_frames(old : layout::Box, mark : (String) -> Unit, t0 : Int) -> Unit {
+  layouts.v += 1
+  main_dirty.v = false
+  changed_nodes.clear()
+  frame_roots.v = layout_frames(old)
+  mark("frames alone")
+  st.styles.clear()
+  layout_ms.v += (now_ms() - t0).to_int64()
+}
+
+///| Bring the styled tree up to date. True means a new tree needs transition
+///| detection. A clean pending tree needs no work here, even on a geometry read.
+fn ensure_boxes(mark : (String) -> Unit) -> Bool {
+  if !st.dirty && current_boxes() is Some(_) { return false }
   st.dirty = false
   css::set_container_size_hook(fn(uid : Int) -> Option[(Double, Double)] { intmap::get(cq_sizes.v, uid) })
-  layouts.v += 1
   let t0 = now_ms()
-  let phases : Array[String] = []
-  let last_mark = Ref::{ v: unsafe { fetch::now_us() } }
-  let mark = fn(name : String) -> Unit {
-    phases.push("\{name} \{now_ms() - t0}")
-    if fcache.prof {
-      let now = unsafe { fetch::now_us() }
-      let sp = name.split(" ")
-      add_phase(if sp.length() > 0 { sp[0] } else { name }, now - last_mark.v)
-      last_mark.v = now
+  if !main_dirty.v && !changed_whole.v {
+    if st.root is Some(old) {
+      refresh_frames(old, mark, t0)
+      return false
     }
-  }
-  if trace.v {
-    println("layout \{layouts.v} rss \{unsafe { fetch::rss_mb() }}")
-  }
-  if !main_dirty.v && !changed_whole.v && st.root is Some(old) {
-    changed_nodes.clear()
-    frame_roots.v = layout_frames(old)
-    mark("frames alone")
-    st.styles.clear()
-    layout_ms.v += (now_ms() - t0).to_int64()
-    return
+    if st.pending_root is Some(_) {
+      st.styles.clear()
+      return false
+    }
   }
   prefetch_for(st.doc, sheets_only=true)
   mark("sheets")
@@ -8518,7 +8568,7 @@ fn ensure_layout() -> Unit {
   mark("style")
   let engine = match st.engine {
     Some(e) => e
-    None => return
+    None => return false
   }
   let mut root_lang = ""
   for c in st.doc.children {
@@ -8549,137 +8599,134 @@ fn ensure_layout() -> Unit {
     engine.feature_values(),
   )
   mark("fonts")
-  match st.root {
-    Some(old) if !page_touched.v &&
-    !changed_whole.v &&
-    frame_roots.v.len() > 0 &&
-    st.fonts.lang == laid_with.v.1 => {
-      main_dirty.v = false
-      changed_nodes.clear()
-      frame_roots.v = layout_frames(old)
-      mark("frames alone")
-      st.styles.clear()
-      layout_ms.v += (now_ms() - t0).to_int64()
-      return
-    }
-    _ => ()
+  if st.root is Some(old) && !page_touched.v && !changed_whole.v &&
+  frame_roots.v.len() > 0 && st.fonts.lang == laid_with.v.1 {
+    refresh_frames(old, mark, t0)
+    return false
   }
   page_touched.v = false
   let reuse_was = if fcache.prof { box_reuse.v.state() } else { "" }
-  match layout::generate_with_reuse(st.doc, engine, Some(box_reuse.v)) {
-    Some(root) => {
-      mark("boxes")
-      let fonts_lang = st.fonts.lang
-      match st.root {
-        Some(old) if !changed_whole.v &&
-        fonts_lang == laid_with.v.1 &&
-        frame_roots.v.len() == 0 &&
-        layout::same_boxes(old, root, fn(n : html::Node) -> Bool { changed_nodes.contains(n.uid) }) => {
-          mark("same boxes, kept")
-          if fcache.prof {
-            fetch::prof_line("prof kept the last layout (\{now_ms() - t0} ms): the same boxes; changed by " + dirtied_by.v)
-          }
-          main_dirty.v = false
-          changed_nodes.clear()
-          st.rects = None
-          main_scroll_cache.v = None
-          main_client_cache.v = None
-          st.styles.clear()
-          apply_web_anims_to_boxes(old)
-          return
-        }
-        _ => ()
-      }
-      changed_nodes.clear()
-      changed_whole.v = false
-      main_dirty.v = false
-      laid_with.v = (engine, fonts_lang)
-      mark("taken \{box_reuse.v.taken_count()} (\{reuse_was})")
-      box_reuse.v.fresh()
-      layout::layout(root, st.fonts, st.w, st.h)
-      mark("earlier layouts kept \{layout::get_earlier_kept()}")
-      // FV_CHECK_LAYOUT: the same page made and laid out whole beside it, every box where it is (what took boxes and
-      // layouts from before must land where a layout from nothing does)
-      if check_layout {
-        match layout::generate(st.doc, engine) {
-          Some(whole) => {
-            layout::layout(whole, st.fonts, st.w, st.h)
-            let a = layout::rects(root)
-            let b = layout::rects(whole)
-            let off : Array[(Int, (Double, Double, Double, Double))] = []
-            for k in b.keys() {
-              match intmap::get(b, k) {
-                Some(bv) => {
-                  let eq = match intmap::get(a, k) {
-                    Some(av) => av.0 == bv.0 && av.1 == bv.1 && av.2 == bv.2 && av.3 == bv.3
-                    None => false
-                  }
-                  if !eq {
-                    off.push((k, bv))
-                  }
-                }
-                None => ()
+  guard layout::generate_with_reuse(st.doc, engine, Some(box_reuse.v)) is Some(root) else {
+    st.root = None
+    st.pending_root = None
+    return false
+  }
+  mark("boxes")
+  let kept = !changed_whole.v && st.fonts.lang == laid_with.v.1 &&
+  frame_roots.v.len() == 0 && current_boxes() is Some(old) &&
+  layout::same_boxes(old, root, fn(n : html::Node) -> Bool { changed_nodes.contains(n.uid) })
+  changed_nodes.clear()
+  changed_whole.v = false
+  main_dirty.v = false
+  st.rects = None
+  main_scroll_cache.v = None
+  main_client_cache.v = None
+  st.styles.clear()
+  if kept {
+    mark("same boxes, kept")
+    if fcache.prof {
+      fetch::prof_line("prof kept the last boxes (\{now_ms() - t0} ms): changed by " + dirtied_by.v)
+    }
+    if st.root is Some(old) { apply_web_anims_to_boxes(old) }
+    return false
+  }
+  laid_with.v = (engine, st.fonts.lang)
+  mark("taken \{box_reuse.v.taken_count()} (\{reuse_was})")
+  box_reuse.v.fresh()
+  st.root = None
+  st.pending_root = Some(root)
+  true
+}
+
+///| Complete this exact generation. No resource discovery or style/box rebuild
+///| is needed when a script or a drawn viewer asks for a pending tree.
+fn finish_layout(root : layout::Box, engine : css::Engine, mark : (String) -> Unit, fresh : Bool) -> Unit {
+  st.pending_root = None
+  layouts.v += 1
+  if trace.v {
+    println("layout \{layouts.v} rss \{unsafe { fetch::rss_mb() }}")
+  }
+  layout::layout(root, st.fonts, st.w, st.h)
+  mark("earlier layouts kept \{layout::get_earlier_kept()}")
+  // FV_CHECK_LAYOUT: the same page made and laid out whole beside it, every box where it is (what took boxes and
+  // layouts from before must land where a layout from nothing does)
+  if check_layout {
+    match layout::generate(st.doc, engine) {
+      Some(whole) => {
+        layout::layout(whole, st.fonts, st.w, st.h)
+        let a = layout::rects(root)
+        let b = layout::rects(whole)
+        let off : Array[(Int, (Double, Double, Double, Double))] = []
+        for k in b.keys() {
+          match intmap::get(b, k) {
+            Some(bv) => {
+              let eq = match intmap::get(a, k) {
+                Some(av) => av.0 == bv.0 && av.1 == bv.1 && av.2 == bv.2 && av.3 == bv.3
+                None => false
+              }
+              if !eq {
+                off.push((k, bv))
               }
             }
-            if off.length() > 0 || a.len() != b.len() {
-              let first_parts : Array[String] = []
-              let mut i = 0
-              while i < off.length() && i < 3 {
-                let (kid, r) = off[i]
-                let (rx, ry, rw, rh) = r
-                first_parts.push("\{kid}: (\{rx}, \{ry}, \{rw}, \{rh})")
-                i += 1
-              }
-              let first = first_parts.join("; ") + " — " + (if off.length() > 0 { layout_path(off[0].0) } else { "" })
-              st.errors.push("layout check: \{off.length()} of \{b.len()} boxes elsewhere (\{a.len()} laid out): " + first)
-            }
-          }
-          None => ()
-        }
-      }
-      mark("layout")
-      frame_roots.v = layout_frames(root)
-      mark("frames")
-      if trace.v {
-        println("laid out rss \{unsafe { fetch::rss_mb() }}")
-      }
-      st.root = Some(root)
-      st.rects = None
-      main_scroll_cache.v = None
-      main_client_cache.v = None
-      st.styles.clear()
-      detect_transitions(root)
-      apply_web_anims_to_boxes(root)
-      // container queries were matched against the containers' sizes of the layout before: where those changed, the
-      // page is styled and laid out again with these (a few times at most, as Chrome settles them in one pass)
-      if engine.has_container_rules() {
-        let sizes = layout::container_sizes(root)
-        let mut same = sizes.len() == cq_sizes.v.len()
-        if same {
-          for k in sizes.keys() {
-            match (intmap::get(sizes, k), intmap::get(cq_sizes.v, k)) {
-              (Some(sv), Some(cv)) => if sv.0 != cv.0 || sv.1 != cv.1 { same = false; break }
-              _ => { same = false; break }
-            }
+            None => ()
           }
         }
-        if !same && cq_rounds.v < 3 {
-          cq_sizes.v = sizes
-          cq_rounds.v += 1
-          engine.forget_all()
-          changed_whole.v = true
-          main_dirty.v = true
-          box_reuse.v.drop_all()
-          st.paint_kept.clear()
-          st.last_hover_raw = ""
-          st.styles.clear()
-          st.dirty = true
-          ensure_layout()
-          cq_rounds.v -= 1
+        if off.length() > 0 || a.len() != b.len() {
+          let first_parts : Array[String] = []
+          let mut i = 0
+          while i < off.length() && i < 3 {
+            let (kid, r) = off[i]
+            let (rx, ry, rw, rh) = r
+            first_parts.push("\{kid}: (\{rx}, \{ry}, \{rw}, \{rh})")
+            i += 1
+          }
+          let first = first_parts.join("; ") + " — " + (if off.length() > 0 { layout_path(off[0].0) } else { "" })
+          st.errors.push("layout check: \{off.length()} of \{b.len()} boxes elsewhere (\{a.len()} laid out): " + first)
+        }
+      }
+      None => ()
+    }
+  }
+  mark("layout")
+  frame_roots.v = layout_frames(root)
+  mark("frames")
+  if trace.v {
+    println("laid out rss \{unsafe { fetch::rss_mb() }}")
+  }
+  st.root = Some(root)
+  st.rects = None
+  main_scroll_cache.v = None
+  main_client_cache.v = None
+  st.styles.clear()
+  if fresh { detect_transitions(root) }
+  apply_web_anims_to_boxes(root)
+  // container queries were matched against the containers' sizes of the layout before: where those changed, the
+  // page is styled and laid out again with these (a few times at most, as Chrome settles them in one pass)
+  if engine.has_container_rules() {
+    let sizes = layout::container_sizes(root)
+    let mut same = sizes.len() == cq_sizes.v.len()
+    if same {
+      for k in sizes.keys() {
+        match (intmap::get(sizes, k), intmap::get(cq_sizes.v, k)) {
+          (Some(sv), Some(cv)) => if sv.0 != cv.0 || sv.1 != cv.1 { same = false; break }
+          _ => { same = false; break }
         }
       }
     }
-    None => st.root = None
+    if !same && cq_rounds.v < 3 {
+      cq_sizes.v = sizes
+      cq_rounds.v += 1
+      engine.forget_all()
+      changed_whole.v = true
+      main_dirty.v = true
+      box_reuse.v.drop_all()
+      st.paint_kept.clear()
+      st.last_hover_raw = ""
+      st.styles.clear()
+      st.dirty = true
+      ensure_layout()
+      cq_rounds.v -= 1
+    }
   }
 }
 
@@ -9027,9 +9074,11 @@ fn touch_at(
     if layout::touches_style(n, children_changed, moved) {
       layout::style_changed()
     }
-    changed_nodes.set(n.uid, true)
     nodes_touched.v += 1
-    box_reuse.v.changed(n)
+    if st.root is Some(_) || st.pending_root is Some(_) {
+      changed_nodes.set(n.uid, true)
+      box_reuse.v.changed(n)
+    }
     if fcache.prof && touched_log.length() < 12 {
       let cls = n.attr("class").unwrap_or("")
       touched_log.push(
@@ -9040,7 +9089,8 @@ fn touch_at(
         }),
       )
     }
-    if !st.dirty || st.style_ok {
+    // A previous non-asset patch can have been sent without refreshing boxes.
+    if !st.dirty || st.style_ok || !frame_due.v {
       if fcache.prof && !st.dirty {
         let attrs : Array[String] = []
         for x in n.attrs {
@@ -10928,13 +10978,9 @@ pub fn load(
     }
     None => ()
   }
-  match st.root {
-    Some(r) => {
-      layout::drop_box_tree(r)
-      st.root = None
-    }
-    None => ()
-  }
+  if current_boxes() is Some(r) { layout::drop_box_tree(r) }
+  st.root = None
+  st.pending_root = None
   box_reuse.v.drop_all()
   st.paint_kept.clear()
   st.last_hover_raw = ""
@@ -11034,6 +11080,7 @@ pub fn load(
   }
   touch()
   st.root = None
+  st.pending_root = None
   if !st.started {
     st.started = true
     unsafe { js::start_raw(c_fn_ptr(pion_page_host_cb)) }
@@ -12422,6 +12469,7 @@ fn submit_form(f : html::Node) -> Hit {
 
 ///|
 pub fn link_at(x : Double, y : Double) -> Option[String] {
+  ensure_layout()
   match st.root {
     Some(root) => layout::link_at(root, x, y)
     None => None
@@ -12629,6 +12677,55 @@ fn svg_parse_len(s : String, total : Double, fallback : Double) -> Double {
   }
   let v = css::parse_double(t)
   if v == 0.0 && !t.starts_with("0") && !t.starts_with("-0") && !t.starts_with(".") { fallback } else { v }
+}
+
+fn svg_supplies_length(s : String) -> Bool {
+  s != "" && !s.contains("%") && svg_parse_len(s, 0.0, 0.0) > 0.0
+}
+
+fn svg_tile_pattern_id(e : html::Node) -> String {
+  let pu = e.attr("patternUnits").unwrap_or(e.attr("patternunits").unwrap_or("")).trim()
+  let pcu = e.attr("patternContentUnits").unwrap_or(e.attr("patterncontentunits").unwrap_or("")).trim()
+  if pu == "userSpaceOnUse" && pcu != "objectBoundingBox" { e.attr("id").unwrap_or("").trim() } else { "" }
+}
+
+///| A relative length cannot supply the viewport for an SVG without a viewBox.
+fn svg_absolute_length(raw : String) -> Bool {
+  if !svg_supplies_length(raw.trim()) { return false }
+  let v = css::tokenize(raw.trim())
+  if v.length() != 1 { return false }
+  match v[0] {
+    css::Tok::Number(n) => n > 0.0
+    css::Tok::Dimension(n, unit) => n > 0.0 && (match strs::to_ascii_lower(unit) {
+      "px" | "cm" | "mm" | "q" | "in" | "pc" | "pt" => true
+      _ => false
+    })
+    _ => false
+  }
+}
+
+///| svg_markup synthesizes a missing viewport from the box. Pattern tiling
+///| also reads its size in the absence of a valid viewBox, even on sized SVGs.
+fn svg_needs_box(n : html::Node) -> Bool {
+  match n.attr("viewBox") {
+    Some(raw) => {
+      let vb = layout::svg_numbers(raw)
+      return vb.length() != 4 || vb[2] <= 0.0 || vb[3] <= 0.0
+    }
+    None => ()
+  }
+  if !svg_absolute_length(n.attr("width").unwrap_or("")) ||
+  !svg_absolute_length(n.attr("height").unwrap_or("")) {
+    return true
+  }
+  let walk = [n]
+  while walk.pop() is Some(e) {
+    if e.tag == "pattern" && svg_tile_pattern_id(e) != "" {
+      return true
+    }
+    for c in e.children { walk.push(c) }
+  }
+  false
 }
 
 fn svg_extract_url_id(v : String) -> String {
@@ -12987,8 +13084,8 @@ fn svg_markup(
     if box_w > 0.0 && box_h > 0.0 {
       let ws = n.attr("width").unwrap_or("").trim()
       let hs = n.attr("height").unwrap_or("").trim()
-      let has_abs_w = ws != "" && !ws.contains("%") && svg_parse_len(ws, 0.0, 0.0) > 0.0
-      let has_abs_h = hs != "" && !hs.contains("%") && svg_parse_len(hs, 0.0, 0.0) > 0.0
+      let has_abs_w = svg_supplies_length(ws)
+      let has_abs_h = svg_supplies_length(hs)
       if !has_abs_w || !has_abs_h {
         n.push_attr({ prefix: "", name: "viewBox", value: "0 0 " + box_w.to_string() + " " + box_h.to_string(), ns: "" })
         added_vb = true
@@ -13026,10 +13123,8 @@ fn svg_markup(
   while pat_walk.pop() is Some(e) {
     if e.kind != html::Kind::Element { continue }
     if e.tag == "pattern" {
-      let id = e.attr("id").unwrap_or("").trim()
-      let pu = e.attr("patternUnits").unwrap_or(e.attr("patternunits").unwrap_or("")).trim()
-      let pcu = e.attr("patternContentUnits").unwrap_or(e.attr("patterncontentunits").unwrap_or("")).trim()
-      if id != "" && pu == "userSpaceOnUse" && pcu != "objectBoundingBox" {
+      let id = svg_tile_pattern_id(e)
+      if id != "" {
         let px = svg_parse_len(e.attr("x").unwrap_or("0"), 0.0, 0.0)
         let py = svg_parse_len(e.attr("y").unwrap_or("0"), 0.0, 0.0)
         let pw = svg_parse_len(e.attr("width").unwrap_or("0"), 0.0, 0.0)
