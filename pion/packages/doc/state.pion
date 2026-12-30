@@ -1,0 +1,174 @@
+///| :hover and :active can share the laid-out boxes when only paint changes.
+///| Validate a whole state change (including the old pointer target) before
+///| replacing any styles. A miss goes through normal cascade invalidation.
+
+let state_paint_properties : Array[(Int, String)] = {
+  let props : Array[(Int, String)] = []
+  for name in [
+    "color", "background-color", "opacity", "text-decoration-line",
+    "text-decoration-color", "text-decoration-style", "text-decoration-thickness",
+    "outline-color", "border-top-color", "border-right-color", "border-bottom-color",
+    "border-left-color", "box-shadow", "cursor", "fill", "stroke", "caret-color", "accent-color",
+  ] {
+    props.push((css::prop_id(name), name))
+  }
+  props
+}
+
+let transition_property_id : Int = css::prop_id("transition-property")
+
+fn state_may_animate(s : css::Style) -> Bool {
+  s.values.contains_id(css::p_animation_name) ||
+  s.values.contains_id(css::p_transition_duration) ||
+  s.values.contains_id(transition_property_id)
+}
+
+fn only_state_paint_changed(old : css::Style, next : css::Style) -> Bool {
+  if state_may_animate(next) || anim_style_holds_fixed(old) != anim_style_holds_fixed(next) {
+    return false
+  }
+  // Mask only permitted differences on copies. The cascade's full equality
+  // check still sees added/removed declarations, variables and inheritance.
+  let mut a = old
+  let mut b = next
+  for prop in state_paint_properties {
+    let (id, name) = prop
+    if !css::toks_eq(old.own_id(id), next.own_id(id)) {
+      a = a.with_value(name, [])
+      b = b.with_value(name, [])
+    }
+  }
+  a.same_values(b)
+}
+
+// The DOM position is only a hint. Hidden children and anonymous boxes
+// can shift positions, so verify the element even on the direct lookup.
+fn state_child(b : layout::Box, n : html::Node) -> Option[layout::Box] {
+  if n.pos >= 0 && n.pos < b.children.length() {
+    let child = b.children[n.pos]
+    match child.node {
+      Some(x) if x.uid == n.uid => return Some(child)
+      _ => ()
+    }
+  }
+  for child in b.children {
+    match child.node {
+      Some(x) if x.uid == n.uid => return Some(child)
+      _ => ()
+    }
+  }
+  None
+}
+
+// Follow only direct element-to-box edges in the live tree. A reuse entry
+// alone may refer to an old, hidden subtree. Do not search unrelated trees.
+fn state_box_path(root : layout::Box, n : html::Node) -> Option[Array[layout::Box]] {
+  let chain = element_chain(Some(n))
+  let mut i = chain.length() - 1
+  if i < 1 { return None }
+  let mut b = root
+  let path : Array[layout::Box] = []
+  while i >= 0 {
+    let x = chain[i]
+    if x.has_shadow() || x.ns != html::Ns::Html || x.tag == "slot" || x.tag == "iframe" { return None }
+    if i == chain.length() - 1 {
+      match b.node {
+        Some(node) if node.uid == x.uid => ()
+        _ => return None
+      }
+    } else {
+      b = match state_child(b, x) {
+        Some(child) => child
+        None => return None
+      }
+    }
+    path.push(b)
+    i -= 1
+  }
+  Some(path)
+}
+
+fn state_has_pseudo(e : css::Engine, n : html::Node) -> Bool {
+  e.pseudo_index.is_some() && (
+    e.style_of_full(n, None, "before", None, None).is_some() ||
+    e.style_of_full(n, None, "after", None, None).is_some()
+  )
+}
+
+// Probe the old pseudo selectors before changing the state bit. Their
+// matches need not be cached if no rule declared generated content.
+fn Doc::can_defer_state(self : Doc, n : html::Node) -> Bool {
+  if self.layout_dirty || self.lang_dirty || self.doc_reset_pending ||
+  self.box_node.is_none() || self.web_fonts_gen != self.fonts_gen_val ||
+  self.anim_tick_only || self.anims.length() > 0 || self.trans.length() > 0 {
+    return false
+  }
+  match (self.engine, self.root_node) {
+    (Some(e), Some(root)) if !in_shadow_tree(n) && top_of(n).uid == root.uid => {
+      if e.pseudo_index.is_none() { return true }
+      css::set_target_id(self.target_id)
+      !state_has_pseudo(e, n)
+    }
+    _ => false
+  }
+}
+
+// A functional state selector (e.g. :nth-child(... of :hover)) may also
+// invalidate siblings without a + or ~ combinator.
+fn state_may_affect_siblings(e : css::Engine, n : html::Node) -> Bool {
+  if !e.sibling_rules && e.hover_any.is_empty() && e.active_any.is_empty() { return false }
+  match n.parent {
+    Some(p) => {
+      for ch in p.children {
+        if ch.kind == html::Kind::Element && ch.uid != n.uid { return true }
+      }
+    }
+    None => return true
+  }
+  false
+}
+
+fn Doc::try_paint_only_state_update(self : Doc, root : layout::Box, e : css::Engine) -> Bool {
+  if e.has_rules || e.has_scope || e.has_container_rules() ||
+  e.has_first_line || e.has_first_letter {
+    return false
+  }
+  let updates : Array[(Array[layout::Box], css::Style)] = []
+  for n in self.pending_state {
+    if self.js_comp_uids.contains(n.uid) || self.anim_tracked.contains(n.uid) || state_may_affect_siblings(e, n) { return false }
+    // Even a hidden descendant can become visible through an ancestor
+    // selector. Text is safe when its anonymous style is replaced below.
+    for child in n.children {
+      if child.kind == html::Kind::Element { return false }
+    }
+    let path = match state_box_path(root, n) {
+      Some(p) => p
+      None => return false
+    }
+    let b = path[path.length() - 1]
+    for ch in b.children {
+      if !(ch.kind is layout::Kind::TextRun(_)) || ch.text_node.is_none() { return false }
+    }
+    if state_may_animate(b.style) { return false }
+    e.forget_subtree_of(n)
+    let next = match e.style_of(n, Some(path[path.length() - 2].style)) {
+      Some(s) => s
+      None => return false
+    }
+    if state_has_pseudo(e, n) || !only_state_paint_changed(b.style, next) { return false }
+    updates.push((path, next))
+  }
+  self.anim_last_paint_boxes.clear()
+  for item in updates {
+    let (path, next) = item
+    let b = path[path.length() - 1]
+    b.set_style(next)
+    for ch in b.children {
+      ch.set_style(next.anonymous())
+      ch.bump_paint()
+    }
+    bump_ancestors(path, false)
+    self.anim_last_paint_boxes.push(b)
+  }
+  true
+}
