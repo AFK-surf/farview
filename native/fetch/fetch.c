@@ -570,7 +570,7 @@ static void fv_fetch_apply_system_proxy(CURL* c, const char* url) {
 static void setup(CURL* c, const char* url, Buf* b, int creds) {
   set_referer(c, url);
   fv_fetch_apply_system_proxy(c, url);
-  if (creds) {
+  if (creds & 1) {
     curl_easy_setopt(c, CURLOPT_SHARE, the_share());
     const char* jar = getenv("FV_COOKIE_JAR");
     curl_easy_setopt(c, CURLOPT_COOKIEFILE, jar ? jar : "");
@@ -583,14 +583,15 @@ static void setup(CURL* c, const char* url, Buf* b, int creds) {
   // or a redirect it is sent, reading the person's files or reaching other services)
   curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
   curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  const int no_redir = (creds & 2) != 0;
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, no_redir ? 0L : 1L);
   curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
-  // a slow answer is waited for as long as it keeps coming (a 1.8 MB script from across the Pacific took more than
-  // the old 20 s limit, and its first part ran as if whole); one that stalls for 20 s, or takes 2 minutes, fails
-  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+  // Synchronous worker imports must return before the script watchdog.
+  // Ordinary downloads can take up to two minutes while making progress.
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, no_redir ? 3L : 15L);
   curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
-  curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 20L);
-  curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
+  curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, no_redir ? 4L : 20L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, no_redir ? 5L : 120L);
   curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
   // Chrome as sites see it: its TLS and HTTP/2 handshakes and its headers (curl-impersonate); sites behind bot checks
   // turn away a client whose handshake is not a browser's
