@@ -1,0 +1,358 @@
+///| A snapshot of a laid-out tree, built on the first pointer query. Nothing is
+///| attached to Box. Rebuild after a layout, a style change or a scroll inside it.
+
+import "css"
+import "html"
+import "intmap"
+
+///| Postorder. A miss skips everything from 'first' through this row. A slot is a
+///| child number in a flow run, a layer number in a z-ordered run, -1 for a group
+///| of adjacent siblings, or -2 for a box excluded from normal flow.
+val struct HitBounds {
+  left : Double
+  top : Double
+  right : Double
+  bottom : Double
+  first : Int
+  slot : Int
+  flags : Int
+}
+
+///| Only nonzero scrolls between two positioned boxes. Preserve the order of
+///| additions at the point of the query, including rounding on inclusive edges.
+struct HitScroll {
+  outer : Option[HitScroll]
+  x : Double
+  y : Double
+}
+
+///| Three consecutive runs before the layer's bounding row: normal children,
+///| negative z, nonnegative z. The two z runs are empty for a plain subtree.
+struct IndexedLayer {
+  box : Box
+  row : Int
+  flow_end : Int
+  negative_end : Int
+  path : Option[HitScroll]
+}
+
+pub struct HitIndex {
+  rows : Array[HitBounds]
+  layers : Array[IndexedLayer]
+  text_parents : Map[Int, Box]
+}
+
+let hit_hidden : Int = 1
+let hit_clips : Int = 2
+let hit_target : Int = 4
+
+// Resolve each style once. Even the first read of an inherited token can
+// populate the cascade cache, so do that here for the pointer cursor too.
+// Only the three flags on each row survive the build.
+fn hit_flags(style : css::Style, styles : Map[Int, Int]) -> Int {
+  match styles.get(style.uid) {
+    Some(flags) => flags
+    None => {
+      let _ = style.get_id(css::p_cursor)
+      let mut flags = 0
+      if style.word_id(css::p_content_visibility) == "hidden" { flags = flags | hit_hidden }
+      if flow_clips(style) { flags = flags | hit_clips }
+      if flow_target(style) { flags = flags | hit_target }
+      styles.set(style.uid, flags)
+      flags
+    }
+  }
+}
+
+///| Bounds are a rejection test only. Allow for rounding both when shifting
+///| an edge back and when adding the scroll to the point in the other direction.
+fn hit_slack(a : Double, b : Double, shift : Double) -> Double {
+  if shift == 0.0 { 0.0 } else { (dmax(a.abs(), b.abs()) + shift.abs() + 1.0) * 1.0e-15 }
+}
+
+///| Keep broad sibling lists searchable, even on a page with a single parent
+///| holding thousands of rows. Each eighth complete run makes a coarser group.
+fn HitIndex::group(self : HitIndex, count : Int) -> Unit {
+  let mut n = count
+  while n > 0 && (n & 7) == 0 {
+    let rows = self.rows
+    let last = rows[rows.length() - 1]
+    let mut first = last.first
+    let mut l = last.left
+    let mut t = last.top
+    let mut r = last.right
+    let mut b = last.bottom
+    for _ in 1..<8 {
+      let q = rows[first - 1]
+      first = q.first
+      l = dmin(l, q.left)
+      t = dmin(t, q.top)
+      r = dmax(r, q.right)
+      b = dmax(b, q.bottom)
+    }
+    rows.push(HitBounds::{ left: l, top: t, right: r, bottom: b, first, slot: -1, flags: 0 })
+    n = n >> 3
+  }
+}
+
+fn HitIndex::add_layers(self : HitIndex, order : Array[Int64]) -> Int {
+  order.sort()
+  let mut split = self.rows.length()
+  let mut count = 0
+  for key in order {
+    let slot = (key & 0xFFFFFFFFL).to_int()
+    let layer = self.layers[slot]
+    let q = self.rows[layer.row]
+    let mut l = q.left
+    let mut t = q.top
+    let mut r = q.right
+    let mut b = q.bottom
+    let mut path = layer.path
+    while true {
+      match path {
+        Some(s) => {
+          let dx = hit_slack(l, r, s.x)
+          let dy = hit_slack(t, b, s.y)
+          l = l - s.x - dx
+          r = r - s.x + dx
+          t = t - s.y - dy
+          b = b - s.y + dy
+          path = s.outer
+        }
+        None => break
+      }
+    }
+    // A group may not span the normal-flow pass between the two z runs.
+    if key >= 0L && split == self.rows.length() { count = 0 }
+    self.rows.push(HitBounds::{ left: l, top: t, right: r, bottom: b, first: self.rows.length(), slot, flags: 0 })
+    count += 1
+    if (count & 7) == 0 { self.group(count) }
+    if key < 0L { split = self.rows.length() }
+  }
+  split
+}
+
+fn HitIndex::add(
+  self : HitIndex,
+  b : Box,
+  slot : Int,
+  order : Array[Int64],
+  path : Option[HitScroll],
+  parent : Option[Box],
+  styles : Map[Int, Int],
+) -> Bool {
+  let first = self.rows.length()
+  if box_is_inert(b) {
+    self.rows.push(HitBounds::{ left: 1.0e308, top: 1.0e308, right: -1.0e308, bottom: -1.0e308, first, slot: -2, flags: 0 })
+    return false
+  }
+  let flags = hit_flags(b.style, styles)
+  let ancestor = match b.node {
+    Some(n) if n.kind is html::Kind::Element => Some(b)
+    Some(_) => {
+      match parent {
+        Some(p) => self.text_parents.set(b.uid, p)
+        None => ()
+      }
+      parent
+    }
+    None => parent
+  }
+  let inline = b.kind is Inline
+  let mut l = if inline { b.min_x } else { b.x }
+  let mut t = if inline { b.min_y } else { b.y }
+  let mut r = if inline { b.max_x } else { b.x + b.w }
+  let mut bot = if inline { b.max_y } else { b.y + b.h }
+  // A node-less run has no self hit. Its unused (0, 0) would otherwise
+  // stretch every paragraph's bounds all the way back to the page origin.
+  if b.node.is_none() || (inline && !b.has_frag) {
+    l = 1.0e308
+    t = 1.0e308
+    r = -1.0e308
+    bot = -1.0e308
+  }
+  // Only inert subtrees disappear here. The original layer walk crosses
+  // both hidden content and clipped flow to find positioned descendants.
+  let n = b.children.length()
+  if n > 0 {
+    let (sx, sy) = scroll_of(b)
+    let outer = if slot == -2 { None } else { path }
+    let child_path = if sx == 0.0 && sy == 0.0 {
+      outer
+    } else {
+      Some(HitScroll::{ outer, x: sx, y: sy })
+    }
+    for i in 0..<n {
+      let c = b.children[i]
+      if hit_layered(c) {
+        if self.add(c, -2, [], child_path, ancestor, styles) {
+          // Signed high bits sort by z. Within a context these layer
+          // numbers increase in document order, even with nested layers.
+          let key = (hit_z(c).to_int64() << 32) | (self.layers.length() - 1).to_int64()
+          order.push(key)
+        }
+      } else {
+        let _ = self.add(c, i, order, child_path, ancestor, styles)
+      }
+      let q = self.rows[self.rows.length() - 1]
+      if sx == 0.0 && sy == 0.0 {
+        l = dmin(l, q.left)
+        r = dmax(r, q.right)
+        t = dmin(t, q.top)
+        bot = dmax(bot, q.bottom)
+      } else if q.left <= q.right {
+        let dx = hit_slack(q.left, q.right, sx)
+        let dy = hit_slack(q.top, q.bottom, sy)
+        l = dmin(l, q.left - sx - dx)
+        r = dmax(r, q.right - sx + dx)
+        t = dmin(t, q.top - sy - dy)
+        bot = dmax(bot, q.bottom - sy + dy)
+      }
+      if (i & 7) == 7 { self.group(i + 1) }
+    }
+  }
+  let flow_end = self.rows.length()
+  if slot == -2 {
+    let split = if order.is_empty() { flow_end } else { self.add_layers(order) }
+    self.layers.push(IndexedLayer::{ box: b, row: self.rows.length(), flow_end, negative_end: split, path })
+  }
+  self.rows.push(HitBounds::{ left: l, top: t, right: r, bottom: bot, first, slot, flags })
+  true
+}
+
+pub fn HitIndex::new(root : Box) -> HitIndex {
+  // The current document root was made before its descendants. Use that
+  // count as a capacity hint only for this generation, never for a small
+  // fixed subtree or a tree left over from a previous document.
+  let count = match root.node {
+    Some(n) if n.tag == "html" && root.made_gen == box_globals.generations => boxes_made() - root.uid + 1
+    _ => 0
+  }
+  let index = HitIndex::{ rows: Array::with_capacity(count + count / 7), layers: [], text_parents: Map::new() }
+  let _ = index.add(root, -2, [], None, None, Map::new())
+  index
+}
+
+fn HitIndex::candidate(self : HitIndex, start : Int, end : Int, x : Double, y : Double) -> Int {
+  let mut i = end
+  while i > start {
+    i -= 1
+    let q = self.rows[i]
+    if q.slot == -2 || x < q.left || y < q.top || x > q.right || y > q.bottom {
+      i = q.first
+    } else if q.slot >= 0 {
+      return i
+    }
+  }
+  -1
+}
+
+fn HitIndex::flow(self : HitIndex, b : Box, row : Int, end : Int, x : Double, y : Double) -> Option[Box] {
+  let in_box = x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h
+  let bounds = self.rows[row]
+  if (bounds.flags & hit_hidden) != 0 { return None }
+  if !(b.kind is Inline) && !in_box && (bounds.flags & hit_clips) != 0 { return None }
+  let start = bounds.first
+  if end > start {
+    let (sx, sy) = scroll_of(b)
+    let mut next = end
+    while next > start {
+      let i = self.candidate(start, next, x + sx, y + sy)
+      if i < 0 { break }
+      let q = self.rows[i]
+      let child = b.children[q.slot]
+      match self.flow(child, i, i, x + sx, y + sy) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      next = q.first
+    }
+  }
+  if b.node.is_some() && (bounds.flags & hit_target) != 0 && flow_contains(b, x, y, in_box) { Some(b) } else { None }
+}
+
+fn HitScroll::point(self : HitScroll, x : Double, y : Double) -> (Double, Double) {
+  match self.outer {
+    Some(s) => {
+      let (px, py) = s.point(x, y)
+      (px + self.x, py + self.y)
+    }
+    None => (x + self.x, y + self.y)
+  }
+}
+
+fn HitIndex::stack(self : HitIndex, start : Int, end : Int, x : Double, y : Double) -> Option[Box] {
+  let mut next = end
+  while next > start {
+    let i = self.candidate(start, next, x, y)
+    if i < 0 { break }
+    let layer = self.layers[self.rows[i].slot]
+    let hit = match layer.path {
+      Some(s) => {
+        let (px, py) = s.point(x, y)
+        self.in_layer(layer, px, py)
+      }
+      None => self.in_layer(layer, x, y)
+    }
+    match hit {
+      Some(hit) => return Some(hit)
+      None => ()
+    }
+    next = i
+  }
+  None
+}
+
+fn HitIndex::in_layer(self : HitIndex, layer : IndexedLayer, x : Double, y : Double) -> Option[Box] {
+  let q = self.rows[layer.row]
+  if x < q.left || y < q.top || x > q.right || y > q.bottom { return None }
+  if (q.flags & hit_hidden) != 0 { return None }
+  if layer.row > layer.negative_end {
+    match self.stack(layer.negative_end, layer.row, x, y) {
+      Some(hit) => return Some(hit)
+      None => ()
+    }
+  }
+  match self.flow(layer.box, layer.row, layer.flow_end, x, y) {
+    Some(hit) => return Some(hit)
+    None => ()
+  }
+  if layer.negative_end > layer.flow_end { self.stack(layer.flow_end, layer.negative_end, x, y) } else { None }
+}
+
+///| The same node and raw rectangle as node_and_rect_at, followed by the
+///| closest DOM element and its box. Destructure the flat result at the call
+///| site so the compiler can return all fields without allocating a tuple.
+pub fn HitIndex::node_and_element_at(
+  self : HitIndex,
+  x : Double,
+  y : Double,
+) -> (Option[html::Node], Double, Double, Double, Double, Option[html::Node], Option[Box]) {
+  if !self.layers.is_empty() {
+    match self.in_layer(self.layers[self.layers.length() - 1], x, y) {
+      Some(b) => match b.node {
+        Some(n) => {
+          let (bx, by, bw, bh) = box_rect_hit(b)
+          if n.kind is html::Kind::Element { return (Some(n), bx, by, bw, bh, Some(n), Some(b)) }
+          let mut parent = n.parent
+          while true {
+            match parent {
+              Some(p) if p.kind is html::Kind::Element => {
+                let elem_box = match self.text_parents.get(b.uid) {
+                  Some(e) => match e.node { Some(m) if m.uid == p.uid => Some(e) _ => None }
+                  None => None
+                }
+                return (Some(n), bx, by, bw, bh, Some(p), elem_box)
+              }
+              Some(p) => parent = p.parent
+              None => return (Some(n), bx, by, bw, bh, None, None)
+            }
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  (None, 0.0, 0.0, 0.0, 0.0, None, None)
+}
