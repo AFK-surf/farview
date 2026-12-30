@@ -30,6 +30,12 @@ struct Loaded {
   no_ot_layout : Bool
   ascii_gid : Array[Int]
   ascii_adv : Array[Int]
+  ascii_fast_ok : Bool
+  ascii_ot_blocked : Array[Bool]
+  ascii_gpos_pair_lookups : Array[Array[Int]]
+  ascii_kern_mode : Int
+  mut ascii_kern_cache : Array[Int]
+  invar_face : Option[font::Face]
 }
 
 fn read_apple_kern(face : OtFace) -> intmap::IntMap[Int] {
@@ -236,7 +242,9 @@ fn fs_key(id : Int, size : Double) -> String {
 ///| Zero-alloc integer key for `(id, size)` when `size` is an exact 1/16px multiple in `[0, 4096)`.
 ///| Returns `-1` when outside range or non-1/16px, falling back to `fs_key`.
 fn fs_int_key(id : Int, size : Double) -> Int {
-  if id >= 0 && size >= 0.0 && size < 4096.0 {
+  // The packed key has 15 usable ID bits. Shifting a full instance ID
+  // drops feature and axis bits, aliasing explicit settings with defaults.
+  if id >= 0 && id < 0x8000 && size >= 0.0 && size < 4096.0 {
     let scaled = size * 16.0
     let s16 = scaled.to_int()
     if s16 >= 0 && s16 < 65536 && s16.to_double() == scaled {
@@ -1107,6 +1115,31 @@ fn Fonts::instance(self : Fonts, id : Int, weight : Int, size : Double) -> Int {
   }
 }
 
+// With neither layout table, disabling substitution features cannot
+// change an ASCII run. Keep the original ID/language for font fallback
+// and never bypass a kerning override or another explicit setting.
+fn Fonts::ascii_features(self : Fonts, id : Int, no_ot : Bool) -> Bool {
+  let fi = feats_of(id)
+  if fi == 0 { return true }
+  if !no_ot || fi >= self.feature_sets.length() { return false }
+  let features = self.feature_sets[fi]
+  if features.length() == 0 { return false }
+  for f in features {
+    if f.value != 0 || (f.tag != tag_to_int("liga") && f.tag != tag_to_int("clig") &&
+      f.tag != tag_to_int("calt") && f.tag != tag_to_int("dlig") && f.tag != tag_to_int("hlig")) {
+      return false
+    }
+  }
+  true
+}
+
+fn Fonts::parse_face(self : Fonts, id : Int) -> Option[font::Face] {
+  let base = base_of(id)
+  if base >= self.db.faces().length() { return None }
+  let info = self.db.faces()[base]
+  font::Face::parse(info.data, info.face_index)
+}
+
 fn Fonts::loaded(self : Fonts, id : Int) -> Loaded {
   match intmap::get(self.faces, id) {
     Some(l) => return l
@@ -1124,22 +1157,36 @@ fn Fonts::loaded(self : Fonts, id : Int) -> Loaded {
       cmap_loaded: true, cmap12_base: -1, cmap12_count: 0,
       cmap4_seg_count: 0, cmap4_end_base: -1, cmap4_start_base: -1, cmap4_delta_base: -1, cmap4_range_base: -1,
       hmtx_off: 0, hmtx_len: 0,
-      kern_loaded: true, kern_pairs: intmap::IntMap::new(), gpos_loaded: [false],
+      kern_loaded: true, kern_pairs: intmap::IntMap::new(), kern_valid: true,
       gpos_pairs: intmap::IntMap::new(), glyph_cache: intmap::IntMap::new(),
     }
   }
   face.ensure_kern()
   let vcoords = ot_normalize_coords(face, wght_of(id), opsz_of(id))
-  let no_ot = vcoords.length() == 0 && !face.has_table("GSUB") && !face.has_table("GPOS")
-  let agid : Array[Int] = if no_ot { Array::make(95, 0) } else { [] }
-  let aadv : Array[Int] = if no_ot { Array::make(95, 0) } else { [] }
-  if no_ot {
-    let mut ai = 0
-    while ai < 95 {
+  let fixed = vcoords.length() == 0
+  let no_ot = fixed && face.kern_valid && !face.has_table("GSUB") && !face.has_table("GPOS")
+  let agid : Array[Int] = if fixed { Array::make(95, 0) } else { [] }
+  let aadv : Array[Int] = if fixed { Array::make(95, 0) } else { [] }
+  let mut blocked : Array[Bool] = if fixed { Array::make(95, false) } else { [] }
+  let pairs : Array[Array[Int]] = []
+  let mut mode = KERN_NONE
+  let parsed = if fixed { self.parse_face(id) } else { None }
+  if fixed {
+    for ai in 0..<95 {
       let g = face.glyph_index(32 + ai)
       agid[ai] = g
       aadv[ai] = face.advance_units(g)
-      ai += 1
+      // The two readers can choose different cmap subtables. Keep primary
+      // font selection unchanged and shape any disagreement with Invar.
+      if parsed is Some(f) {
+        blocked[ai] = g == 0 || f.glyph_index(32 + ai) != g || f.advance(g) != aadv[ai]
+      } else {
+        blocked[ai] = face.data.length() != 0
+      }
+    }
+    match face.ascii_kern_mode(agid, blocked, pairs) {
+      Some(m) => mode = m
+      None => { blocked = Array::make(95, true); pairs.clear() }
     }
   }
   let l = Loaded::{
@@ -1152,6 +1199,12 @@ fn Fonts::loaded(self : Fonts, id : Int) -> Loaded {
     no_ot_layout: no_ot,
     ascii_gid: agid,
     ascii_adv: aadv,
+    ascii_fast_ok: fixed && self.ascii_features(id, no_ot),
+    ascii_ot_blocked: blocked,
+    ascii_gpos_pair_lookups: pairs,
+    ascii_kern_mode: mode,
+    ascii_kern_cache: [],
+    invar_face: parsed,
   }
   self.faces.set(id, l)
   l
@@ -1681,10 +1734,11 @@ pub fn Fonts::covers_printable_ascii(self : Fonts, id : Int) -> Bool {
     Some(v) => return v
     None => ()
   }
-  let face = self.loaded(id).face
+  let l = self.loaded(id)
   let mut c = 0x20
   while c <= 0x7E {
-    if face.glyph_index(c) == 0 {
+    let gid = if l.ascii_gid.length() != 0 { l.ascii_gid[c - 32] } else { l.face.glyph_index(c) }
+    if gid == 0 {
       self.ascii_full.set(id, false)
       return false
     }
@@ -1795,19 +1849,14 @@ fn rtl_codepoint(k : Int) -> Bool {
   (k >= 0x0590 && k <= 0x08FF) || (k >= 0xFB1D && k <= 0xFDFF) || (k >= 0xFE70 && k <= 0xFEFF)
 }
 
-fn Fonts::invar_shaper(self : Fonts, id : Int, coords : Array[Int]) -> Option[shape::ShapeFont] {
+fn Fonts::invar_shaper(self : Fonts, id : Int, l : Loaded) -> Option[shape::ShapeFont] {
   if self.invar_shapers.contains(id) {
     return self.invar_shapers.get_or(id, None)
   }
-  let base = base_of(id)
-  let sf : Option[shape::ShapeFont] = if base >= 0 && base < self.db.faces().length() {
-    let info = self.db.faces()[base]
-    match font::Face::parse(info.data, info.face_index) {
-      Some(f) => Some(shape::ShapeFont::new(f, coords=coords))
-      None => None
-    }
-  } else {
-    None
+  let parsed = if l.var_coords.length() == 0 { l.invar_face } else { self.parse_face(id) }
+  let sf = match parsed {
+    Some(f) => Some(shape::ShapeFont::new(f, coords=l.var_coords))
+    None => None
   }
   self.invar_shapers.set(id, sf)
   sf
@@ -1934,6 +1983,68 @@ fn is_simple_ltr_cp(c : Int) -> Bool {
   (c >= 0x20 && c <= 0x7E) || (c >= 0xA0 && c <= 0x24F && c != 0xAD) || (c >= 0x2010 && c <= 0x203A)
 }
 
+// Preserve the distinction between a primary run which needs shaping and
+// a run which needs font fallback. A non-ASCII run is tested separately.
+enum AsciiRun {
+  Fast
+  Primary
+  Missing
+  NonAscii
+}
+
+fn Loaded::ascii_run(self : Loaded, s : String, covered : Bool) -> AsciiRun {
+  let mut fast = self.ascii_fast_ok
+  let blocked = self.ascii_ot_blocked
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 128 { return AsciiRun::NonAscii }
+    // Spaces stick to the preceding run. A leading space needs a glyph.
+    if ((c == 32 && i == 0) || (!covered && c > 32)) && self.face.glyph_index(c) == 0 {
+      return AsciiRun::Missing
+    }
+    if fast && (c < 32 || c > 126 || blocked[c - 32]) { fast = false }
+  }
+  if fast { AsciiRun::Fast } else { AsciiRun::Primary }
+}
+
+let ASCII_KERN_MISS : Int = -1000000000
+
+// A font pays for the dense table only when it actually measures a pair.
+// Cache zeroes too. Apple v1 and legacy v0 are mutually exclusive, so the
+// combined adjustment is split only when it comes entirely from v0.
+fn Loaded::ascii_kern(self : Loaded, a : Int, b : Int) -> Int {
+  if self.ascii_kern_mode == KERN_NONE && self.apple_kern.is_empty() { return 0 }
+  if self.ascii_kern_cache.length() == 0 {
+    self.ascii_kern_cache = Array::make(95 * 95, ASCII_KERN_MISS)
+  }
+  let idx = 95 * a + b
+  let cached = self.ascii_kern_cache[idx]
+  if cached != ASCII_KERN_MISS { return cached }
+  let left = self.ascii_gid[a]
+  let right = self.ascii_gid[b]
+  let key = (left << 16) | right
+  let mut k = 0
+  if self.ascii_kern_mode == KERN_OLD {
+    k = self.face.kern_pairs.get_or(key, 0)
+  } else {
+    for lookup in self.ascii_gpos_pair_lookups {
+      for sub in lookup {
+        let (hit, value) = ot_pairpos_subtable(self.face.data, sub, left, right, 0, self.var_coords)
+        if hit { k += value; break }
+      }
+    }
+    if !self.apple_kern.is_empty() { k += self.apple_kern.get_or(key, 0) }
+  }
+  self.ascii_kern_cache[idx] = k
+  k
+}
+
+// Invar splits a legacy pair at k >> 1. The remainder is both an offset
+// and part of the next advance. GPOS and Apple leave it all on the left.
+fn Loaded::ascii_right(self : Loaded, k : Int) -> Int {
+  if self.ascii_kern_mode == KERN_OLD { k - (k >> 1) } else { 0 }
+}
+
 fn Fonts::shaped(self : Fonts, id : Int, s : String) -> Array[ShapedGlyph] {
   let sc = self.shaped_cache_map(id)
   match sc.get(s) {
@@ -1943,53 +2054,26 @@ fn Fonts::shaped(self : Fonts, id : Int, s : String) -> Array[ShapedGlyph] {
   font_globals.shape_count += 1
   let l = self.loaded(id)
   let fi = feats_of(id)
-  if fi == 0 && l.no_ot_layout {
+  let run = if l.ascii_fast_ok { l.ascii_run(s, true) } else { AsciiRun::Primary }
+  if run is AsciiRun::Fast {
     let bn = s.length()
-    let mut pure_ascii = true
-    let mut bi = 0
-    while bi < bn {
-      let c = s.code_unit_at(bi)
-      if c < 32 || c > 126 {
-        pure_ascii = false
-        break
-      }
-      bi += 1
+    let out : Array[ShapedGlyph] = Array::with_capacity(bn)
+    let mut offset = 0
+    for i in 0..<bn {
+      let c = s.code_unit_at(i) - 32
+      let k = if i + 1 < bn { l.ascii_kern(c, s.code_unit_at(i + 1) - 32) } else { 0 }
+      let right = l.ascii_right(k)
+      out.push(ShapedGlyph::{
+        gid: l.ascii_gid[c], x_advance: l.ascii_adv[c] + offset + k - right, x_offset: offset,
+      })
+      offset = right
     }
-    if pure_ascii {
-      let out : Array[ShapedGlyph] = Array::with_capacity(bn)
-      let agid = l.ascii_gid
-      let aadv = l.ascii_adv
-      let has_kern = !l.face.kern_pairs.is_empty()
-      let has_akern = !l.apple_kern.is_empty()
-      let mut prev_gid = -1
-      bi = 0
-      while bi < bn {
-        let idx = s.code_unit_at(bi) - 32
-        let gid = agid[idx]
-        let adv = aadv[idx]
-        out.push(ShapedGlyph::{ gid: gid, x_advance: adv, x_offset: 0 })
-        if bi > 0 {
-          let mut k = 0
-          if has_kern {
-            k = l.face.kern_pairs.get_or((prev_gid << 16) | gid, 0)
-          }
-          if has_akern {
-            k += l.apple_kern.get_or((prev_gid << 16) | gid, 0)
-          }
-          if k != 0 {
-            let p = out[bi - 1]
-            out[bi - 1] = ShapedGlyph::{ gid: p.gid, x_advance: p.x_advance + k, x_offset: p.x_offset }
-          }
-        }
-        prev_gid = gid
-        bi += 1
-      }
-      if sc.length() >= 16384 {
-        sc.clear()
-      }
-      sc.set(s, out)
-      return out
-    }
+    if sc.length() >= 16384 { sc.clear() }
+    sc.set(s, out)
+    return out
+  }
+  if run is AsciiRun::NonAscii && fi == 0 && l.no_ot_layout {
+    let bn = s.length()
     // Simple LTR Latin/punctuation fast path (no GSUB/GPOS, no RTL/Arabic/combining marks)
     shaped_cps_buf.clear()
     let mut all_simple = true
@@ -2058,7 +2142,7 @@ fn Fonts::shaped(self : Fonts, id : Int, s : String) -> Array[ShapedGlyph] {
     }
     shaped_cps_buf.clear()
   }
-  let gs = match self.invar_shaper(id, l.var_coords) {
+  let gs = match self.invar_shaper(id, l) {
     Some(sf) => {
       let bn = s.length()
       let mut all_ascii = true
@@ -2231,26 +2315,17 @@ pub fn Fonts::kern_pair(self : Fonts, id : Int, size : Double, lc : Int, fc : In
     return 0.0
   }
   let l0 = self.loaded(id)
-  if l0.no_ot_layout && feats_of(id) == 0 && lc >= 32 && lc <= 126 && fc >= 32 && fc <= 126 && self.covers_printable_ascii(id) {
-    let has_kern = !l0.face.kern_pairs.is_empty()
-    let has_akern = !l0.apple_kern.is_empty()
-    if !has_kern && !has_akern {
-      return 0.0
-    }
-    let g1 = l0.ascii_gid[lc - 32]
-    let g2 = l0.ascii_gid[fc - 32]
-    let key = (g1 << 16) | g2
-    let mut k = 0
-    if has_kern {
-      k = l0.face.kern_pairs.get_or(key, 0)
-    }
-    if has_akern {
-      k += l0.apple_kern.get_or(key, 0)
-    }
-    if k == 0 {
-      return 0.0
-    }
-    return k.to_double() / l0.per_em * (size * self.scale(id))
+  if l0.ascii_fast_ok && lc >= 32 && lc <= 126 && fc >= 32 && fc <= 126 &&
+  !l0.ascii_ot_blocked[lc - 32] && !l0.ascii_ot_blocked[fc - 32] && self.covers_printable_ascii(id) {
+    let a = l0.ascii_adv[lc - 32]
+    let b = l0.ascii_adv[fc - 32]
+    let k = l0.ascii_kern(lc - 32, fc - 32)
+    let sz = size * self.scale(id)
+    let tr = tracking(self.track(id, l0), sz)
+    // Preserve width(pair) - width(left) - width(right) rounding even
+    // when the font-unit adjustment is zero.
+    return ((a + b + k).to_double() + tr * 2.0) / l0.per_em * sz -
+    (a.to_double() + tr) / l0.per_em * sz - (b.to_double() + tr) / l0.per_em * sz
   }
   let ik = fs_int_key(id, size)
   if ik >= 0 && lc >= 0 && lc < 0x100000 && fc >= 0 && fc < 0x100000 {
@@ -2343,51 +2418,13 @@ pub fn Fonts::width_cached(self : Fonts, id : Int, size : Double, of_size : Map[
   }
   let l0 = self.loaded(id)
   let face0 = l0.face
-  let mut all_primary = true
   let sl = s.length()
-  let mut all_ascii = true
-  let mut pure_printable_ascii = true
-  let ascii_covered = self.covers_printable_ascii(id)
-  let mut idx = 0
-  if ascii_covered {
-    while idx < sl {
-      let c = s.code_unit_at(idx)
-      if c >= 0x80 {
-        all_ascii = false
-        pure_printable_ascii = false
-        break
-      }
-      if c < 32 || c > 126 {
-        pure_printable_ascii = false
-      }
-      if c == 0x20 && idx == 0 && face0.glyph_index(0x20) == 0 {
-        all_primary = false
-        break
-      }
-      idx += 1
-    }
-  } else {
-    while idx < sl {
-      let c = s.code_unit_at(idx)
-      if c >= 0x80 {
-        all_ascii = false
-        pure_printable_ascii = false
-        break
-      }
-      if c < 32 || c > 126 {
-        pure_printable_ascii = false
-      }
-      if !((idx > 0 && c == 0x20) || c < 0x20 || face0.glyph_index(c) != 0) {
-        all_primary = false
-        break
-      }
-      idx += 1
-    }
-  }
+  let run = l0.ascii_run(s, self.covers_printable_ascii(id))
+  let mut all_primary = !(run is AsciiRun::Missing)
   let mut chars : Array[Int] = []
-  if !all_ascii {
+  if run is AsciiRun::NonAscii {
     chars = str_to_cps(s)
-    idx = 0
+    let mut idx = 0
     while idx < chars.length() {
       let c = chars[idx]
       if !((idx > 0 && sticks(c)) || c < 0x20 || face0.glyph_index(c) != 0) {
@@ -2398,43 +2435,22 @@ pub fn Fonts::width_cached(self : Fonts, id : Int, size : Double, of_size : Map[
     }
   }
   if all_primary {
-    if pure_printable_ascii && l0.no_ot_layout && feats_of(id) == 0 {
+    if run is AsciiRun::Fast {
       let aadv = l0.ascii_adv
-      let has_kern = !face0.kern_pairs.is_empty()
-      let has_akern = !l0.apple_kern.is_empty()
       let mut w = 0
-      if !has_kern && !has_akern {
-        let mut bi = 0
-        while bi < sl {
-          w += aadv[s.code_unit_at(bi) - 32]
-          bi += 1
-        }
-      } else {
-        let agid = l0.ascii_gid
-        let mut prev_gid = -1
-        let mut bi = 0
-        while bi < sl {
-          let cidx = s.code_unit_at(bi) - 32
-          let gid = agid[cidx]
-          w += aadv[cidx]
-          if bi > 0 {
-            if has_kern {
-              w += face0.kern_pairs.get_or((prev_gid << 16) | gid, 0)
-            }
-            if has_akern {
-              w += l0.apple_kern.get_or((prev_gid << 16) | gid, 0)
-            }
-          }
-          prev_gid = gid
-          bi += 1
-        }
+      let mut prev = -1
+      for i in 0..<sl {
+        let c = s.code_unit_at(i) - 32
+        w += aadv[c]
+        if i != 0 { w += l0.ascii_kern(prev, c) }
+        prev = c
       }
       let sz = size * self.scale(id)
       let v = (w.to_double() + tracking(self.track(id, l0), sz) * sl.to_double()) / l0.per_em * sz
       of_size.set(s, v)
       return v
     }
-    if !all_ascii && l0.no_ot_layout && feats_of(id) == 0 {
+    if run is AsciiRun::NonAscii && l0.no_ot_layout && feats_of(id) == 0 {
       let cn = chars.length()
       let mut all_simple = true
       let mut ci = 0
@@ -2620,113 +2636,32 @@ pub fn Fonts::glyph_ops_miss(
     let l0 = self.loaded(id)
     let face0 = l0.face
     let sl = s.length()
-    let mut all_primary_ascii = true
-    let mut pure_printable_ascii = true
-    let ascii_covered = self.covers_printable_ascii(id)
-    let mut idx = 0
-    if ascii_covered {
-      while idx < sl {
-        let c = s.code_unit_at(idx)
-        if c >= 0x80 {
-          all_primary_ascii = false
-          pure_printable_ascii = false
-          break
-        }
-        if c < 32 || c > 126 {
-          pure_printable_ascii = false
-        }
-        if c == 0x20 && idx == 0 && face0.glyph_index(0x20) == 0 {
-          all_primary_ascii = false
-          break
-        }
-        idx += 1
-      }
-    } else {
-      while idx < sl {
-        let c = s.code_unit_at(idx)
-        if c >= 0x80 {
-          all_primary_ascii = false
-          pure_printable_ascii = false
-          break
-        }
-        if c < 32 || c > 126 {
-          pure_printable_ascii = false
-        }
-        if !((idx > 0 && c == 0x20) || c < 0x20 || face0.glyph_index(c) != 0) {
-          all_primary_ascii = false
-          break
-        }
-        idx += 1
-      }
-    }
-    if all_primary_ascii {
-      if pure_printable_ascii && l0.no_ot_layout && feats_of(id) == 0 {
-        let sz = size * self.scale(id)
-        let k = sz / l0.per_em
-        let tr = tracking(self.track(id, l0), sz)
-        let gids : Array[Int] = if sl == 0 { [] } else { Array::make(sl, 0) }
-        let xs : Array[Double] = if sl == 0 { [] } else { Array::make(sl, 0.0) }
-        let agid = l0.ascii_gid
-        let aadv = l0.ascii_adv
-        let has_kern = !face0.kern_pairs.is_empty()
-        let has_akern = !l0.apple_kern.is_empty()
-        if !has_kern && !has_akern {
-          let mut x = 0.0
-          let mut bi = 0
-          while bi < sl {
-            let cidx = s.code_unit_at(bi) - 32
-            gids[bi] = agid[cidx]
-            xs[bi] = x
-            x += (aadv[cidx].to_double() + tr) * k
-            bi += 1
-          }
-        } else {
-          let mut x = 0.0
-          let mut prev_gid = -1
-          let mut prev_adv = 0
-          let mut bi = 0
-          while bi < sl {
-            let cidx = s.code_unit_at(bi) - 32
-            let gid = agid[cidx]
-            let adv = aadv[cidx]
-            if bi > 0 {
-              let mut kern = 0
-              if has_kern {
-                kern = face0.kern_pairs.get_or((prev_gid << 16) | gid, 0)
-              }
-              if has_akern {
-                kern += l0.apple_kern.get_or((prev_gid << 16) | gid, 0)
-              }
-              x += ((prev_adv + kern).to_double() + tr) * k
-            }
-            gids[bi] = gid
-            xs[bi] = x
-            prev_gid = gid
-            prev_adv = adv
-            bi += 1
-          }
-        }
-        let out : Array[(Int, Array[Int], Array[Double])] = [(id, gids, xs)]
-        if by_word.length() >= 200000 {
-          by_word.clear()
-        }
-        by_word.set(s, out)
-        return out
-      }
-      let buf = self.shaped(id, s)
-      let bn = buf.length()
+    let run = l0.ascii_run(s, self.covers_printable_ascii(id))
+    if run is AsciiRun::Fast || run is AsciiRun::Primary {
+      let fast = run is AsciiRun::Fast
+      let buf : Array[ShapedGlyph] = if fast { [] } else { self.shaped(id, s) }
+      let bn = if fast { sl } else { buf.length() }
       let sz = size * self.scale(id)
       let k = sz / l0.per_em
       let tr = tracking(self.track(id, l0), sz)
       let gids : Array[Int] = Array::make(bn, 0)
       let xs : Array[Double] = Array::make(bn, 0.0)
       let mut x = 0.0
-      let mut i = 0
-      while i < bn {
-        gids[i] = buf[i].gid
-        xs[i] = x + buf[i].x_offset.to_double() * k
-        x += (buf[i].x_advance.to_double() + tr) * k
-        i += 1
+      let mut offset = 0
+      for i in 0..<bn {
+        if fast {
+          let c = s.code_unit_at(i) - 32
+          let adj = if i + 1 < bn { l0.ascii_kern(c, s.code_unit_at(i + 1) - 32) } else { 0 }
+          let right = l0.ascii_right(adj)
+          gids[i] = l0.ascii_gid[c]
+          xs[i] = x + offset.to_double() * k
+          x += ((l0.ascii_adv[c] + offset + adj - right).to_double() + tr) * k
+          offset = right
+        } else {
+          gids[i] = buf[i].gid
+          xs[i] = x + buf[i].x_offset.to_double() * k
+          x += (buf[i].x_advance.to_double() + tr) * k
+        }
       }
       let out : Array[(Int, Array[Int], Array[Double])] = [(id, gids, xs)]
       if by_word.length() >= 200000 {
@@ -2735,7 +2670,7 @@ pub fn Fonts::glyph_ops_miss(
       by_word.set(s, out)
       return out
     }
-    if !all_primary_ascii && l0.no_ot_layout && feats_of(id) == 0 {
+    if run is AsciiRun::NonAscii && l0.no_ot_layout && feats_of(id) == 0 {
       shaped_cps_buf.clear()
       let mut all_simple = true
       let mut bi2 = 0
