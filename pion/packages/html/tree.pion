@@ -3104,12 +3104,77 @@ fn new_builder(
   }
 }
 
-pub fn parse_with_scripting(s : String, scripting : Bool) -> Node {
+fn parse_with_scripting_full(s : String, scripting : Bool) -> Node {
   let doc = Node::new(Document)
   let b = new_builder(s, doc, scripting, None)
   b.run()
   bump_tree_changes()
   doc
+}
+
+fn skip_document_space(s : String, start : Int) -> Int {
+  let mut i = start
+  while i < s.length() && tok_space(s.code_unit_at(i)) { i += 1 }
+  i
+}
+
+// Initial and BeforeHtml discard whitespace. Only a plain HTML doctype and
+// tokens that imply an empty head and an implicit body are safe here.
+fn try_parse_document_fast(
+  s : String,
+  cache~ : Option[FragmentCache] = None,
+) -> Option[Node] {
+  let n = s.length()
+  let mut start = skip_document_space(s, 0)
+  let has_doctype = n - start >= 2 && s.code_unit_at(start) == 60 && s.code_unit_at(start + 1) == 33
+  if has_doctype {
+    if n - start < 15 || !fast_frag_tag_eq(s, start, start + 9, "<!doctype") || !tok_space(s.code_unit_at(start + 9)) {
+      return None
+    }
+    start = skip_document_space(s, start + 10)
+    if n - start < 5 || !fast_frag_tag_eq(s, start, start + 4, "html") {
+      return None
+    }
+    start = skip_document_space(s, start + 4)
+    if start == n || s.code_unit_at(start) != 62 { return None }
+    start = skip_document_space(s, start + 1)
+  }
+  let roots = if start == n {
+    EMPTY_CHILDREN
+  } else {
+    if s.code_unit_at(start) == 13 || s.code_unit_at(start) == 0 { return None }
+    let body_src = if start == 0 { s } else { s.slice(start, n) }
+    // Live node uids are positive. Documents share one cache context per page.
+    match try_parse_simple_roots(body_src, 0, cache) {
+      Some(children) => children
+      None => return None
+    }
+  }
+  let doc = Node::new(Document)
+  doc.set_quirks(!has_doctype)
+  if has_doctype { doc.append(Node::doctype("html")) }
+  let html = Node::element(Html, "html", EMPTY_ATTRS)
+  let body = Node::element(Html, "body", EMPTY_ATTRS)
+  for root in roots { body.append_parsed(root) }
+  html.append_parsed(Node::element(Html, "head", EMPTY_ATTRS))
+  html.append_parsed(body)
+  doc.append(html)
+  bump_tree_changes()
+  Some(doc)
+}
+
+pub fn parse_with_scripting(s : String, scripting : Bool) -> Node {
+  match try_parse_document_fast(s) {
+    Some(doc) => doc
+    None => parse_with_scripting_full(s, scripting)
+  }
+}
+
+pub fn parse_with_cache(s : String, cache : FragmentCache) -> Node {
+  match try_parse_document_fast(s, cache=Some(cache)) {
+    Some(doc) => doc
+    None => parse_with_scripting_full(s, true)
+  }
 }
 
 pub fn parse(s : String) -> Node {
@@ -3290,7 +3355,7 @@ struct ParsedBody {
   children : Array[ParsedNode]
 }
 
-// One fragment per page, populated only after a second large write to
+// One snapshot per cache, populated only after a second large write to
 // the same context. Match disjoint spans (at most 64 KiB in total).
 pub struct FragmentCache {
   mut context_uid : Int
@@ -3360,11 +3425,19 @@ pub fn try_parse_fragment_fast(
   if !fast_frag_ctx_ok(context) {
     return None
   }
+  try_parse_simple_roots(s, context.uid, cache)
+}
+
+fn try_parse_simple_roots(
+  s : String,
+  context_uid : Int,
+  cache : Option[FragmentCache],
+) -> Option[Array[Node]] {
   let roots : Array[Node] = []
   let use_cache = if s.length() >= 1024 && s.length() <= 65536 && cache is Some(c) {
-    if c.context_uid != context.uid {
+    if c.context_uid != context_uid {
       c.clear()
-      c.context_uid = context.uid
+      c.context_uid = context_uid
       None
     } else if c.skip > 0 {
       c.skip -= 1
@@ -3414,10 +3487,12 @@ fn parse_simple_fragment(
         i = i + 1
       }
       let all_ws = i >= n || s.code_unit_at(i) == 60
+      let mut non_ascii = false
       if !all_ws {
         while i < n {
           let c = s.code_unit_at(i)
           if c > 60 {
+            if c >= 128 { non_ascii = true }
             i = i + 1
             continue
           }
@@ -3431,6 +3506,9 @@ fn parse_simple_fragment(
         }
       }
       let txt = if all_ws { intern_html_ws(s, start, i) } else { s.slice(start, i) }
+      // Only text and attribute values may contain non-ASCII bytes. Let the
+      // tokenizer replace malformed input before it can reach a snapshot.
+      if non_ascii && !is_valid_utf8_no_cr(txt) { return None }
       let tn = Node::text(txt)
       let slen = stack.length()
       if slen == 0 {
@@ -3594,9 +3672,16 @@ fn parse_simple_fragment(
           return None
         }
         if slen > 0 && (tcls == 3 || tcls == 4) {
-          let ptag = stack[slen - 1].tag
-          if (tcls == 3 && ptag == "li") || (tcls == 4 && (ptag == "dt" || ptag == "dd")) {
-            return None
+          // InBody can close an earlier item across a div or inline element.
+          // A special element such as a nested ul or dl stops the search.
+          let mut j = slen - 1
+          while j >= 0 {
+            let ancestor = stack[j]
+            if (tcls == 3 && is_html(ancestor, "li")) || (tcls == 4 && html_in(ancestor, TAGS_DD_DT)) {
+              return None
+            }
+            if special(ancestor) && !html_in(ancestor, TAGS_ADDR_DIV_P) { break }
+            j -= 1
           }
         }
         if cached && slen == 0 && !is_void {
@@ -3710,6 +3795,7 @@ fn parse_simple_fragment(
           }
           let mut aval = ""
           if i < n && s.code_unit_at(i) == 61 {
+            let mut non_ascii = false
             i = i + 1
             while i < n {
               let wc = s.code_unit_at(i)
@@ -3732,6 +3818,7 @@ fn parse_simple_fragment(
               while i < n {
                 let vc = s.code_unit_at(i)
                 if vc > 39 {
+                  if vc >= 128 { non_ascii = true }
                   i = i + 1
                   continue
                 }
@@ -3759,6 +3846,7 @@ fn parse_simple_fragment(
                 if vc == 34 || vc == 39 || vc == 61 || vc == 60 || vc == 96 || vc == 38 || vc == 13 || vc == 0 {
                   return None
                 }
+                if vc >= 128 { non_ascii = true }
                 i = i + 1
               }
               if i == vstart {
@@ -3766,6 +3854,7 @@ fn parse_simple_fragment(
               }
               aval = intern_html_attr_val(s, vstart, i)
             }
+            if non_ascii && !is_valid_utf8_no_cr(aval) { return None }
           }
           let a = Attr::{ prefix: "", name: aname, value: aval, ns: "" }
           if alen == 0 {
