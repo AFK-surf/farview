@@ -1242,27 +1242,27 @@
     append(...n) { this.appendChild(nodesOf(n)); },
     prepend(...n) { this.insertBefore(nodesOf(n), this.firstChild); },
     replaceChildren(...n) {
-      const _docAct = ((this.nodeType === 9 ? this : this.ownerDocument) || document)._active;
-      const _conn = this.isConnected;
-      if (!_docAct && !observers.length && !liveRanges.size && !ceDefs.size && this.nodeType === 1 && this.localName !== "template" && this.localName !== "style" && (!_conn || (this._noKids || !fvi(110, this._id, 3))) && (!global.__leavingNone || global.__leavingNone())) {
-        let fast = true;
+      const doc = (this.nodeType === 9 ? this : this.ownerDocument) || document, connected = this.isConnected;
+      if (!observers.length && !liveRanges.size && !ceDefs.size && this.nodeType === 1 && this.localName !== "template" && this.localName !== "style" && (!connected || (this._noKids || !fvi(110, this._id, 3))) && (!global.__leavingNone || global.__leavingNone())) {
+        let fast = true, idsStr = "";
         const seen = n.length > 1 ? new Set() : null;
         for (let i = 0; i < n.length; i++) {
           const x = n[i];
           if (x instanceof Node) {
-            if (x.nodeType === 11 || x.nodeType === 9 || x.nodeType === 10 || x === this || (x.ownerDocument === this.ownerDocument && x.contains(this))) { fast = false; break; }
-            if (x.nodeType === 1 && (x.localName === "style" || x.localName === "link" || x.localName === "script" || x.localName === "iframe" || x._sr || (_conn && !x._noKids && calli(110, x._id, 2)))) { fast = false; break; }
+            if (x.nodeType === 11 || x.nodeType === 9 || x.nodeType === 10 || x === this) { fast = false; break; }
+            if (!x._noKids && ((_srCount > 0 && evShadowAncestor(x, this)) || fvi(112, x._id, this._id))) { fast = false; break; }
+            const xDoc = x.ownerDocument, xAct = xDoc && xDoc._active;
+            if (xAct && (x === xAct || evShadowAncestor(x, xAct))) { fast = false; break; }
+            if (x.nodeType === 1 && (x.localName === "style" || x.localName === "link" || x.localName === "script" || x.localName === "iframe" || x._sr || (connected && !x._noKids && calli(110, x._id, 2)))) { fast = false; break; }
             if (seen) { if (seen.has(x)) { fast = false; break; } seen.add(x); }
           }
         }
         if (fast) {
-          let idsStr = "";
           for (let i = 0; i < n.length; i++) {
-            const x = n[i];
-            const id = x instanceof Node ? x._id : document.createTextNode(String(x))._id;
+            const x = n[i], id = x instanceof Node ? x._id : document.createTextNode(String(x))._id;
             idsStr = i === 0 ? String(id) : idsStr + "," + id;
           }
-          clearFocusIfRemoving(this, true);
+          if (doc._active) clearFocusIfRemoving(this, true);
           if (n.length > 0) this._noKids = false;
           call(125, this._id, 0, idsStr);
           if (hasOtherDocs) for (const x of n) if (x instanceof Node) detachedDocs.delete(x);
