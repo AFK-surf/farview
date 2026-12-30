@@ -77,8 +77,12 @@ def run_one(item, exe, base, local):
     return (p, c, 0, 0), "err"
 
 def compare_results(base_path, base_rows, head_rows, allow_regressions):
-    base_map, head_map = {r[0]: r for r in base_rows}, {r[0]: r for r in head_rows}
+    base_map, head_map = {r[0]: r for r in base_rows or []}, {r[0]: r for r in head_rows or []}
     common = sorted(base_map.keys() & head_map.keys())
+    if not common:
+        print(f"error: no common WPT files vs {base_path} (base {len(base_map)}, head {len(head_map)})",
+              file=sys.stderr)
+        return 1
     imp, reg, net = [], [], 0
     for p in common:
         b, h = min(base_map[p][2], base_map[p][1][0]), min(head_map[p][2], head_map[p][1][0])
@@ -113,6 +117,9 @@ def main(argv=None):
     todo = sorted(((p, v["c"]) for p, v in summary.items()
                    if any(p.startswith(pfx) for pfx in prefixes) and v["c"][1] > 1), key=lambda x: x[0])
     print("tests", len(todo), flush=True)
+    if not todo:
+        print("error: no WPT tests match the requested directories", file=sys.stderr)
+        return 1
     if local:
         try:
             wait_ready(base, timeout=float(os.environ.get("FV_WPT_READY_TIMEOUT", "15")))
@@ -136,7 +143,7 @@ def main(argv=None):
         nn, er, zr = (sum(1 for _, k in rows if k == tag) for tag in ("none", "err", "zero"))
         print(f"{d}: ours {a} chrome {b} = {a * 100 / max(b, 1):.1f}%  files {len(rows)}  "
               f"full_pass={fp}/{len(rows)} ({fp * 100 / max(len(rows), 1):.1f}%) none={nn} err={er} zero={zr}")
-    return compare_results(args.compare, base_rows, res, args.allow_regressions) if base_rows is not None else 0
+    return compare_results(args.compare, base_rows, res, args.allow_regressions) if args.compare else 0
 
 
 if __name__ == "__main__":
