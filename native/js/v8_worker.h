@@ -28,9 +28,10 @@ void* fv_v8_ensure_platform(void);
 int32_t fv_v8_pump_message_loop(void* platform, void* isolate);
 
 // Spawn a dedicated OS thread with an independent v8::Isolate and DedicatedWorkerGlobalScope.
+// extension_bootstrap is set only for an engine-generated extension initializer.
 // Returns worker id in [1, FV_MAX_WORKERS] on success, or <= 0 on failure.
 int32_t fv_worker_spawn(const char* script_utf8, int32_t script_len,
-                        const char* url_utf8, int32_t url_len);
+                        const char* url_utf8, int32_t url_len, int32_t extension_bootstrap);
 
 // Post a UTF-8 message from C/Pion into worker `id`'s inbound queue.
 // Returns 1 on success, 0 on failure.

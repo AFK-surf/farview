@@ -215,12 +215,157 @@ fn script_headers(headers : String) -> String {
   lines.join("\n")
 }
 
-///| Run after extension URL/header rewrites. Bit 2 omits credentials,
-///| bit 7 explicitly includes them across origins. The default is same-origin.
-///| A trusted DNR or CDP Cookie replaces the jar selection for this hop.
-fn script_cookies(flags : Int, method : String, target : String, headers : String) -> (String, Bool) {
-  let with_creds = (flags & 4) == 0 && ((flags & 128) != 0 ||
-    security::Origin::parse(cur_url()).is_same_origin(security::Origin::parse(target)))
+///| A script request keeps its initiator for the entire hop, including callbacks
+///| delivered while another frame or isolated world is current.
+struct ScriptRequest {
+  ctx : Int
+  world : String
+  extension : String
+  space : String
+  source : String
+  origin : security::Origin
+  method : String
+  target : String
+  flags : Int
+  with_creds : Bool
+  cookie_override : Bool
+  // Only the host can attach a script element and its redirect count.
+  classic : Option[(Int, Int)]
+}
+
+///| The HTTP origin parser treats the host's extension scheme as opaque.
+///| Use the same serialization for the wire header and the response check.
+fn script_origin(source : String, origin : security::Origin) -> String {
+  if source.starts_with("chrome-extension://") { origin_of(source) } else { origin.serialize() }
+}
+
+fn script_initiator(ctx : Int, flags : Int, method : String, target : String) -> ScriptRequest {
+  let source = cur_url()
+  let origin = security::Origin::parse(source)
+  // Bit 2 omits credentials, bit 7 includes them across origins.
+  let with_creds = (flags & 4) == 0 && ((flags & 128) != 0 || origin.is_same_origin(security::Origin::parse(target)))
+  ScriptRequest::{
+    ctx,
+    world: cur_world_key.v,
+    extension: cur_world_ext_id(),
+    space: sec_space_partition(),
+    source,
+    origin,
+    method,
+    target,
+    flags,
+    with_creds,
+    cookie_override: false,
+    classic: None,
+  }
+}
+
+///| Both modes require exactly one origin. Only credentialed requests
+///| require a single credentials field, with a case-sensitive value.
+fn cors_fields_match(headers : String, origin : String, with_creds : Bool) -> Bool {
+  let mut allowed = false
+  let mut credentials = false
+  for line in headers.split("\n") {
+    if str_find(line, ":") is Some(i) {
+      let name = strs::to_ascii_lower(line.slice(0, i))
+      if name == "access-control-allow-origin" {
+        let value = strs::trim_chars(line.slice(i + 1, line.length()), " \t\r")
+        if allowed || value.contains(",") || (value != origin && (with_creds || value != "*")) {
+          return false
+        }
+        allowed = true
+      } else if with_creds && name == "access-control-allow-credentials" {
+        if credentials || strs::trim_chars(line.slice(i + 1, line.length()), " \t\r") != "true" {
+          return false
+        }
+        credentials = true
+      }
+    }
+  }
+  allowed && (!with_creds || credentials)
+}
+
+fn credentialed_cors(headers : String, origin : String) -> Bool {
+  cors_fields_match(headers, origin, true)
+}
+
+fn uncredentialed_cors(headers : String, origin : String) -> Bool {
+  cors_fields_match(headers, origin, false)
+}
+
+fn script_privileged(req : ScriptRequest, target : String) -> Bool {
+  req.extension != "" && extension_has_host_permission(req.extension, target)
+}
+
+///| A cache entry contains no response headers. Neither its lookup URL nor
+///| its final URL may require a response origin check.
+fn script_cache_allowed(req : ScriptRequest, target : String) -> Bool {
+  ((req.flags & 1024) == 0 && req.origin.is_same_origin(security::Origin::parse(target))) ||
+  script_privileged(req, target)
+}
+
+enum ScriptReply {
+  Blocked
+  Opaque(String)
+  Readable(String)
+}
+
+///| Return only the Location field required by the prelude's single-hop
+///| redirect handler. Its header parser skips the first (status) line.
+fn opaque_redirect_headers(status : Int, headers : String) -> String {
+  if !script_redirect(status) {
+    return ""
+  }
+  let kept = [""]
+  for line in headers.split("\n") {
+    if str_find(line, ":") is Some(i) && strs::to_ascii_lower(line.slice(0, i)) == "location" {
+      kept.push(line)
+    }
+  }
+  kept.join("\n")
+}
+
+fn script_redirect(status : Int) -> Bool {
+  status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+///| Shared by synchronous, buffered, and streaming responses. The host
+///| commits cookies per hop before deciding what script may receive.
+fn script_reply(req : ScriptRequest, status : Int, url : String, headers : String) -> ScriptReply {
+  // The retired script-source flag is invalid on all response channels.
+  if req.space != sec_space_partition() || status <= 0 || (req.flags & 512) != 0 {
+    return ScriptReply::Blocked
+  }
+  let target = if url == "" { req.target } else { url }
+  let changes = if req.with_creds { sec_response_cookies(req.source, target, headers) } else { "" }
+  if !fc_is_http_url(target) {
+    return ScriptReply::Readable(changes)
+  }
+  let privileged = script_privileged(req, target)
+  let target_origin = security::Origin::parse(target)
+  if !privileged && !sec_check_corp_origins(req.origin, target_origin, headers, (req.flags & 8) != 0) {
+    return ScriptReply::Blocked
+  }
+  // 1024 carries a prior foreign hop across a redirect back to the initiator.
+  let cross = (req.flags & 1024) != 0 || !req.origin.is_same_origin(target_origin)
+  if cross && !privileged {
+    if (req.flags & 8) == 0 {
+      return ScriptReply::Opaque(opaque_redirect_headers(status, headers))
+    }
+    let origin = script_origin(req.source, req.origin)
+    let allowed = if req.with_creds || req.cookie_override {
+      credentialed_cors(headers, origin)
+    } else {
+      uncredentialed_cors(headers, origin)
+    }
+    if !allowed { return ScriptReply::Blocked }
+  }
+  ScriptReply::Readable(changes)
+}
+
+///| Run after extension URL/header rewrites. A trusted DNR or CDP Cookie
+///| replaces the jar selection for this hop.
+fn script_cookies(req : ScriptRequest, headers : String) -> (String, ScriptRequest) {
   let lines : Array[String] = []
   let mut override = false
   for line in headers.split("\n") {
@@ -240,13 +385,13 @@ fn script_cookies(flags : Int, method : String, target : String, headers : Strin
       lines.push(name + ": " + value)
     }
   }
-  if with_creds && !override {
-    let value = sec_cookie_header_for_request(target, false, method)
+  if req.with_creds && !override {
+    let value = sec_cookie_header_for_request(req.target, false, req.method)
     if value != "" {
       lines.push("Cookie: " + value)
     }
   }
-  (lines.join("\n"), with_creds)
+  (lines.join("\n"), ScriptRequest::{ ..req, cookie_override: override })
 }
 
 ///| Computes the outgoing `Referer` header value using the active document's `Referrer-Policy`.
@@ -265,8 +410,15 @@ pub fn sec_check_corp(
   if doc_url == "" || !res_url.starts_with("http://") && !res_url.starts_with("https://") {
     return true
   }
-  let doc_origin = security::Origin::parse(doc_url)
-  let res_origin = security::Origin::parse(res_url)
+  sec_check_corp_origins(security::Origin::parse(doc_url), security::Origin::parse(res_url), res_headers, is_cors_req)
+}
+
+fn sec_check_corp_origins(
+  doc_origin : security::Origin,
+  res_origin : security::Origin,
+  res_headers : String,
+  is_cors_req : Bool,
+) -> Bool {
   if doc_origin.is_opaque || res_origin.is_opaque {
     return true
   }

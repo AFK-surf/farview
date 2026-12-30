@@ -263,7 +263,7 @@ void pion_js_set_script_ms(int32_t ms) {
 
 // Multi-threaded V8 Isolate Web Worker bridge (native/js/v8_worker.cc)
 int32_t fv_worker_spawn(const char *script_utf8, int32_t script_len,
-                        const char *url_utf8, int32_t url_len);
+                        const char *url_utf8, int32_t url_len, int32_t extension_bootstrap);
 int32_t fv_worker_post(int32_t id, const char *data_utf8, int32_t data_len);
 int32_t fv_worker_poll(int32_t id, char **out_utf8, int32_t *out_len);
 void fv_worker_free(void *p);
@@ -276,8 +276,8 @@ uint64_t fv_worker_main_thread_id(void);
 static thread_local std::string g_last_worker_msg;
 
 int32_t pion_worker_spawn(const char *script_utf8, int32_t script_len,
-                          const char *url_utf8, int32_t url_len) {
-  return fv_worker_spawn(script_utf8, script_len, url_utf8, url_len);
+                          const char *url_utf8, int32_t url_len, int32_t extension_bootstrap) {
+  return fv_worker_spawn(script_utf8, script_len, url_utf8, url_len, extension_bootstrap);
 }
 
 int32_t pion_worker_post(int32_t id, const char *data_utf8, int32_t data_len) {

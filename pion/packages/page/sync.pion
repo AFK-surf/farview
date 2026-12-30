@@ -1052,18 +1052,24 @@ pub fn pdf_download_op() -> String {
 // Streaming HTTP & SSE (`src/page/streams.mbt`, op 119)
 // ---------------------------------------------------------------------------
 
-/// Requesting context, credentials and initiating Space for each stream.
-let live_streams : intmap::IntMap[(Int, Bool, String)] = intmap::IntMap::new()
+/// Request initiator and whether the response head authorized body delivery.
+let live_streams : intmap::IntMap[(ScriptRequest, Bool)] = intmap::IntMap::new()
 let stream_bg : intmap::IntMap[Bool] = intmap::IntMap::new()
 
 let fcache_stream_seq : Ref[Int] = Ref::{ v: 900000 }
-let fcache_streams : Array[(Int, Int, Bytes, String, String)] = []
+let fcache_streams : Array[(Int, Bytes, String, String)] = []
+
+fn cancel_script_stream(id : Int) -> Unit {
+  if live_streams.contains(id) {
+    live_streams.delete(id)
+    stream_bg.delete(id)
+    fetch::stream_abort(id)
+  }
+}
 
 pub fn stream_op(a : Int, b : Int, s : String, t : String) -> String {
   if b == 1 {
-    live_streams.delete(a)
-    stream_bg.delete(a)
-    fetch::stream_abort(a)
+    cancel_script_stream(a)
     return ""
   }
   let (method, req_u, req_headers, out) = script_request(a, s, t)
@@ -1095,8 +1101,8 @@ pub fn stream_op(a : Int, b : Int, s : String, t : String) -> String {
                 let hdrs = "HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\n" + cors_hdr + "\r\n"
                 fcache_stream_seq.v = fcache_stream_seq.v + 1
                 let id = fcache_stream_seq.v
-                live_streams.set(id, (sctx, false, sec_space_partition()))
-                fcache_streams.push((id, sctx, body, u, hdrs))
+                live_streams.set(id, (script_initiator(sctx, a, method, u), false))
+                fcache_streams.push((id, body, u, hdrs))
                 return id.to_string()
               }
               None => return "0"
@@ -1115,86 +1121,97 @@ pub fn stream_op(a : Int, b : Int, s : String, t : String) -> String {
       extensions::DnrDecision::Allowed => ()
     }
   }
-  if method == "GET" && !dnr_modified_headers {
-    match fcache.cache.get(u) {
-      Some((body, final_u)) => {
-        fcache_stream_seq.v = fcache_stream_seq.v + 1
-        let id = fcache_stream_seq.v
-        live_streams.set(id, (sctx, false, sec_space_partition()))
-        fcache_streams.push((id, sctx, body, final_u, "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\n\r\n"))
-        return id.to_string()
-      }
-      None => ()
+  let initiator = script_initiator(sctx, a, method, u)
+  if method == "GET" && !dnr_modified_headers && fcache.cache.get(u) is Some((body, final_u)) {
+    if script_cache_allowed(initiator, u) && (u == final_u || script_cache_allowed(initiator, final_u)) {
+      fcache_stream_seq.v = fcache_stream_seq.v + 1
+      let id = fcache_stream_seq.v
+      live_streams.set(id, (initiator, false))
+      fcache_streams.push((id, body, final_u, "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\n\r\n"))
+      return id.to_string()
     }
   }
-  let (wire_headers, with_creds) = script_cookies(a, method, u, headers)
-  let id = fetch::stream_start(method, u, wire_headers, out, with_creds, (a & 32) != 0, no_redirect=(a & 64) != 0, single_hop=true)
-  live_streams.set(id, (sctx, with_creds, sec_space_partition()))
+  let (wire_headers, req) = script_cookies(initiator, headers)
+  let id = fetch::stream_start(method, u, wire_headers, out, req.with_creds, (a & 32) != 0, no_redirect=(a & 64) != 0, single_hop=true)
+  if id <= 0 { return "0" }
+  live_streams.set(id, (req, false))
   if (a & 48) != 0 {
     stream_bg.set(id, true)
   }
   id.to_string()
 }
 
+///| Cached responses and network streams use the same head-before-body checks.
+///| On refusal, forget the stream before notifying JS: the callback can cancel
+///| synchronously and the current poll may already contain queued chunks.
+fn deliver_stream_event(ev : fetch::StreamEvent) -> Unit {
+  match ev {
+    fetch::StreamEvent::Head(id, status, headers, u) => {
+      guard intmap::get(live_streams, id) is Some((req, false)) else { return }
+      if !is_live_ctx(req.ctx) {
+        cancel_script_stream(id)
+        return
+      }
+      match script_reply(req, status, u, headers) {
+        ScriptReply::Blocked => {
+          cancel_script_stream(id)
+          deliver_script_reply(req, "\{hk()}.__streamHead(\{id}, 0, '', '')")
+        }
+        ScriptReply::Opaque(redirect) => {
+          cancel_script_stream(id)
+          deliver_script_reply(
+            req,
+            "\{hk()}.__streamHead(\{id}, \{status}, " + fvjson::quote(redirect) + ", " + fvjson::quote(u) + ")",
+          )
+          deliver_script_reply(req, "\{hk()}.__streamEnd(\{id}, true, '')")
+        }
+        ScriptReply::Readable(changes) => {
+          live_streams.set(id, (req, true))
+          deliver_script_reply(
+            req,
+            "\{hk()}.__streamHead(\{id}, \{status}, " + fvjson::quote(hist_headers_kept(headers)) +
+            ", " + fvjson::quote(u) + ", " + fvjson::quote(changes) + ")",
+          )
+        }
+      }
+    }
+    fetch::StreamEvent::Chunk(id, data) => {
+      guard intmap::get(live_streams, id) is Some((req, true)) else { return }
+      if req.space == sec_space_partition() && is_live_ctx(req.ctx) {
+        deliver_script_reply(req, "\{hk()}.__streamChunk(\{id}, " + fvjson::quote(bytes_latin1(data)) + ")")
+      }
+    }
+    fetch::StreamEvent::Done(id, ok, err) => {
+      guard intmap::get(live_streams, id) is Some((req, readable)) else { return }
+      live_streams.delete(id)
+      stream_bg.delete(id)
+      if is_live_ctx(req.ctx) {
+        let success = ok && readable && req.space == sec_space_partition()
+        deliver_script_reply(
+          req,
+          "\{hk()}.__streamEnd(\{id}, " + (if success { "true" } else { "false" }) + ", " + fvjson::quote(err) + ")",
+        )
+      }
+    }
+  }
+}
+
 pub fn deliver_streams(wait_ms : Int) -> Unit {
   while fcache_streams.length() > 0 {
-    let (id, ctx, body, final_u, hdrs) = arr_remove_at(fcache_streams, 0)
-    if live_streams.contains(id) && (ctx == 0 || browsing.contains(ctx)) {
-      live_streams.delete(id)
-      in_context(ctx, fn() {
-        run("\{hk()}.__streamHead(\{id}, 200, " + fvjson::quote(hdrs) + ", " + fvjson::quote(final_u) + ")")
-        if body.length() > 0 {
-          run("\{hk()}.__streamChunk(\{id}, " + fvjson::quote(bytes_latin1(body)) + ")")
-        }
-        run("\{hk()}.__streamEnd(\{id}, true, '')")
-      })
+    let (id, body, final_u, hdrs) = arr_remove_at(fcache_streams, 0)
+    deliver_stream_event(fetch::StreamEvent::Head(id, 200, hdrs, final_u))
+    if body.length() > 0 {
+      deliver_stream_event(fetch::StreamEvent::Chunk(id, body))
     }
+    deliver_stream_event(fetch::StreamEvent::Done(id, true, ""))
   }
   if live_streams.len() == 0 && fetch::stream_active() == 0 {
     return
   }
   // (the host's own side fetches alone never make the page wait on the network)
   for ev in fetch::stream_poll(if live_streams.len() > 0 { wait_ms } else { 0 }) {
-    if side_fetch_event(ev) {
-      continue
-    }
-    match ev {
-      fetch::StreamEvent::Head(id, status, headers, u) =>
-      match intmap::get(live_streams, id) {
-        Some((ctx, with_creds, space)) if ctx == 0 || browsing.contains(ctx) =>
-        in_context(ctx, fn() {
-          if space != sec_space_partition() {
-            run("\{hk()}.__streamHead(\{id}, 0, '', '')")
-            return
-          }
-          let changes = if with_creds && status > 0 { sec_response_cookies(cur_url(), u, headers) } else { "" }
-          run(
-            "\{hk()}.__streamHead(\{id}, \{status}, " + fvjson::quote(hist_headers_kept(headers)) +
-            ", " + fvjson::quote(u) + ", " + fvjson::quote(changes) + ")",
-          )
-        })
-        _ => ()
-      }
-      fetch::StreamEvent::Chunk(id, data) =>
-      match intmap::get(live_streams, id) {
-        Some((ctx, _, space)) if space == sec_space_partition() && (ctx == 0 || browsing.contains(ctx)) =>
-        in_context(ctx, fn() {
-          run("\{hk()}.__streamChunk(\{id}, " + fvjson::quote(bytes_latin1(data)) + ")")
-        })
-        _ => ()
-      }
-      fetch::StreamEvent::Done(id, ok, err) => {
-        let ctx_opt = intmap::get(live_streams, id)
-        live_streams.delete(id)
-        stream_bg.delete(id)
-        match ctx_opt {
-          Some((ctx, _, space)) if ctx == 0 || browsing.contains(ctx) =>
-          in_context(ctx, fn() {
-            run("\{hk()}.__streamEnd(\{id}, " + (if ok && space == sec_space_partition() { "true" } else { "false" }) + ", " + fvjson::quote(err) + ")")
-          })
-          _ => ()
-        }
-      }
+    if !side_fetch_event(ev) {
+      deliver_stream_event(ev)
     }
   }
 }
@@ -1209,6 +1226,7 @@ fn has_live_streams() -> Bool {
 
 pub fn clear_streams() -> Unit {
   live_streams.clear()
+  fcache_streams.clear()
   stream_bg.clear()
   fetch::stream_clear()
   side_fetches_reset()
@@ -1499,29 +1517,16 @@ pub fn query_permission(origin : String, name : String) -> String {
   }
 }
 
-///| Op 129: Site permission state machine (backed by `browser_ctx::PermissionStore`)
-///|   a == 0: query permission `s` for origin `t` (or current `st.url` if `t == ""`) -> "granted"|"denied"|"prompt"
-///|   a == 1: set permission `s` (name, or "origin\tname") to `t` ("granted"|"denied"|"prompt")
-///|   a == 2: Notification.permission for origin `t` (or current `st.url`) -> "granted"|"denied"|"default"
-///|   a == 3: consume permission `s` for origin `t` (consumes `grant_once` one-time grants) -> "granted"|"denied"|"prompt"
-pub fn perm_op(a : Int, s : String, t : String) -> String {
+///| Op 129 reads or consumes permissions of the active document. Only the host
+///| can change a setting through set_permission or set_site_permission.
+pub fn perm_op(a : Int, s : String, _t : String) -> String {
+  let origin = perm_origin_of_url(cur_url())
   if a == 0 {
-    let origin = if t != "" { t } else { perm_origin_of_url(st.url) }
     query_permission(origin, s)
-  } else if a == 1 {
-    let tab = s.index_of("\t")
-    let (origin, name) = if tab >= 0 {
-      (s.slice(0, tab), s.slice(tab + 1, s.length()))
-    } else {
-      (perm_origin_of_url(st.url), s)
-    }
-    if set_permission(origin, name, t) { t } else { "" }
   } else if a == 2 {
-    let origin = if t != "" { t } else { perm_origin_of_url(st.url) }
     let res = query_permission(origin, "notifications")
     if res == "prompt" { "default" } else { res }
   } else if a == 3 {
-    let origin = if t != "" { t } else { perm_origin_of_url(st.url) }
     match perm_kind_from_name(s) {
       Some(kind) => consume_site_permission(current_perm_space_id(), origin, kind)
       None => current_perm_store().query(origin, s)

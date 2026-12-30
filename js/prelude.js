@@ -1,12 +1,21 @@
 // The DOM and window, in JS, over the engine's one host function. Nodes are integer handles on the other side.
 (function (global) {
-  // (the host's: a page's script that could call it would run on past its time)
-  const fvTask = global.__fvTask; delete global.__fvTask;
-  const fvPump = global.__fvPump; delete global.__fvPump;
-  const fvZlib = global.__fvZlib; delete global.__fvZlib;
-  const fvWorld = global.__fvWorld; delete global.__fvWorld;
-  const fvMonotonicNowMs = typeof global.__fvMonotonicNowMs === "function" ? global.__fvMonotonicNowMs : null;
-  delete global.__fvMonotonicNowMs;
+  // Capture V8's per-context bindings before installing any page APIs. The same
+  // prelude also runs in isolated worlds, whose native template is smaller.
+  const {
+    __fv, __fvi: fvi, __fvVer: fvVer, __fvIntBuf: _rawIntBuf,
+    __fvTask: fvTask, __fvPump: fvPump, __fvZlib: fvZlib, __fvWorld: fvWorld,
+    __fvMonotonicNowMs: fvMonotonicNowMs, __fvModule, __fvModulesReset, __fvImportMap,
+    __fvScript, __fvDrain, __fvHand, __fvTake, __fvWithCaller, __fvMakeHTMLAll,
+    __fvDigest, __fvCrypto, __fvGLBatch, __fvGLUpload, __fvGlobalOf, __fvHeap,
+    __fvWorkerSpawn, __fvWorkerPost, __fvWorkerPoll, __fvWorkerTerminate,
+    __fvWorkerActiveCount, __fvWorkerMainTid, __fvWorkerThreadId,
+    __fvWorkerExecClassic, __fvWorkerExecModule,
+  } = global;
+  for (const k of Object.getOwnPropertyNames(global)) {
+    if (k.startsWith("__fv") && (!delete global[k] || k in global)) throw new Error("Cannot remove native binding " + k);
+  }
+  let newTabs = false, downloads = [];
   const _gDesc = { value: null, writable: true, configurable: true, enumerable: false };
   const _tDesc = { value: null, configurable: true };
   const defGlobal = (k, C) => {
@@ -39,11 +48,11 @@
   let _svgReady = false, _ensureSvg = null;
   let _mediaReady = false, _ensureMedia = null;
   let _rareHtmlReady = false, _ensureRareHtml = null;
-  const OP = { FRAMEDOC: 71, HIT: 70, CHECKED: 69, SWEEP: 65, RELEASE: 66, ROOTOF: 67, WITHIN: 68, SIBLING: 100, INTERSECT: 101, PATH: 126, RAF_ACTIVE: 139, NEWDOC: 31, SHEET: 32, ROOT: 1, CREATE: 2, TEXT: 3, COMMENT: 4, PARENT: 5, KIDS: 6, KIND: 7, TAG: 8, INSERT: 9, DETACH: 10, GETA: 11, SETA: 12, DELA: 13, NAMES: 14, DATA: 15, SETDATA: 16, QSA: 17, MATCH: 18, HTML: 19, SETHTML: 20, CSS: 21, RECT: 22, LOG: 23, GET: 24, NS: 25, DOCFRAG: 26, OUTER: 27, TITLE: 28, CLONE: 29, DOCTYPE: 30, VALUE: 33, SHADOW: 34, ADOPT: 35, MKDOCTYPE: 36, DTIDS: 37, ADOPTCSS: 38, GETSHADOW: 39, CHARSET: 40, LONGHANDS: 41, VERSION: 60, CSSOM: 61, NAMESVER: 102, NAMED: 103, RENDER: 104 };
+  const OP = { FRAMEDOC: 71, HIT: 70, CHECKED: 69, SWEEP: 65, RELEASE: 66, ROOTOF: 67, WITHIN: 68, SIBLING: 100, INTERSECT: 101, PATH: 126, RAF_ACTIVE: 139, CLASSIC_SCRIPT: 140, NEWDOC: 31, SHEET: 32, ROOT: 1, CREATE: 2, TEXT: 3, COMMENT: 4, PARENT: 5, KIDS: 6, KIND: 7, TAG: 8, INSERT: 9, DETACH: 10, GETA: 11, SETA: 12, DELA: 13, NAMES: 14, DATA: 15, SETDATA: 16, QSA: 17, MATCH: 18, HTML: 19, SETHTML: 20, CSS: 21, RECT: 22, LOG: 23, GET: 24, NS: 25, DOCFRAG: 26, OUTER: 27, TITLE: 28, CLONE: 29, DOCTYPE: 30, VALUE: 33, SHADOW: 34, ADOPT: 35, MKDOCTYPE: 36, DTIDS: 37, ADOPTCSS: 38, GETSHADOW: 39, CHARSET: 40, LONGHANDS: 41, VERSION: 60, CSSOM: 61, NAMESVER: 102, NAMED: 103, RENDER: 104 };
   // Captured primordials for security-sensitive networking/CORS paths so page scripts overriding
   // Map/Set/String/Array/RegExp/URL prototypes cannot bypass cross-origin checks or header filtering.
   const _callBind = fn => Function.prototype.call.bind(fn);
-  const _NativeMap = Map, netHost = global.__fv;
+  const _NativeMap = Map, netHost = __fv;
   const _mapHas = _callBind(Map.prototype.has);
   const _mapGet = _callBind(Map.prototype.get);
   const _mapSet = _callBind(Map.prototype.set);
@@ -53,6 +62,7 @@
   const _setHas = _callBind(Set.prototype.has);
   const _setAdd = _callBind(Set.prototype.add);
   const _toString = String;
+  const _jsonParse = JSON.parse;
   const _strIndexOf = _callBind(String.prototype.indexOf);
   const _strSlice = _callBind(String.prototype.slice);
   const _strTrim = _callBind(String.prototype.trim);
@@ -95,9 +105,6 @@
   })(), { status: "loaded", onloading: null, onloadingdone: null, onloadingerror: null });
   fontSet0.ready = Promise.resolve(fontSet0); return fontSet0; };
   // (the host's calls that answer a number: no strings made either way)
-  const fvi = global.__fvi; delete global.__fvi;
-  const fvVer = global.__fvVer; delete global.__fvVer;
-  const _rawIntBuf = global.__fvIntBuf; delete global.__fvIntBuf;
   const calli = (op, a, b) => fvi(op, a | 0, b | 0);
   const fvIntBuf = (_rawIntBuf && calli(133, 0, 0) > 0) ? _rawIntBuf : null;
   const domVersion = () => (fvVer && fvVer[0]) || calli(OP.VERSION, 0);
@@ -383,7 +390,29 @@
   const ceConnected = n => { for (const e of ceSubtree(n)) { if (!e.isConnected) continue; if (!e._upgraded) ceUpgrade(e); else if (!e[FV_CE_CONN]) { e[FV_CE_CONN] = true; if (e.connectedCallback) try { e.connectedCallback(); } catch (x) { report(x); } } } };
   // a script element put into the document runs once, as a browser's does: its text at once, its src when fetched
   // (after the code that inserted it, as an async script); the parser's ran as the page loaded (__setCurrent)
-  const startedScripts = new Set();
+  const startedScripts = new _NativeSet();
+  const loadingScripts = new _NativeMap();
+  let _currentScript = null;
+  function __setCurrent(id) {
+    "use strict";
+    if (!id) { _currentScript = null; return; }
+    _setAdd(startedScripts, id);
+    _currentScript = _mapGet(loadingScripts, id) || wrap(id);
+    _mapDelete(loadingScripts, id);
+  }
+  function __finishScript(ok) {
+    "use strict";
+    const s = _currentScript;
+    _currentScript = null;
+    if (s) s.dispatchEvent(new Event(ok ? "load" : "error"));
+  }
+  function __runModuleScript(id, url) {
+    "use strict";
+    __setCurrent(id);
+    let ok = false;
+    try { __fvModule(null, url); ok = true; } catch (_) {}
+    __finishScript(ok);
+  }
   // a <link> put into the document loads, as a browser's does: its load event after the code that inserted it (a
   // bundler's preloader waits on it before importing what needs the sheet); the sheet itself the layout reads
   const linksLoaded = new Set();
@@ -533,10 +562,10 @@
     linksInserted(kinds.links);
     if (kinds.styles && kinds.styles.length) stylesInserted(kinds.styles);
     for (const s of kinds.scripts) {
-      if (startedScripts.has(s._id)) continue;
+      if (_setHas(startedScripts, s._id)) continue;
       const ty = scriptKind(s);
       if (ty === "importmap") {
-        startedScripts.add(s._id);
+        _setAdd(startedScripts, s._id);
         const txt = s.textContent.trim();
         if (txt && typeof __fvImportMap === "function") try { __fvImportMap(txt); } catch (x) { report(x); }
         continue;
@@ -544,16 +573,27 @@
       if (ty !== "classic" && ty !== "module") continue;
       const src = s.getAttribute("src");
       if (!src && !s.textContent.trim()) continue;
-      startedScripts.add(s._id);
-      const exec = code => { const prev = global.__currentScript; global.__currentScript = s; try { if (global.__fvScript) global.__fvScript(code, s.getAttribute("src") || ""); else (0, eval)(code); } catch (x) { report(x && x.name === "SyntaxError" && s.getAttribute("src") ? { stack: String(x.stack || x) + "\n    in " + s.getAttribute("src") } : x); } finally { global.__currentScript = prev; } };
+      _setAdd(startedScripts, s._id);
+      const exec = code => { const prev = _currentScript; _currentScript = s; try { if (__fvScript) __fvScript(code, s.getAttribute("src") || ""); else (0, eval)(code); } catch (x) { report(x && x.name === "SyntaxError" && s.getAttribute("src") ? { stack: String(x.stack || x) + "\n    in " + s.getAttribute("src") } : x); } finally { _currentScript = prev; } };
       const mod = ty === "module";
       if (!src) { if (mod) { try { __fvModule(s.textContent, location.href + "#module-" + s._id); } catch (x) { report(x); } } else exec(s.textContent); continue; }
       if (mod) { setTimeout(() => { let ok = false; try { __fvModule(null, new URL(src, location.href).href); ok = true; } catch (x) { report(x); } s.dispatchEvent(new Event(ok ? "load" : "error")); }, 0); continue; }
       // its file asked for and the page going on meanwhile; run when it comes (a blob's at once, a task later)
-      let full; try { full = new URL(src, location.href).href; } catch (e) { setTimeout(() => s.dispatchEvent(new Event("error")), 0); continue; }
-      const ran = code => { let ok = false; try { if (code) { exec(code + "\n//# sourceURL=" + src); ok = true; } } catch (e) { report(e); } s.dispatchEvent(new Event(ok ? "load" : "error")); };
-      if (full.startsWith("blob:") || !/^https?:/.test(full)) setTimeout(() => { let code = ""; try { code = full.startsWith("blob:") ? __blobText(full) : call(OP.GET, 0, 0, full); } catch (e) { report(e); } ran(code); }, 0);
-      else sendRequest(128, "GET", full, [], "", { __proto__: null, mode: "no-cors", done: p => ran(p && p.status >= 200 && p.status < 300 ? p.body : "") });
+      const resource = _parseUrl(src, _pageHref);
+      if (!resource) { setTimeout(() => s.dispatchEvent(new Event("error")), 0); continue; }
+      if (resource.protocol !== "http:" && resource.protocol !== "https:") {
+        setTimeout(() => {
+          let ok = false;
+          try {
+            const code = resource.protocol === "blob:" ? __blobText(resource.href) : netHost(OP.GET, 0, 0, resource.href, "");
+            if (code) { exec(code + "\n//# sourceURL=" + src); ok = true; }
+          } catch (e) { report(e); }
+          s.dispatchEvent(new Event(ok ? "load" : "error"));
+        }, 0);
+      } else if (netHost(OP.CLASSIC_SCRIPT, s._id, 0, "", "") === "1") {
+        // Retain the element while the host fetches and executes its source.
+        _mapSet(loadingScripts, s._id, s);
+      } else setTimeout(() => s.dispatchEvent(new Event("error")), 0);
     }
   };
   const ceDisconnected = list => { for (const e of list) if (e._upgraded && e[FV_CE_CONN]) { e[FV_CE_CONN] = false; if (e.disconnectedCallback) try { e.disconnectedCallback(); } catch (x) { report(x); } } };
@@ -1051,7 +1091,7 @@
         let u; try { u = new URL(h, e.baseURI); } catch (x) { return; }
         let b64 = "", type = "";
         if (u.protocol === "blob:") { const b = blobObjs.get(u.href.split("#")[0]); if (!b) return; b64 = btoa(bytesLatin1(b._bytes())); type = b.type || ""; }
-        (global.__fvDownloads || (global.__fvDownloads = [])).push([u.href, e.getAttribute("download") || "", type, b64]);
+        _arrPush(downloads, _arrJoin([u.href, e.getAttribute("download") || "", type, b64], "\t"));
         return;
       }
       const fr = __frameShowing && __frameShowing(e.ownerDocument);
@@ -1059,7 +1099,7 @@
       if (fr && !/^_(top|parent|blank)$/i.test(lt)) { let u2; try { u2 = new URL(h, e.baseURI); } catch (x) { return; } __loadIntoFrame(fr, "GET", u2.href, "", ""); return; }
       const u = new URL(h, document.URL);
       // (a new tab's, where the host opens one: told it, this page staying)
-      if (global.__fvNewTabs && /^_blank$/i.test(lt)) { fvWin.opened.push([u.href]); return; }
+      if (newTabs && /^_blank$/i.test(lt)) { fvWin.opened.push([u.href]); return; }
       const here = new URL(location.href);
       // the same document at another fragment: a hash change, not a load; an empty one too (href="#": the URL gets
       // its "#", the page goes to its top, nothing is loaded again and what the link's onclick changed stays)
@@ -2083,10 +2123,10 @@
     closest(s) { if (arguments.length === 0) throw new TypeError("closest needs a selector"); const r = call(OP.MATCH, this._id, -1, String(s)); if (r === "!") throw new DOMException("bad selector", "SyntaxError"); const id = +r; return id ? wrap(id) : null; }
     webkitMatchesSelector(s) { return this.matches(s); }
     get innerHTML() { return call(OP.HTML, this._id); }
-    set innerHTML(v) { const s = v === null ? "" : String(v); onAttrGen++; this._noKids = false; clearFocusIfRemoving(this, true); onSubtreeDisconnected(this, true); rangeEmptied(this); const conn = ceDefs.size && this.isConnected; const gone = conn ? ceSubtree(this).slice(1) : null; call(OP.SETHTML, this._id, 0, s); if (gone && gone.length) ceDisconnected(gone); if (s.indexOf("<") !== -1 && /<script\b/i.test(s)) for (const sc of this.querySelectorAll("script")) startedScripts.add(sc._id); if (conn && s.indexOf("<") !== -1) for (const k of this.children) ceConnected(k); loadImgsIn(this, s); if (this.isConnected) { if (this.localName === "style") updateStyleBlock(this, true); else if (s.indexOf("<") !== -1 && /<style\b/i.test(s)) stylesInserted(this.querySelectorAll("style")); } else if (this.localName === "style") invalidateStyleSheet(this); }
+    set innerHTML(v) { const s = v === null ? "" : String(v); onAttrGen++; this._noKids = false; clearFocusIfRemoving(this, true); onSubtreeDisconnected(this, true); rangeEmptied(this); const conn = ceDefs.size && this.isConnected; const gone = conn ? ceSubtree(this).slice(1) : null; call(OP.SETHTML, this._id, 0, s); if (gone && gone.length) ceDisconnected(gone); if (s.indexOf("<") !== -1 && /<script\b/i.test(s)) for (const sc of this.querySelectorAll("script")) _setAdd(startedScripts, sc._id); if (conn && s.indexOf("<") !== -1) for (const k of this.children) ceConnected(k); loadImgsIn(this, s); if (this.isConnected) { if (this.localName === "style") updateStyleBlock(this, true); else if (s.indexOf("<") !== -1 && /<style\b/i.test(s)) stylesInserted(this.querySelectorAll("style")); } else if (this.localName === "style") invalidateStyleSheet(this); }
     get outerHTML() { return call(OP.OUTER, this._id); }
     // (a script in markup inserted so does not run, as the fragment parser marks it started; document.write's does)
-    insertAdjacentHTML(pos, html) { const s = html === null ? "" : String(html); const t = document.createElement(this.parentNode && (pos === "beforebegin" || pos === "afterend") ? this.parentNode.localName : this.localName); onAttrGen++; call(OP.SETHTML, t._id, 0, s); if (arguments[2] !== true) for (const sc of t.querySelectorAll("script")) startedScripts.add(sc._id); const imgs = s.indexOf("<") !== -1 && /<img\b/i.test(s) ? [...t.querySelectorAll("img")] : null; const p = String(pos).toLowerCase(); if (!["beforebegin", "afterbegin", "beforeend", "afterend"].includes(p)) throw new DOMException("position", "SyntaxError"); if ((p === "beforebegin" || p === "afterend") && !this.parentNode) return; const f = (this.ownerDocument || document).createDocumentFragment(); for (const c of [...t.childNodes]) f.appendChild(c); this._adj(p, f); if (imgs) for (const im of imgs) if (im._loadSoon && imgHasSource(im)) im._loadSoon(); }
+    insertAdjacentHTML(pos, html) { const s = html === null ? "" : String(html); const t = document.createElement(this.parentNode && (pos === "beforebegin" || pos === "afterend") ? this.parentNode.localName : this.localName); onAttrGen++; call(OP.SETHTML, t._id, 0, s); if (arguments[2] !== true) for (const sc of t.querySelectorAll("script")) _setAdd(startedScripts, sc._id); const imgs = s.indexOf("<") !== -1 && /<img\b/i.test(s) ? [...t.querySelectorAll("img")] : null; const p = String(pos).toLowerCase(); if (!["beforebegin", "afterbegin", "beforeend", "afterend"].includes(p)) throw new DOMException("position", "SyntaxError"); if ((p === "beforebegin" || p === "afterend") && !this.parentNode) return; const f = (this.ownerDocument || document).createDocumentFragment(); for (const c of [...t.childNodes]) f.appendChild(c); this._adj(p, f); if (imgs) for (const im of imgs) if (im._loadSoon && imgHasSource(im)) im._loadSoon(); }
     insertAdjacentElement(pos, e) { this._adj(pos, e); return e; }
     insertAdjacentText(pos, s) { this._adj(pos, document.createTextNode(s)); }
     _adj(pos, c) { const p = String(pos).toLowerCase(); if (p === "beforebegin") this.parentNode.insertBefore(c, this); else if (p === "afterbegin") this.insertBefore(c, this.firstChild); else if (p === "beforeend") this.appendChild(c); else if (p === "afterend") this.parentNode.insertBefore(c, this.nextSibling); else throw new DOMException("position", "SyntaxError"); }
@@ -5973,7 +6013,7 @@
       if (parent) parent.removeChild(n);
       return this._own(n);
     }
-    get currentScript() { return this === document ? global.__currentScript || null : null; }
+    get currentScript() { return this === document ? _currentScript : null; }
     hasFocus() { return true; } write(...a) { const s = a.join(""); if (this._buf !== undefined) { this._buf += s; return; } const b = this.body || this.documentElement; if (b) b.insertAdjacentHTML("beforeend", s, true); } writeln(...a) { this.write(a.join("") + "\n"); }
     // a frame's document written anew: open() empties it, write() keeps the words, close() parses them into it
     open() { if (this === document && (parentCtx < 0 || this.readyState === "loading")) return this; for (const c of [...this.childNodes]) this.removeChild(c); this._buf = ""; return this; }
@@ -6556,9 +6596,9 @@
     global.__fvTabWidth = w => { fvTabW = w; phoneKeys(); }; }
   // Notification and PushManager query the same host permission on every
   // access, including after a site setting changes in an existing worker.
-  const notificationPermission = (host, origin = "") => {
+  const notificationPermission = host => {
     try {
-      const value = host(129, 2, 0, "notifications", origin);
+      const value = host(129, 2, 0, "notifications", "");
       if (value === "granted" || value === "default") return value;
     } catch (_) {}
     return "denied";
@@ -7275,7 +7315,7 @@
     global.crypto = Object.create(Crypto.prototype);
     defGlobals({ Crypto, SubtleCrypto, CryptoKey });
   };
-  if (typeof __fvCrypto === "function") installCrypto(global, defGlobals, __fvCrypto, global.__fvDigest);
+  if (typeof __fvCrypto === "function") installCrypto(global, defGlobals, __fvCrypto, __fvDigest);
   // a message's transferred ports (a transfer list, or options with one), and its data cloned with those ports kept
   // as they are
   let cloneAny = v => global.structuredClone(v);
@@ -10268,7 +10308,7 @@
     lazyGlobal(["caches"], ensureCaches, true);
   }
   // a string for a function is code, run in the global scope (HTML §8.6)
-  const timerFn = f => typeof f === "function" ? f : () => global.__fvScript ? global.__fvScript(String(f)) : (0, eval)(String(f));
+  const timerFn = f => typeof f === "function" ? f : () => __fvScript ? __fvScript(String(f)) : (0, eval)(String(f));
   let timerNest = 0;
   let _fvWorkerClosing = false;
   const _internalTasks = [];
@@ -10365,7 +10405,7 @@
       if (fvTask) fvTask();
       const prevNest = timerNest;
       timerNest = next.t.nest || 0;
-      try { typeof next.t.f === "function" ? next.t.f(...next.t.a) : global.__fvScript ? global.__fvScript(String(next.t.f)) : (0, eval)(next.t.f); } catch (e) { report(e); } finally { timerNest = prevNest; }
+      try { typeof next.t.f === "function" ? next.t.f(...next.t.a) : __fvScript ? __fvScript(String(next.t.f)) : (0, eval)(next.t.f); } catch (e) { report(e); } finally { timerNest = prevNest; }
       // (each timer a task of its own: what it queued as microtasks runs before the next one)
       if (typeof __fvDrain === "function") __fvDrain();
       takeAnims();
@@ -11360,7 +11400,9 @@
     }
     const { URL, DOMException, Event, MessageEvent, Request, serialize, deserialize,
       u8ToB64, b64ToU8, viewBytes, jsMimes, storage } = installPlatform(self, op, EventTarget, report, config);
-    for (const k of Object.getOwnPropertyNames(self)) if (k.startsWith("__fv")) delete self[k];
+    for (const k of Object.getOwnPropertyNames(self)) {
+      if (k.startsWith("__fv") && (!delete self[k] || k in self)) throw new Error("Cannot remove worker binding " + k);
+    }
     class WorkerGlobalScope extends EventTarget { constructor() { throw new TypeError("Illegal constructor"); } }
     class ServiceWorkerGlobalScope extends WorkerGlobalScope {}
     class WorkerNavigator { constructor() { throw new TypeError("Illegal constructor"); } }
@@ -11565,7 +11607,7 @@
     });
     registration.update = () => ask("update").then(() => registration);
     registration.unregister = () => ask("unregister");
-    const permission = () => notificationPermission(op, origin);
+    const permission = () => notificationPermission(op);
     class Notification extends EventTarget {
       constructor() { throw new NativeTypeError("Use registration.showNotification() in a service worker"); }
       static get permission() { return permission(); }
@@ -11635,7 +11677,7 @@
   const swExceptionCodes = swEncode(DOMException);
   const swJsMimes = swEncode([...jsEssences]);
   let swUrlParts;
-  const swRandom = global.__fvCrypto, swNonce = new Uint32Array(4);
+  const swRandom = __fvCrypto, swNonce = new Uint32Array(4);
   let swPlatformSource;
   const buildSwBootstrap = () => {
     // Copy the prelude's own definitions, never a page object or an override
@@ -14275,7 +14317,7 @@
     };
     const go = () => {
       if (cancelled && cancelled()) return;
-      const f = flags | (cors ? 8 : 0) | (cross && !creds ? 4 : 0);
+      const f = flags | (cors ? 8 : 0) | (cross && !creds ? 4 : 0) | (tainted ? 1024 : 0);
       if (stream && !(cross && !cors) && !_strStartsWith(url, "chrome-extension://")) {
         return stream(f, method + "\u0001" + url, _joinArr(lines, "\n") + "\u0002" + body, accept);
       }
@@ -15200,7 +15242,7 @@
   global.open = function (u = "", target = "", features = "") {
     u = String(u); let full = "";
     if (u !== "") { try { full = new URL(u, document.baseURI).href; } catch (e) { throw new DOMException("Invalid URL", "SyntaxError"); } }
-    if (!global.__fvNewTabs) return null;
+    if (!newTabs) return null;
     const tgt = target == null ? "" : String(target).trim();
     const feat = features == null ? "" : String(features).trim();
     const namedPopup = (tgt !== "" && !/^_blank$/i.test(tgt)) || feat !== "" || full === "";
@@ -15233,34 +15275,34 @@
   global.close = () => { if (fvWin.opener === "" || fvWin.closeAsked) return; try { ipcSend(fvWin.opener, "closed"); } catch (e) {} fvWin.closeAsked = true; };
   // what another tab of the profile said to this one (the host read it from this tab's ipc directory)
   global.__ipcDeliver = json => {
-    let m; try { m = JSON.parse(json); } catch (e) { return "0"; }
+    let m; try { m = _jsonParse(json); } catch (e) { return "0"; }
     if (!m || typeof m !== "object") return "0";
-    const from = String(m.from || "");
-    if (m.kind === "closed") { const w = fvWin.wins.get(from); if (w) w.closed = true; return "1"; }
+    const from = _toString(m.from || "");
+    if (m.kind === "closed") { const w = _mapGet(fvWin.wins, from); if (w) w.closed = true; return "1"; }
     if (m.kind === "close") { if (global !== global.top) return "0"; fvWin.closeAsked = true; return "1"; }
     if (m.kind === "nav") { if (global !== global.top) return "0"; if (typeof m.url === "string" && m.url !== "") global.__navigate = m.url; return "1"; }
     if (m.kind === "bc") {
-      if (String(m.origin || "") !== location.origin) return "0";
+      if (_toString(m.origin || "") !== location.origin) return "0";
       if (!_bcChannels) return "0";
       if (from !== "" && from === _bcSelfId) return "0";
-      const set = _bcChannels.get(String(m.name || ""));
+      const set = _mapGet(_bcChannels, _toString(m.name || ""));
       if (!set || set.size === 0) return "0";
       const val = fvDec(m.data);
       for (const ch of [...set]) {
         if (!ch._closed) {
           const payload = typeof structuredClone === "function" ? structuredClone(val) : val;
-          setTimeout(() => { if (!ch._closed) ch.dispatchEvent(new MessageEvent("message", { data: payload, origin: String(m.origin || "") })); }, 0);
+          setTimeout(() => { if (!ch._closed) ch.dispatchEvent(new MessageEvent("message", { data: payload, origin: _toString(m.origin || "") })); }, 0);
         }
       }
       return "1";
     }
     if (m.kind !== "msg") return "0";
     // (one meant for another origin than this page's now is dropped, as a browser drops it)
-    const t = String(m.targetOrigin || "*");
+    const t = _toString(m.targetOrigin || "*");
     if (t !== "*" && t !== location.origin) return "0";
-    const source = fvWin.wins.get(from) || (from !== "" && from === fvWin.opener ? global.opener : null);
+    const source = _mapGet(fvWin.wins, from) || (from !== "" && from === fvWin.opener ? global.opener : null);
     if (from !== "" && !source) return "0";
-    setTimeout(() => window.dispatchEvent(trustedEvent(() => new MessageEvent("message", { data: m.data, origin: String(m.origin || ""), source }))), 0);
+    setTimeout(() => window.dispatchEvent(trustedEvent(() => new MessageEvent("message", { data: m.data, origin: _toString(m.origin || ""), source }))), 0);
     return "1";
   };
   // the new tabs asked for since the host last took them: [address] for a link's, [address, window, opener's origin]
@@ -15408,7 +15450,6 @@
   _makeEnum(Document);
   _makeEnum(DOMTokenList);
   global.__lastError = "";
-  global.__setCurrent = id => { if (id) startedScripts.add(id); global.__currentScript = id ? wrap(id) : null; };
   // what the host's user does: a click (true where the page let its default happen), typed words, a form sent
   // a tap (a phone-sized page) or a click at page point (px, py): the events a browser sends for it, in its order;
   // a phone's pointerdown, touchstart, pointerup, touchend, then (unless touchend was cancelled) the mouse events a
@@ -15532,7 +15573,7 @@
   };
   // the downloads the page's links asked for since the host last took them: a line each, its address, the name the
   // link gave, a blob's type and bytes in base64, tab-separated
-  global.__takeDownloads = () => { const d = global.__fvDownloads || []; global.__fvDownloads = []; return d.map(x => x.join("\t")).join("\n"); };
+  global.__takeDownloads = () => { const d = downloads; downloads = []; return _arrJoin(d, "\n"); };
   global.__focus = id => { const e = wrap(id); document.activeElement = e; e.dispatchEvent(new FocusEvent("focus", { composed: true })); e.dispatchEvent(new FocusEvent("focusin", { bubbles: true, composed: true })); };
   global.__takeNavigate = () => { const u = global.__navigate || ""; global.__navigate = ""; return u; };
   global.__hoverIds = () => { const out = []; for (const e of hoverTargets) { if (e.isConnected) out.push(e._id); else hoverTargets.delete(e); } return out.join(","); };
@@ -21257,9 +21298,18 @@
     for (const k of ["__click", "__typed", "__changed", "__chose", "__paste", "__enter", "__scrolled", "__focus", "__key", "__pointer", "__mouse", "__keyev", "__submit", "__deliver", "__netDone", "__imgDone", "__streamHead", "__streamChunk", "__streamEnd", "__wsEvent", "__hover", "__upload", "__dropFiles", "__dragOver", "__dragLeave", "__takeDownloads", "__windowIpc", "__ipcDeliver", "__takeOpened", "__takeCloseAsked", "__takeFilePicks", "__pickCancel", "__menu", "__mediaAutoLoad", "__mediaReady", "__trackReady", "__mediaTick", "__setReferrer", "__setCrossOriginIsolated", "__validationTip", "__flushCanvases", "__pumpThreadedWorkers", "__webrtcEvents", "__mediaSessionAction", "__composeStart", "__composeUpdate", "__composeEnd", "__runExtScript", "__extDeliverMessage", "__extSetWorldFlags", "__extNotifyMutation", "__extNotifyMutationsBatch", "__extForwardEvent", "__zapStart", "__zapStop", "__zapTake", "__zapTakeUndone", "__zapTakeDone", "__zapKeep", "__zapNames", "__zapUi", "__mediaPrefs", "__mediaCheck", "__mediaFollowed", "__fvSetDpr", "__fvSetLang", "__fvTabWidth", "__fvSetHidden", "__fsExit", "__takeCred", "__extPageApi", "__extPageEvent", "__extPageMessage", "__attrsDirty", "__fvIdbDropCtx", "__setUrl"]) {
       const f = global[k]; if (typeof f === "function") { hostOnly[k] = f; delete global[k]; }
     }
+    Object.assign(hostOnly, {
+      __setCurrent, __finishScript, __runModuleScript, __cookieNotify: cookieNotify,
+      __fvModule, __fvModulesReset, __fvImportMap,
+      __fvSetNewTabs: enabled => { newTabs = !!enabled; },
+    });
     Object.freeze(hostOnly);
     let hostKey = null;
-    Object.defineProperty(global, "__fvHostKey", { configurable: true, value(k) { if (hostKey === null) hostKey = String(k); delete global.__fvHostKey; } });
+    Object.defineProperty(global, "__fvHostKey", { configurable: true, value(k) {
+      if (hostKey !== null || typeof k !== "string" || !k) return false;
+      hostKey = k;
+      return delete global.__fvHostKey;
+    } });
     Object.defineProperty(global, "__fvH", { configurable: false, writable: false, enumerable: false, value: function (k) { "use strict"; return hostKey !== null && k === hostKey ? hostOnly : undefined; } });
   }
 })(this);
