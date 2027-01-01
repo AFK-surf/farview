@@ -262,12 +262,110 @@ static std::string world_map_key(int32_t ctx_id, const char* key, int32_t key_le
   return k;
 }
 
-static int32_t current_ctx_id() {
-  for (size_t i = 0; i < contexts.size(); i++) {
-    if (contexts[i] == context) return (int32_t)i;
+// Each world carries its browsing-context index, page generation, and kind
+// (0 = main browsing context, 1 = isolated world). Validate the handle too:
+// scripts can retain functions from a detached frame long after drop_context.
+static constexpr int kBrowsingContext = 1;
+static constexpr int kContextGen = 2;
+static constexpr int kContextKind = 3;
+static int32_t context_gen = 0;
+
+static int32_t registered_context_id(Isolate* iso, Local<Context> c, bool include_worlds) {
+  if (c.IsEmpty() || c->GetNumberOfEmbedderDataFields() <= kBrowsingContext) return -1;
+  Local<Value> value = c->GetEmbedderData(kBrowsingContext);
+  if (!value->IsInt32()) return -1;
+  int32_t id = value.As<Int32>()->Value();
+  if (id < 0 || id >= (int32_t)contexts.size() || contexts[id]->IsEmpty()) return -1;
+  if (contexts[id]->Get(iso) == c) return id;
+  // Service worker Promise jobs can run after world_eval has returned.
+  // Only a still-registered world can re-enter its owning document.
+  if (include_worlds) {
+    for (const auto& entry : g_worlds) {
+      if (!entry.second->IsEmpty() && entry.second->Get(iso) == c) return id;
+    }
   }
-  return 0;
+  return -1;
 }
+
+// Same-origin callers can retain DOM nodes from a removed iframe. Allow its
+// detached main-world realm through DOM ops under its own (dropped) context id
+// so Pion treats it as opaque without breaking detached DOM access. Never
+// accept contexts from a previous page navigation or dropped isolated worlds.
+static int32_t detached_main_context_id(Isolate* iso, Local<Context> c) {
+  if (c.IsEmpty() || c->GetNumberOfEmbedderDataFields() <= kContextKind) return -1;
+  Local<Value> v_id = c->GetEmbedderData(kBrowsingContext);
+  Local<Value> v_gen = c->GetEmbedderData(kContextGen);
+  Local<Value> v_kind = c->GetEmbedderData(kContextKind);
+  if (!v_id->IsInt32() || !v_gen->IsInt32() || !v_kind->IsInt32()) return -1;
+  if (v_gen.As<Int32>()->Value() != context_gen || v_kind.As<Int32>()->Value() != 0) return -1;
+  int32_t id = v_id.As<Int32>()->Value();
+  if (id <= 0 || id >= (int32_t)contexts.size() || !contexts[id]->IsEmpty()) return -1;
+  return id;
+}
+
+using HostContextHook = void (*)(int32_t);
+static HostContextHook context_hook = nullptr;
+extern "C" void fv_js_set_context_hook(HostContextHook hook) { context_hook = hook; }
+
+// The host has already bound the extension identity on entry to world_eval.
+// Never borrow it for a main-world callback, even in the very same frame.
+static const std::string* active_world = nullptr;
+struct WorldScope {
+  const std::string* previous = active_world;
+  explicit WorldScope(const std::string& key) { active_world = &key; }
+  ~WorldScope() { active_world = previous; }
+};
+
+// V8 enters the callee's realm on cross-frame calls, including microtasks.
+// Keep nested eval and Pion in that same realm for the entire native call.
+struct HostContextScope {
+  Global<Context>* previous = nullptr;
+  Global<Context> detached;
+  const std::string* world = active_world;
+  bool valid = false;
+
+  explicit HostContextScope(Isolate* iso, bool allow_detached = false) {
+    Local<Context> caller = iso->GetCurrentContext();
+    if (!world && context && !context->IsEmpty() && caller == context->Get(iso)) {
+      valid = true;
+      return;
+    }
+    if (world) {
+      auto it = g_worlds.find(*world);
+      if (it != g_worlds.end() && !it->second->IsEmpty() && caller == it->second->Get(iso)) {
+        valid = true;
+        return;
+      }
+    }
+    int32_t id = registered_context_id(iso, caller, true);
+    if (id >= 0) {
+      previous = context;
+      context = contexts[id];
+      active_world = nullptr;
+      if (context_hook) context_hook(id);
+      valid = true;
+      return;
+    }
+    if (allow_detached) {
+      int32_t dead = detached_main_context_id(iso, caller);
+      if (dead > 0) {
+        detached.Reset(iso, caller);
+        previous = context;
+        context = &detached;
+        active_world = nullptr;
+        if (context_hook) context_hook(dead);
+        valid = true;
+      }
+    }
+  }
+  ~HostContextScope() {
+    if (previous) {
+      if (context_hook) context_hook(-1);
+      context = previous;
+      active_world = world;
+    }
+  }
+};
 
 static void destroy_worlds_for_ctx(int32_t ctx_id) {
   std::string prefix = std::to_string(ctx_id) + "\x01";
@@ -534,6 +632,8 @@ static std::string host_call_th;
 
 static void host_call(const FunctionCallbackInfo<Value>& a) {
   Isolate* iso = a.GetIsolate();
+  HostContextScope scope(iso, true);
+  if (!scope.valid) { a.GetReturnValue().Set(String::Empty(iso)); return; }
   int32_t op = arg_int(a, 0);
   if (host_utf8_fn) {
     char sb[1024], tb[1024];
@@ -566,6 +666,8 @@ static void host_call(const FunctionCallbackInfo<Value>& a) {
 
 // __fvi(op, a, b): a call of the host's that answers a number
 static void host_int_call(const FunctionCallbackInfo<Value>& a) {
+  HostContextScope scope(a.GetIsolate(), true);
+  if (!scope.valid) { a.GetReturnValue().Set(0); return; }
   a.GetReturnValue().Set(host_int_fn(arg_int(a, 0), arg_int(a, 1), arg_int(a, 2)));
 }
 
@@ -594,6 +696,8 @@ static void emit_std_string(void* ctx, const char* s, int32_t len) {
 }
 
 static std::string host_text(int op, int a, const std::string& s, const std::string& t) {
+  HostContextScope scope(isolate);
+  if (!scope.valid) return {};
   if (host_utf8_fn) {
     std::string out;
     host_utf8_fn(op, a, 0, s.data(), (int32_t)s.size(), t.data(), (int32_t)t.size(), emit_std_string, &out);
@@ -1511,7 +1615,9 @@ static void world_call(const FunctionCallbackInfo<Value>& a) {
   String::Utf8Value op(iso, a[0]);
   String::Utf8Value key(iso, a[1]);
   if (!*op || !*key) { a.GetReturnValue().Set(String::Empty(iso)); return; }
-  int32_t cid = current_ctx_id();
+  HostContextScope scope(iso);
+  int32_t cid = registered_context_id(iso, cur, false);
+  if (!scope.valid || cid < 0) { a.GetReturnValue().Set(String::Empty(iso)); return; }
   if (strcmp(*op, "create") == 0) {
     int32_t ok = fv_js_world_create(cid, *key, key.length());
     a.GetReturnValue().Set(String::NewFromUtf8Literal(iso, ok ? "1" : "0"));
@@ -1701,6 +1807,10 @@ extern "C" void fv_js_new_context(void) {
     delete g;
   }
   contexts.clear();
+  context_gen++;
+  c->SetEmbedderData(kBrowsingContext, Int32::New(isolate, 0));
+  c->SetEmbedderData(kContextGen, Int32::New(isolate, context_gen));
+  c->SetEmbedderData(kContextKind, Int32::New(isolate, 0));
   context = new Global<Context>(isolate, c);
   contexts.push_back(context);
 }
@@ -1711,6 +1821,9 @@ extern "C" int32_t fv_js_add_context(void) {
   HandleScope hs(isolate);
   Local<Context> c = Context::New(isolate, nullptr, get_global_template(isolate));
   install_dom_ver(isolate, c);
+  c->SetEmbedderData(kBrowsingContext, Int32::New(isolate, (int32_t)contexts.size()));
+  c->SetEmbedderData(kContextGen, Int32::New(isolate, context_gen));
+  c->SetEmbedderData(kContextKind, Int32::New(isolate, 0));
   contexts.push_back(new Global<Context>(isolate, c));
   return (int32_t)contexts.size() - 1;
 }
@@ -2014,6 +2127,9 @@ extern "C" int32_t fv_js_world_create(int32_t ctx_id, const char* world_key, int
   Local<Context> c = Context::New(isolate, nullptr, get_world_global_template(isolate));
   if (c.IsEmpty()) return 0;
   install_dom_ver(isolate, c);
+  c->SetEmbedderData(kBrowsingContext, Int32::New(isolate, ctx_id));
+  c->SetEmbedderData(kContextGen, Int32::New(isolate, context_gen));
+  c->SetEmbedderData(kContextKind, Int32::New(isolate, 1));
   std::string tok = "fv-world:" + mk;
   Local<String> v8_tok;
   if (String::NewFromUtf8(isolate, tok.data(), NewStringType::kInternalized, (int)tok.size()).ToLocal(&v8_tok)) {
@@ -2059,6 +2175,7 @@ extern "C" void fv_js_world_eval_utf8(int32_t ctx_id, const char* world_key, int
   Isolate::Scope is(isolate);
   HandleScope hs(isolate);
   Local<Context> c = it->second->Get(isolate);
+  WorldScope world(mk);
   Context::Scope cs(c);
   TryCatch tc(isolate);
   Local<Script> script;

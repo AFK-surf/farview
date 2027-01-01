@@ -1,0 +1,212 @@
+import "fvjson"
+import "security"
+
+fn isolation_frame(source : String, sandbox : String) -> String {
+  let attrs = if source == "srcdoc" { "f.srcdoc='<p>child</p>';" } else { "f.src=" + fvjson::quote(source) + ";" }
+  eval(
+    "(()=>{const f=document.createElement('iframe');" + attrs +
+    "f.setAttribute('sandbox'," + fvjson::quote(sandbox) + ");document.body.appendChild(f);" +
+    "return f.contentDocument===null && !f.contentWindow.document})()",
+  )
+}
+
+test "Frame isolation: sandbox without allow-same-origin has no cookie, permission or fetch authority" {
+  let parent = "https://parent.example"
+  let same = parent + "/frame.html"
+  sw_load(parent + "/index.html")
+  fcache.cache.set(same, ("<p>child</p>".to_bytes(), same))
+  clear_page_cookie_jar()
+  debug_assert(sec_set_doc_cookie(st.url, "visible=parent; Path=/; Secure"), "seed page cookie")
+  configure_permissions("", "frames")
+  let _ = set_permission(parent, "camera", "granted")
+  debug_assert(perm_op(0, "camera", "") == "granted", "parent permission")
+  let allowed = "allow-scripts\tAlLoW-SAME-Origin\n"
+  let pending : Array[String] = []
+  for flags in ["", "allow-scripts", "allow-scripts disallow-same-origin", "allow-scripts\u{A0}allow-same-origin"] {
+    for src in [same, "about:blank", "srcdoc"] {
+      pending.push(isolation_frame(src, flags))
+    }
+  }
+  let _ = isolation_frame("srcdoc", allowed)
+  tick(32)
+  debug_assert(frames.length() == pending.length() + 1, "all sandbox documents started")
+  for v in pending { debug_assert(v == "true", "isolated before start") }
+  let count : Ref[Int] = Ref::{ v: 0 }
+  for n, f in frames {
+    let ctx = f.ctx
+    debug_assert(ctx > 0, "frame context")
+    in_context(ctx, fn() {
+      if f.el.attr("sandbox") == Some(allowed) {
+        count.v += 1
+        debug_assert(eval("parent.document===frameElement.ownerDocument") == "true", "allowed parent")
+        debug_assert(eval("document.cookie") == "visible=parent" && perm_op(0, "camera", "") == "granted", "allowed origin")
+        debug_assert(host_op(63, 2, 0, "", "").contains("visible"), "allowed CookieStore")
+        return
+      }
+      debug_assert(cur_url() == "opaque:\{ctx}", "separate host authority for frame \{n}")
+      debug_assert(eval("!parent.document && origin==='null'") == "true", "isolated after start")
+      debug_assert(eval("document.cookie") == "" && host_op(63, 0, 0, "", "") == "", "no document cookie")
+      debug_assert(host_op(63, 2, 0, "", "") == "SecurityError", "no CookieStore read")
+      let _ = eval(
+        "window.checks=[];cookieStore.getAll().then(()=>checks.push('read'),e=>checks.push(e.name));" +
+        "cookieStore.set('store','child').then(()=>checks.push('write'),e=>checks.push(e.name))",
+      )
+      debug_assert(eval("checks.join(',')") == "SecurityError,SecurityError", "CookieStore rejects both promises")
+      let _ = eval("document.cookie='written=child; Path=/; Secure'")
+      debug_assert(host_op(64, 1, 0, "store=child; Path=/; Secure", "") == "SecurityError", "no CookieStore write")
+      debug_assert(perm_origin_of_url(cur_url()) == "" && perm_op(0, "camera", "") == "denied", "no parent permission")
+      let req = script_initiator(ctx, 0, "GET", same)
+      debug_assert(!req.with_creds && script_origin(req.source, req.origin) == "null", "opaque initiator")
+      let (_, target, headers, _) = script_request(8, "/probe", "")
+      debug_assert(target == parent + "/probe" && headers.contains("Origin: null\n"), "URL resolution keeps an opaque Origin")
+    })
+  }
+  debug_assert(count.v == 1 && eval("document.cookie") == "visible=parent", "one allowed frame, no child writes")
+  reset_permissions_override()
+  clear_page_cookie_jar()
+}
+
+test "Frame isolation: nested about documents inherit the immediate parent's origin" {
+  realm_load_frames()
+  let parent = frames[1].ctx
+  in_context(parent, fn() {
+    let _ = eval(
+      "for (const kind of ['blank','srcdoc']) { const f=document.createElement('iframe');" +
+      "if(kind==='blank')f.src='about:blank';else f.srcdoc='<p>child</p>';" +
+      "document.body.appendChild(f);void f.contentDocument; }",
+    )
+  })
+  tick(32)
+  debug_assert(frames.length() == 4, "nested documents")
+  for n in [2, 3] {
+    let ctx = frames[n].ctx
+    debug_assert(ctx > 0 && context_url(ctx) == "https://frame.example/index.html", "immediate parent URL")
+    in_context(ctx, fn() {
+      debug_assert(eval("parent!==top && !!parent.document && !top.document") == "true", "immediate parent token")
+    })
+  }
+}
+
+test "Frame isolation: host callbacks follow the callee's V8 context and restore their caller" {
+  realm_load_frames()
+  clear_page_cookie_jar()
+  debug_assert(sec_set_doc_cookie(st.url, "owner=top; Path=/index.html; Secure"), "top cookie")
+  debug_assert(sec_set_doc_cookie(frames[0].url, "owner=frame; Path=/frame.html; Secure"), "frame cookie")
+  let _ = eval("window.readTop=()=>document.cookie")
+  in_context(frames[0].ctx, fn() {
+    let _ = eval("window.readFrame=()=>[document.cookie,parent.readTop(),document.cookie].join('|')")
+  })
+  let result = eval("document.querySelector('iframe').contentWindow.readFrame()+'|'+document.cookie")
+  debug_assert(result == "owner=frame|owner=top|owner=frame|owner=top", "main > frame > main > frame > main")
+  in_context(frames[0].ctx, fn() {
+    debug_assert(eval("parent.readTop()+'|'+document.cookie") == "owner=top|owner=frame", "frame > main > frame")
+  })
+  let frame = frames[0].ctx
+  let _ = eval(
+    "(()=>{const f=document.querySelector('iframe');window.savedDoc=f.contentDocument;" +
+    "window.savedNode=savedDoc.createElement('b');savedNode.textContent='held';f.remove()})()",
+  )
+  tick(16)
+  debug_assert(!browsing.contains(frame), "detached frame is no longer active")
+  let detached = eval("savedDoc.cookie='sent=child; Secure; Path=/';[savedNode.firstChild.textContent,savedDoc.cookie,document.cookie].join('|')")
+  debug_assert(detached == "held||owner=top", "retained nodes survive without document authority: " + detached)
+  let _ = eval("savedNode=null;savedDoc=null")
+  clear_page_cookie_jar()
+}
+
+test "Frame isolation: popup opener, messages and close requests belong to the top window" {
+  let old_ids = window_ids.v
+  let old_tabs = new_tabs.v
+  window_ids.v = ("popup", "opener", "https://opener.example")
+  new_tabs.v = true
+  realm_load_frames()
+  let listen = "window.count=0;addEventListener('message',()=>count++)"
+  let _ = eval(listen)
+  let proxy = eval("document.querySelectorAll('iframe')[1].contentWindow.opener===null")
+  let reports : Array[String] = []
+  for f in frames {
+    in_context(f.ctx, fn() {
+      let _ = eval(listen)
+      reports.push(eval("window.close();window.opener===null"))
+    })
+  }
+  let closed = take_close_asked()
+  // Even a pending child flag must not be collected as a close request.
+  in_context(frames[1].ctx, fn() {
+    let _ = eval("window.top=window")
+    let _ = eval(hk() + ".__ipcDeliver('{\"kind\":\"close\"}')")
+  })
+  debug_assert(!take_close_asked(), "never poll children for close requests")
+  in_context(frames[1].ctx, fn() {
+    debug_assert(eval(hk() + ".__takeCloseAsked()") == "1", "the child flag is untouched")
+  })
+  let sent = window_said("{\"kind\":\"msg\",\"from\":\"opener\",\"targetOrigin\":\"*\",\"data\":1}")
+  let anonymous = window_said("{\"kind\":\"msg\",\"targetOrigin\":\"*\",\"data\":2}")
+  tick(16)
+  for f in frames {
+    in_context(f.ctx, fn() { reports.push(eval("count")) })
+  }
+  let top = eval("window.close();String(!!opener)+'|'+count")
+  let allowed = take_close_asked()
+  let _ = take_window_posts()
+  window_ids.v = old_ids
+  new_tabs.v = old_tabs
+  debug_assert(proxy == "true" && reports.join("|") == "true|true|0|0", "no subframe opener or delivery")
+  debug_assert(!closed && sent && anonymous && allowed && top == "true|2", "only top receives messages and closes")
+}
+
+test "Frame isolation: BroadcastChannel reaches each same-origin subscriber once" {
+  realm_load_frames()
+  let listen = "window.count=0;window.bc=new BroadcastChannel('shared');bc.onmessage=()=>count++"
+  let _ = eval(listen)
+  for f in frames {
+    in_context(f.ctx, fn() { let _ = eval(listen) })
+  }
+  let msg = "{\"kind\":\"bc\",\"origin\":\"https://parent.example\",\"name\":\"shared\",\"data\":1}"
+  debug_assert(window_said(msg), "parent origin accepted")
+  tick(16)
+  let got : Array[String] = [eval("count")]
+  for f in frames {
+    in_context(f.ctx, fn() { got.push(eval("count")) })
+  }
+  debug_assert(got.join("|") == "1|1|0", "exactly once per matching realm")
+  debug_assert(broadcast_inboxes().length() == 2, "one inbox per live origin")
+  let foreign = "{\"kind\":\"bc\",\"origin\":\"https://frame.example\",\"name\":\"shared\",\"data\":2}"
+  debug_assert(!window_said(foreign, inbox="https://parent.example"), "wrong origin for the directory")
+  debug_assert(window_said(foreign, inbox="https://frame.example"), "child's own subscription")
+  tick(16)
+  in_context(frames[1].ctx, fn() { debug_assert(eval("count") == "1", "foreign child receives its own message") })
+  let _ = eval("document.querySelectorAll('iframe')[1].remove()")
+  tick(16)
+  debug_assert(broadcast_inboxes().length() == 1 && !window_said(foreign), "removed frame loses its inbox")
+  let _ = eval("bc.close();document.querySelector('iframe').contentWindow.bc.close()")
+  debug_assert(!has_bc(), "the last channel released its subscription")
+}
+
+test "Frame isolation: an opaque sender never queues shared BroadcastChannel data" {
+  sw_load("https://parent.example/index.html")
+  let _ = isolation_frame("srcdoc", "allow-scripts")
+  tick(16)
+  let _ = take_window_posts()
+  in_context(frames[0].ctx, fn() {
+    let _ = eval("new BroadcastChannel('shared').postMessage('local')")
+  })
+  debug_assert(take_window_posts().is_empty(), "no opaque IPC")
+}
+
+test "Frame isolation: mixed-case extension origin and dynamic script use the extension route" {
+  let page = "CHROME-EXTENSION://frame-test/index.html"
+  debug_assert(script_origin(page, security::Origin::parse(page)) == "chrome-extension://frame-test", "scheme normalized")
+  configure_extensions_storage("")
+  clear_extensions()
+  let files : Map[String, String] = Map::new()
+  files.set("index.html", "<body></body>")
+  files.set("child.js", "window.loaded=true")
+  let manifest = "{\"manifest_version\":3,\"name\":\"Frame test\",\"version\":\"1.0\"}"
+  debug_assert(install_extension("frame-test", manifest, files) is Ok(_), "install extension")
+  debug_assert(load("chrome-extension://frame-test/index.html", 320.0, 200.0), "extension page")
+  let req = script_initiator(0, 0, "GET", "CHROME-EXTENSION://frame-test/child.js")
+  debug_assert(start_classic_script(req, 0, 0), "extension script")
+  tick(16)
+  clear_extensions()
+}
